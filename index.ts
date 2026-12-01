@@ -305,6 +305,7 @@ async function sidecarStart(cfg: GsvConfig, logger: { info: (m: string) => void;
   }
   const envKeys = Object.keys(env);
   logger.info(`文本前端启动中，端口 ${plan.port}，pid=${child.pid ?? "?"}${envKeys.length ? `，已带 ${envKeys.join("/")}` : ""}`);
+  await rememberStart(child.pid, plan.port, plan.exe);
   return { started: true, pid: child.pid ?? null, port: plan.port, env: envKeys };
 }
 
@@ -347,6 +348,7 @@ async function gsvStart(cfg: GsvConfig, logger: { info: (m: string) => void; war
     reason: String(error?.message ?? error),
     port: 0,
   }));
+  await rememberStart(child.pid, cfg.port, cfg.exe);
   return { started: true, pid: child.pid ?? null, sidecar };
 }
 
@@ -373,6 +375,51 @@ function imagePath(pid: number): Promise<string> {
   });
 }
 
+/** 本实例亲手拉起来过的进程。杀之前先对这份账——光比程序路径，分不开两个共用同一套 runtime 的实例。 */
+const START_RECORD = join(HERE, "data", "started.json");
+type StartRecord = { pid: number; port: number; exe: string; at: string };
+let startRecords: StartRecord[] = (() => {
+  try {
+    const raw = JSON.parse(readFileSync(START_RECORD, "utf8"));
+    return Array.isArray(raw) ? raw.filter((one: any) => Number(one?.pid) > 0) : [];
+  } catch {
+    return [];
+  }
+})();
+
+async function saveStartRecords() {
+  try {
+    await mkdir(dirname(START_RECORD), { recursive: true });
+    await writeFile(START_RECORD, JSON.stringify(startRecords.slice(-20), null, 2), "utf8");
+  } catch {
+    // 记不住就算了，下次只能退回按路径认人
+  }
+}
+
+/** 记下自己拉起来的那个 pid。 */
+async function rememberStart(pid: number | null | undefined, port: number, exe: string) {
+  if (!pid) return;
+  startRecords = startRecords.filter((one) => one.pid !== pid);
+  startRecords.push({ pid, port, exe, at: new Date().toISOString() });
+  await saveStartRecords();
+}
+
+/** 自己拉起来的 pid 名单（按端口过滤）。空集合表示这份记录没有：宿主重启过，或者从来没起过。 */
+function ownPids(port?: number) {
+  const live = new Set<number>();
+  for (const one of startRecords) if (port === undefined || one.port === port) live.add(one.pid);
+  return live;
+}
+
+async function forgetStart(pids: number[]) {
+  if (!pids.length) return;
+  const gone = new Set(pids);
+  const left = startRecords.filter((one) => !gone.has(one.pid));
+  if (left.length === startRecords.length) return;
+  startRecords = left;
+  await saveStartRecords();
+}
+
 function samePath(a: string, b: string) {
   const n = (one: string) => one.trim().replace(/^"|"$/g, "").replace(/\//g, "\\").toLowerCase();
   return Boolean(a) && Boolean(b) && n(a) === n(b);
@@ -383,7 +430,7 @@ function samePath(a: string, b: string) {
  * 给了期望路径时再比一次可执行文件全路径——两个实例都是 gsv_server.exe，光看进程名分不出谁是谁。
  * 杀完回查端口，真空了才算停——taskkill 失败不再谎报「已结束」。
  */
-async function killPort(port: number, match: ((name: string) => boolean) | null, expectedPath = "") {
+async function killPort(port: number, match: ((name: string) => boolean) | null, expectedPath = "", own = new Set<number>()) {
   const pids = await pidByPort(port);
   const refused: { pid: number; name: string; port: number }[] = [];
   const targets: number[] = [];
@@ -401,6 +448,20 @@ async function killPort(port: number, match: ((name: string) => boolean) | null,
     // 同一台机器上可能还开着别人那份 gsv_server.exe：路径必须对上，读不到也当认不出
     if (!expectedPath) {
       refused.push({ pid, name: `${name}，找不到本实例的程序路径，认不出归属`, port });
+      continue;
+    }
+    // 有启动记录时只认记下的那个 pid：两个实例共用同一套 runtime、只是端口不同，
+    // 光比程序路径会把别人那份当成自己的杀掉。
+    if (own.size) {
+      if (!own.has(pid)) {
+        refused.push({
+          pid,
+          name: `${name}，不是本实例拉起来的（本实例记着的是 PID ${[...own].join("/")}）`,
+          port,
+        });
+        continue;
+      }
+      targets.push(pid);
       continue;
     }
     const real = await imagePath(pid);
@@ -427,12 +488,13 @@ async function killPort(port: number, match: ((name: string) => boolean) | null,
 async function gsvStop(cfg: GsvConfig) {
   const plan = sidecarPlan(cfg);
   const want = cfg.exe ? basename(cfg.exe).toLowerCase() : "";
-  const main = await killPort(cfg.port, want ? (name) => name.toLowerCase() === want : null, cfg.exe);
+  const main = await killPort(cfg.port, want ? (name) => name.toLowerCase() === want : null, cfg.exe, ownPids(cfg.port));
   const side = !plan.port || plan.port === cfg.port
     ? { stopped: false, pids: [] as number[], refused: [] as any[] }
     : plan.exe
-      ? await killPort(plan.port, (name) => /^python/i.test(name), plan.exe)
+      ? await killPort(plan.port, (name) => /^python/i.test(name), plan.exe, ownPids(plan.port))
       : { stopped: false, pids: [] as number[], refused: [] as any[] };
+  await forgetStart([...main.pids, ...side.pids]);
   return {
     stopped: main.stopped || side.stopped,
     pids: [...main.pids, ...side.pids],
