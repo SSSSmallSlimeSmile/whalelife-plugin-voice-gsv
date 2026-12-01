@@ -9,7 +9,7 @@ import type { Context } from "../../core/context.ts";
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
 import { existsSync, readFileSync } from "node:fs";
-import { mkdir, writeFile, open, readdir, stat } from "node:fs/promises";
+import { mkdir, writeFile, open, readdir, stat, rename } from "node:fs/promises";
 import { createConnection } from "node:net";
 import { request } from "node:http";
 import { join, dirname, basename } from "node:path";
@@ -305,7 +305,7 @@ async function sidecarStart(cfg: GsvConfig, logger: { info: (m: string) => void;
   }
   const envKeys = Object.keys(env);
   logger.info(`文本前端启动中，端口 ${plan.port}，pid=${child.pid ?? "?"}${envKeys.length ? `，已带 ${envKeys.join("/")}` : ""}`);
-  await rememberStart(child.pid, plan.port, plan.exe);
+  await rememberStart(child, plan.port, plan.exe);
   return { started: true, pid: child.pid ?? null, port: plan.port, env: envKeys };
 }
 
@@ -343,12 +343,12 @@ async function gsvStart(cfg: GsvConfig, logger: { info: (m: string) => void; war
     if (handle) await handle.close().catch(() => {});
   }
   logger.info(`GSV 启动中，pid=${child.pid ?? "?"}`);
+  await rememberStart(child, cfg.port, cfg.exe);
   const sidecar = await sidecarStart(cfg, logger).catch((error: any) => ({
     started: false,
     reason: String(error?.message ?? error),
     port: 0,
   }));
-  await rememberStart(child.pid, cfg.port, cfg.exe);
   return { started: true, pid: child.pid ?? null, sidecar };
 }
 
@@ -377,34 +377,55 @@ function imagePath(pid: number): Promise<string> {
 
 /** 本实例亲手拉起来过的进程。杀之前先对这份账——光比程序路径，分不开两个共用同一套 runtime 的实例。 */
 const START_RECORD = join(HERE, "data", "started.json");
-type StartRecord = { pid: number; port: number; exe: string; at: string };
+type StartRecord = { pid: number; port: number; exe: string; at: string; started?: string };
+let recordError = "";
+function processStarted(pid: number): Promise<string> {
+  return new Promise((resolve) => {
+    execFile("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command",
+      `(Get-Process -Id ${pid} -ErrorAction Stop).StartTime.ToUniversalTime().Ticks.ToString()`],
+      { windowsHide: true, timeout: 10_000 }, (err, stdout) => resolve(!err && /^\d+$/.test(stdout.trim()) ? stdout.trim() : ""));
+  });
+}
 let startRecords: StartRecord[] = (() => {
   try {
     const raw = JSON.parse(readFileSync(START_RECORD, "utf8"));
-    return Array.isArray(raw) ? raw.filter((one: any) => Number(one?.pid) > 0) : [];
-  } catch {
+    if (!Array.isArray(raw) || raw.some((one: any) => !Number.isSafeInteger(one?.pid) || one.pid <= 0 ||
+      !Number.isInteger(one.port) || one.port < 1 || one.port > 65535 || typeof one.exe !== "string" ||
+      (one.started !== undefined && (typeof one.started !== "string" || !/^\d+$/.test(one.started)))))
+      throw new Error("启动记录格式无效");
+    return raw;
+  } catch (error: any) {
+    if (error?.code !== "ENOENT") recordError = "启动记录损坏或无法读取，拒绝停止服务";
     return [];
   }
 })();
 
+let recordSave = Promise.resolve();
 async function saveStartRecords() {
-  try {
+  const snapshot = JSON.stringify(startRecords.slice(-20), null, 2);
+  recordSave = recordSave.catch(() => {}).then(async () => {
+    if (recordError) throw new Error(recordError);
     await mkdir(dirname(START_RECORD), { recursive: true });
-    await writeFile(START_RECORD, JSON.stringify(startRecords.slice(-20), null, 2), "utf8");
-  } catch {
-    // 记不住就算了，下次只能退回按路径认人
-  }
+    const temp = START_RECORD + "." + process.pid + ".tmp";
+    await writeFile(temp, snapshot, "utf8");
+    await rename(temp, START_RECORD);
+  });
+  await recordSave;
 }
 
 /** 记下自己拉起来的那个 pid。 */
-async function rememberStart(pid: number | null | undefined, port: number, exe: string) {
+async function rememberStart(child: ChildProcess, port: number, exe: string) {
+  const pid = child.pid;
   if (!pid) return;
+  const started = await processStarted(pid);
+  if (!started || child.exitCode !== null || child.signalCode !== null)
+    throw new Error(`无法确认新进程 ${pid} 的启动时间或进程已退出，未登记归属`);
   startRecords = startRecords.filter((one) => one.pid !== pid);
-  startRecords.push({ pid, port, exe, at: new Date().toISOString() });
+  startRecords.push({ pid, port, exe, at: new Date().toISOString(), started });
   await saveStartRecords();
 }
 
-/** 自己拉起来的 pid 名单（按端口过滤）。空集合表示这份记录没有：宿主重启过，或者从来没起过。 */
+/** 自己拉起来的 pid 名单（按端口过滤）。空集合不授予停止其他进程的权限。 */
 function ownPids(port?: number) {
   const live = new Set<number>();
   for (const one of startRecords) if (port === undefined || one.port === port) live.add(one.pid);
@@ -450,29 +471,22 @@ async function killPort(port: number, match: ((name: string) => boolean) | null,
       refused.push({ pid, name: `${name}，找不到本实例的程序路径，认不出归属`, port });
       continue;
     }
-    // 有启动记录时只认记下的那个 pid：两个实例共用同一套 runtime、只是端口不同，
-    // 光比程序路径会把别人那份当成自己的杀掉。
-    if (own.size) {
-      if (!own.has(pid)) {
-        refused.push({
-          pid,
-          name: `${name}，不是本实例拉起来的（本实例记着的是 PID ${[...own].join("/")}）`,
-          port,
-        });
-        continue;
-      }
-      targets.push(pid);
+    const record = startRecords.find((one) => one.pid === pid && one.port === port);
+    if (recordError || !own.has(pid) || !record?.started || !samePath(record.exe, expectedPath)) {
+      refused.push({ pid, name: recordError || name + "，缺少含启动时间的本实例记录，拒绝按路径猜归属", port });
       continue;
     }
-    const real = await imagePath(pid);
-    if (!samePath(real, expectedPath)) {
-      refused.push({ pid, name: real ? `${name} @ ${real}，期望 ${expectedPath}` : `${name}，读不到可执行文件路径，认不出归属`, port });
-      continue;
-    }
-    targets.push(pid);
-  }
-  for (const pid of targets) {
-    execFile("taskkill.exe", ["/PID", String(pid), "/T", "/F"], { windowsHide: true, timeout: 5_000 }, () => {});
+    // 固定 Process 句柄后核对身份，通过同一对象结束，避免检查后 taskkill 的 PID 复用窗口。
+    const quote = (value: string) => "'" + value.replace(/'/g, "''") + "'";
+    const cmd = "$ErrorActionPreference='Stop'; $target=Get-Process -Id " + pid +
+      "; $handle=$target.Handle; if ($target.StartTime.ToUniversalTime().Ticks.ToString() -ne " + quote(record.started) +
+      " -or $target.Path -ine " + quote(expectedPath) + ") { throw '进程身份不匹配' }; $target.Kill()";
+    const killed = await new Promise<boolean>((resolve) => {
+      execFile("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", cmd],
+        { windowsHide: true, timeout: 5_000 }, (err) => resolve(!err));
+    });
+    if (killed) targets.push(pid);
+    else refused.push({ pid, name: name + "，身份校验或停止失败", port });
   }
   const deadline = Date.now() + 5000;
   while (targets.length && Date.now() < deadline) {
@@ -494,7 +508,7 @@ async function gsvStop(cfg: GsvConfig) {
     : plan.exe
       ? await killPort(plan.port, (name) => /^python/i.test(name), plan.exe, ownPids(plan.port))
       : { stopped: false, pids: [] as number[], refused: [] as any[] };
-  await forgetStart([...main.pids, ...side.pids]);
+  await forgetStart([...(main.stopped ? main.pids : []), ...(side.stopped ? side.pids : [])]);
   return {
     stopped: main.stopped || side.stopped,
     pids: [...main.pids, ...side.pids],
