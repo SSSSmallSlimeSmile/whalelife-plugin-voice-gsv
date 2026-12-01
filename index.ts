@@ -446,6 +446,42 @@ function samePath(a: string, b: string) {
   return Boolean(a) && Boolean(b) && n(a) === n(b);
 }
 
+/** 读某个 PID 的可执行文件全路径。读不到返回空串。 */
+function processPath(pid: number): Promise<string> {
+  return new Promise((resolve) => {
+    execFile("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command",
+      `(Get-Process -Id ${pid} -ErrorAction Stop).Path`],
+      { windowsHide: true, timeout: 10_000 }, (err, stdout) => resolve(!err && stdout ? stdout.trim().replace(/^"|"$/g, "") : ""));
+  });
+}
+
+/**
+ * 人工确认一个已经在跑的 PID，给它补一条含启动时间的登记。
+ * 只补账，不额外授予权限：之后仍然走 killPort 那套「句柄 + 启动时间 + 路径」核对。
+ * 路径或端口对不上一律不收（宁可停下不了，也不认错人）。
+ */
+async function adoptPid(cfg: GsvConfig, pid: number): Promise<string> {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return `PID ${pid} 不是有效进程号，没收编`;
+  if (startRecords.some((one) => one.pid === pid && one.started)) return "";
+  const plan = sidecarPlan(cfg);
+  const spots = [{ port: cfg.port, exe: cfg.exe, label: "引擎" }];
+  if (plan.port && plan.port !== cfg.port && plan.exe) spots.push({ port: plan.port, exe: plan.exe, label: "文本前端" });
+  const wanted = spots.map((one) => one.port).join("/");
+  for (const spot of spots) {
+    if (!spot.exe) continue;
+    if (!(await pidByPort(spot.port)).includes(pid)) continue;
+    const real = await processPath(pid);
+    if (!samePath(real, spot.exe)) return `PID ${pid} 的程序是 ${real || "(读不到)"}，跟本实例的 ${spot.label} 对不上，没收编`;
+    const started = await processStarted(pid);
+    if (!started) return `读不到 PID ${pid} 的启动时间，没收编`;
+    startRecords = startRecords.filter((one) => one.pid !== pid);
+    startRecords.push({ pid, port: spot.port, exe: spot.exe, at: new Date().toISOString(), started });
+    await saveStartRecords();
+    return `已把人认下的 PID ${pid} 补登记为${spot.label}（端口 ${spot.port}）`;
+  }
+  return `PID ${pid} 不在 ${wanted} 上监听，不像是本实例的进程，没收编`;
+}
+
 /**
  * 按端口杀，但先认人：映像名对不上就不动它（端口被别的程序占着也不能一锅端）。
  * 给了期望路径时再比一次可执行文件全路径——两个实例都是 gsv_server.exe，光看进程名分不出谁是谁。
@@ -499,7 +535,12 @@ async function killPort(port: number, match: ((name: string) => boolean) | null,
 }
 
 /** 引擎和文本前端都停。两个端口各杀一次，主引擎先走。映像名对不上的拒绝动。 */
-async function gsvStop(cfg: GsvConfig) {
+async function gsvStop(cfg: GsvConfig, trust: number[] = []) {
+  const adopted: string[] = [];
+  for (const pid of trust) {
+    const one = await adoptPid(cfg, pid);
+    if (one) adopted.push(one);
+  }
   const plan = sidecarPlan(cfg);
   const want = cfg.exe ? basename(cfg.exe).toLowerCase() : "";
   const main = await killPort(cfg.port, want ? (name) => name.toLowerCase() === want : null, cfg.exe, ownPids(cfg.port));
@@ -511,6 +552,7 @@ async function gsvStop(cfg: GsvConfig) {
   await forgetStart([...(main.stopped ? main.pids : []), ...(side.stopped ? side.pids : [])]);
   return {
     stopped: main.stopped || side.stopped,
+    adopted,
     pids: [...main.pids, ...side.pids],
     refused: [...main.refused, ...side.refused],
     sidecarStopped: side.stopped,
@@ -522,8 +564,9 @@ async function gsvStop(cfg: GsvConfig) {
 }
 
 /** 停服务的回执：杀掉的、被拒绝的都写出来，不把「没动」说成「已结束」。 */
-function stopMessage(r: { stopped: boolean; pids: number[]; refused: { pid: number; name: string; port: number }[]; sidecarSkipped?: string }, cfg: GsvConfig) {
+function stopMessage(r: { stopped: boolean; adopted?: string[]; pids: number[]; refused: { pid: number; name: string; port: number }[]; sidecarSkipped?: string }, cfg: GsvConfig) {
   const parts: string[] = [];
+  for (const one of r.adopted ?? []) parts.push(one);
   if (r.sidecarSkipped) parts.push(r.sidecarSkipped);
   if (r.pids.length) parts.push(`已尝试结束 PID ${r.pids.join(", ")}。${r.stopped ? "至少一个目标端口已确认释放" : "未能确认目标端口已释放，进程可能已退出"}`);
   for (const one of r.refused) parts.push(`端口 ${one.port} 上的 PID ${one.pid} 没动：${one.name}`);
@@ -1300,12 +1343,26 @@ export async function apply(ctx: Context) {
 
   ctx.tools.register({
     name: "gsv_stop",
-    description: "按端口找 PID 并结束语音服务进程（连子进程一起）。",
-    schema: { type: "object", properties: {} },
+    description:
+      "按端口找 PID 并结束语音服务进程（连子进程一起）。只停本实例亲手拉起来的那些；旧版登记缺启动时间时会拒绝，把 PID 填进 trust_pid 人工确认一次。",
+    schema: {
+      type: "object",
+      properties: {
+        trust_pid: {
+          type: ["number", "array"],
+          items: { type: "number" },
+          description: "人工确认过的 PID（可给一个或多个）：路径和端口都对得上才补登记，然后照常停。",
+        },
+      },
+    },
     danger: "ask",
-    run: safe(async () => {
+    run: safe(async (args: any) => {
       await reload();
-      const r = await gsvStop(g);
+      const raw = args?.trust_pid;
+      const trust = (Array.isArray(raw) ? raw : raw === undefined || raw === null ? [] : [raw])
+        .map((one: any) => Number(one))
+        .filter((one: number) => Number.isSafeInteger(one) && one > 0);
+      const r = await gsvStop(g, trust);
       referSync = { ok: false, at: 0, key: "", error: "发出停止请求后需重新同步默认音色" };
       return stopMessage(r, g);
     }),
@@ -1354,10 +1411,14 @@ export async function apply(ctx: Context) {
     }
   });
 
-  ctx.web.api("/plugins/voice-gsv/stop", async (_req: any, res: any) => {
+  ctx.web.api("/plugins/voice-gsv/stop", async (req: any, res: any) => {
     try {
       await reload();
-      const r = await gsvStop(g);
+      const body: any = await readBody(req);
+      const trust = (Array.isArray(body?.trust_pid) ? body.trust_pid : body?.trust_pid === undefined || body?.trust_pid === null ? [] : [body.trust_pid])
+        .map((one: any) => Number(one))
+        .filter((one: number) => Number.isSafeInteger(one) && one > 0);
+      const r = await gsvStop(g, trust);
       referSync = { ok: false, at: 0, key: "", error: "发出停止请求后需重新同步默认音色" };
       return replyJson(res, 200, {
         ok: true,
