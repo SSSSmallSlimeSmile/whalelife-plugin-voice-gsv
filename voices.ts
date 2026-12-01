@@ -4,15 +4,15 @@
  *  这条不生成音频，不计费。探不到就退回 stella / tide。
  */
 export async function probeVoices(
-  cfg: any,
-  fallbackKey: string,
+  target: { url: string; key: string },
 ): Promise<{ voices: string[]; source: string; note?: string }> {
-  const key = String(cfg?.cloud_key ?? "").trim() || String(fallbackKey ?? "").trim();
-  if (!key) throw new Error("没配 DeepSeek 的 key，主配置里也没找到 deepseek 的 provider");
+  // 凭据由调用方解析好了再传进来，这里不做任何主配置回落。
+  const key = String(target?.key ?? "").trim();
+  if (!key) throw new Error("没有可用的云端凭据");
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 20_000);
   try {
-    const res = await fetch(String(cfg?.cloud_url || "https://api.deepseek.com/v1/tools/tts"), {
+    const res = await fetch(String(target?.url || ""), {
       method: "POST",
       headers: { Authorization: "Bearer " + key, "Content-Type": "application/json" },
       body: JSON.stringify({ text: "测", voice_id: "__probe__", format: "wav", filter_markdown: true }),

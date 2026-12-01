@@ -578,6 +578,19 @@ function stopMessage(r: { stopped: boolean; adopted?: string[]; pids: number[]; 
 }
 
 /** 等引擎真就绪：看 /health 报的 ready，不是端口通了就算。超时返回当时的状态。 */
+async function waitSidecar(cfg: GsvConfig, ms: number) {
+  const plan = sidecarPlan(cfg);
+  if (!plan.port) return { port: 0, health: null as any, ready: false, configured: false };
+  const deadline = Date.now() + ms;
+  let health: any = null;
+  do {
+    health = await readHealth(plan.port, cfg.host).catch(() => null);
+    if (health?.ready) return { port: plan.port, health, ready: true, configured: true };
+    await new Promise((r) => setTimeout(r, 1000));
+  } while (Date.now() < deadline);
+  return { port: plan.port, health, ready: false, configured: true };
+}
+
 async function waitEngine(cfg: GsvConfig, ms: number) {
   const deadline = Date.now() + ms;
   let portUp = false;
@@ -596,19 +609,6 @@ function expand(value: unknown): string {
   const raw = typeof value === "string" ? value.trim() : "";
   const hit = /^\$\{ENV:([A-Za-z_][A-Za-z0-9_]*)\}$/.exec(raw);
   return hit ? String(process.env[hit[1]] ?? "").trim() : raw;
-}
-
-/** 云端没单独填 key 时，读主配置里 id 含 deepseek 的 provider。 */
-function mainConfigKey(): string {
-  try {
-    const file = join(HERE, "..", "..", "config", "config.json");
-    const raw = JSON.parse(readFileSync(file, "utf8"));
-    const list = Array.isArray(raw?.providers) ? raw.providers : [];
-    const found = list.find((one: any) => String(one?.id ?? "").includes("deepseek"));
-    return expand(found?.api_key);
-  } catch {
-    return "";
-  }
 }
 
 export async function apply(ctx: Context) {
@@ -771,9 +771,11 @@ export async function apply(ctx: Context) {
         where: `模型配置「${link.name}」`,
       };
     }
-    const key = expand(cfg.cloud_key) || mainConfigKey();
+    // 只用本插件自己填的凭据。宿主主配置里的 key 属于那个 provider，
+    // 不该被拿来打插件自设的地址——要复用宿主的模型凭据，请在引擎里选一个 tts 模型。
+    const key = expand(cfg.cloud_key);
     if (!key) {
-      throw new Error("没选 tts 模型，本插件也没填云端 Key，主配置里也找不到 deepseek 的 provider");
+      throw new Error("没填云端 Key。要复用宿主里的模型凭据，请在「引擎」里选一个 tts 模型；用自定义地址就得自己填 Key");
     }
     return {
       url: String(cfg.cloud_url || "https://api.deepseek.com/v1/tools/tts"),
@@ -1321,7 +1323,12 @@ export async function apply(ctx: Context) {
       const r = await gsvStart(g, { info: (m) => ctx.logger.info(m), warn: (m) => ctx.logger.warn(m) });
       if (!r.started) {
         const sc: any = (r as any).sidecar;
-        if (sc?.started) return `引擎本来就在跑（${g.host}:${g.port}）；文本前端刚才没在，已经补起（端口 ${sc.port}）。`;
+        if (sc?.started) {
+          const side = await waitSidecar(g, g.start_wait_ms);
+          return side.ready
+            ? `引擎本来就在跑（${g.host}:${g.port}）；文本前端刚才没在，已经补起并就绪（端口 ${sc.port}，预热 ${side.health?.warm_ms ?? "?"} ms）。`
+            : `引擎本来就在跑（${g.host}:${g.port}）；文本前端刚才没在，补起来了但 ${Math.round(g.start_wait_ms / 1000)} 秒内没报 ready（端口 ${sc.port}），这时英文和多语种合成会 503/500。`;
+        }
         return `没做：${r.reason}${sc && sc.reason ? `（文本前端：${sc.reason}）` : ""}`;
       }
       const scNote = r.sidecar?.started ? `，文本前端也起了（端口 ${r.sidecar.port}）` : `，文本前端没起：${r.sidecar?.reason ?? "未知"}（它不在，英文和多语种会 500）`;
@@ -1329,13 +1336,14 @@ export async function apply(ctx: Context) {
       const up = await waitEngine(g, g.start_wait_ms);
       if (!up.portUp) return `已拉起，但 ${Math.round(g.start_wait_ms / 1000)} 秒内端口还没通，看日志 ${g.log}`;
       if (!up.ready) return `端口通了，但引擎没报 ready（${JSON.stringify(up.health)}），看日志 ${g.log}`;
-      const plan = sidecarPlan(g);
-      const sc = plan.port ? await readHealth(plan.port, g.host) : null;
-      const scState = sc?.ready
-        ? `，文本前端已就绪（预热 ${sc.warm_ms ?? "?"} ms）`
-        : sc
-          ? "，文本前端还在预热"
-          : "，文本前端没起";
+      // 引擎 ready 不等于能合成：文本前端还在预热时 /g2p 会 503。这里是等两端都 ready 才说「已就绪」。
+      const side = await waitSidecar(g, g.start_wait_ms);
+      if (side.configured && !side.ready) {
+        return `引擎已就绪（${g.host}:${g.port}），但文本前端 ${Math.round(g.start_wait_ms / 1000)} 秒内没报 ready（端口 ${side.port}，最后一次读数 ${JSON.stringify(side.health)}），这时英文和多语种合成会 503/500。看日志 ${g.log}`;
+      }
+      const scState = side.ready
+        ? `，文本前端已就绪（预热 ${side.health?.warm_ms ?? "?"} ms）`
+        : "，没配文本前端（英文和多语种会 500）";
       const synced = await syncRefer(true);
       return `已就绪（${g.host}:${g.port}）${scState}${synced ? "，默认音色已同步" : referSync.error ? `，默认音色没同步上：${referSync.error}` : ""}`;
     }),
@@ -1538,7 +1546,7 @@ export async function apply(ctx: Context) {
   ctx.web.api("/plugins/voice-gsv/voices", async (_req: any, res: any) => {
     try {
       await reload();
-      const found = await probeVoices(cfg, mainConfigKey());
+      const found = await probeVoices(cloudTarget());
       return replyJson(res, 200, { ok: true, ...found });
     } catch (error: any) {
       return replyJson(res, 500, { ok: false, error: error?.message ?? String(error) });
