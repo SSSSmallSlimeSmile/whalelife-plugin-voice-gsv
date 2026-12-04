@@ -426,7 +426,7 @@ export function renderPage(cfg: any, status: any = {}, ttsList: any[] = []): str
 <p class="pg-tip">选「本地 gsv.cpp（自己的音色）」时，这一页是灰的、填了也不生效。选「DeepSeek 云端」或某个「文字转语音」模型时才用得上。</p>
 
 <div class="pg-pair" id="cloudrow">
-  <div class="pg-item"><div class="pg-row"><label class="pg-label" for="cloud_key">云端 API Key</label><input type="password" id="cloud_key" value="${esc(c.cloud_key)}" placeholder="留空就用主配置里 DeepSeek 那把"${dis || (fromModel ? " disabled" : "")}><p class="pg-hint">留空会自动读主配置里 id 含 deepseek 的 provider。</p></div></div>
+  <div class="pg-item"><div class="pg-row"><label class="pg-label" for="cloud_key">云端 API Key</label><input type="password" id="cloud_key" value="${esc(c.cloud_key)}" placeholder="用自定义地址时必填专用 Key"${dis || (fromModel ? " disabled" : "")}><p class="pg-hint">自定义地址：必须在这里填专用 Key，留空会直接报错。要复用宿主里的凭据：在「引擎」页选一个已配置的云端「文字转语音」模型，这一格不生效。</p></div></div>
   <div class="pg-item"><div class="pg-row"><label class="pg-label" for="cloud_voice">云端音色</label><select id="cloud_voice"${dis}>${voiceOptions(c.cloud_voice)}</select><p class="pg-hint">云端没有音色列表接口，点「检测」让它自己报一遍；本地引擎在跑时也能点，只作备份用<button class="btn" type="button" id="loadvoices">检测云端音色</button></p></div></div>
 </div>
 </section>
