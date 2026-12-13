@@ -29,7 +29,7 @@ const DEFAULTS = {
   url: "http://127.0.0.1:9880",
   ref_audio: "",
   prompt_text: "或许我也曾向往过这种力量，但那更像是一种讽刺。",
-  text_lang: "zh",
+  text_lang: "auto",
   prompt_lang: "zh",
   speed: 1.1,
   voice: "",
@@ -1730,6 +1730,18 @@ export async function apply(ctx: Context) {
 
   // ── 伴随行为 ──────────────────────────────────────────
   // 网页里打字也念。F9 那几轮由耳朵调 mouth_say，这里跳过，免得念两遍。
+  /** 宿主给临时资料回合写的占位话，念出来只是一句噪音。 */
+  const TRANSIENT_NOTE = "本轮使用了临时资料，完整回复不保存；实际动作及结果以已保存的工具回执为准。";
+  function stripTransientNote(input: string): string {
+    const text = String(input ?? "").split(TRANSIENT_NOTE).join("").trim();
+    // 措辞若有微调（全半角、换行），按特征整句丢掉
+    return text
+      .split(/(?<=[。！？!?\n])/)
+      .filter((line) => !(line.includes("临时资料") && line.includes("回执为准")))
+      .join("")
+      .trim();
+  }
+
   ctx.on("channel/reply", async (ev: any) => {
     try {
       if (ev?.role !== "assistant") return;
@@ -1742,7 +1754,7 @@ export async function apply(ctx: Context) {
       const scope = String(cfg.auto_scope || "f9");
       if (scope !== "all" && scope !== "lead") return;
       // 「只念开头」那一档：截到第一段，长回复不至于念上好几分钟。
-      const raw = String(ev?.text ?? "");
+      const raw = stripTransientNote(String(ev?.text ?? ""));
       const text = scope === "lead" ? leadParagraph(raw) : raw.trim();
       if (!text) return;
       enqueue(text);

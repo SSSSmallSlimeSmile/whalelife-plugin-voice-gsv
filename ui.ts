@@ -48,7 +48,7 @@ export function sanitize(input: any): { top: Record<string, unknown>; gsv: Recor
   if ("ref_audio" in src) top.ref_audio = text(src.ref_audio);
   if ("prompt_text" in src) top.prompt_text = text(src.prompt_text);
   if ("text_lang" in src) {
-    const value = text(src.text_lang) || "zh";
+    const value = text(src.text_lang) || "auto";
     if (/^[A-Za-z_]{2,12}$/.test(value)) top.text_lang = value;
   }
   if ("prompt_lang" in src) {

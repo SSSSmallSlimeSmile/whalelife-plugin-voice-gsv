@@ -39,7 +39,7 @@ function readNumber(s: string): string {
     .join("点");
 }
 
-/** 字母在中文里的近似读音，用于被中文包住的单个字母。 */
+/** 字母在中文里的近似读音。只在中文白名单里逐字母拼读时用得上（见 cnReadings），不再自动替换正文。 */
 const LETTER: Record<string, string> = {
   A: "诶", B: "必", C: "西", D: "迪", E: "伊", F: "艾弗", G: "吉", H: "艾尺",
   I: "艾", J: "杰", K: "开", L: "艾勒", M: "艾姆", N: "艾恩", O: "欧", P: "皮",
@@ -148,11 +148,9 @@ export function normalizeForSpeech(input: string, keep: string[] = KEEP_DEFAULT,
   s = s.replace(/(?<![A-Za-z0-9.])(?:\d+(?:\.\d+)+|\d+)(?![A-Za-z0-9])/g, (m: string, offset: number) =>
     nearChinese(s, offset, m.length) ? readNumber(m) : m,
   );
-  s = s.replace(
-    /(?<![\u4e00-\u9fa5A-Za-z])([A-Z])(?![\u4e00-\u9fa5A-Za-z]*[A-Za-z])/g,
-    (m: string, ch: string, offset: number) => (nearChinese(s, offset, m.length) ? LETTER[ch] ?? ch : m),
-  );
-  s = s.replace(/([\u4e00-\u9fa5])\s*([A-Z])\s*(?=[\u4e00-\u9fa5])/g, (_m, pre: string, ch: string) => pre + (LETTER[ch] ?? ch));
+  // 斜杠串（B/A/C、A/B/C/D）：斜杠送进引擎会被念成「斜杠」，先换成顿号，
+  // 再由下面单字母规则决定读近似音还是原样留。
+  s = s.replace(/(?<![A-Za-z0-9])([A-Z])(?:\s*\/\s*[A-Z])+(?![A-Za-z0-9])/g, (m: string) => m.replace(/\s*\/\s*/g, "、"));
   s = s.replace(/→/g, "变成");
   s = s.replace(/\u0001(\u0002+)\u0001/g, (_m: string, marks: string) => stash[marks.length - 1] ?? "");
   return s;
