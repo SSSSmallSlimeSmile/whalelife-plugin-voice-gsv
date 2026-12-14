@@ -764,6 +764,23 @@ export async function apply(ctx: Context) {
     return e === "tts:" + SELF_TTS_ID;
   }
 
+  /** 选了宿主里「嗓子自己那条」模型时：先向宿主核实它还活着（删了/停用了会抛），并跟随它的地址。
+   *  返回 null = engine 就是 local，独立本地运行，不看宿主模型。 */
+  function selfModelBase(): string | null {
+    const e = String(cfg.engine ?? "local").trim();
+    if (e !== "tts:" + SELF_TTS_ID) return null;
+    const link = ctx.models.connection(SELF_TTS_ID);
+    const proto = String(link.protocol ?? "");
+    if (proto && proto !== "voice-gsv") throw new Error(`引擎选的是嗓子自己那条模型，但它的协议是 ${proto}`);
+    const base = String(link.base_url ?? "").trim().replace(/\/+$/, "");
+    return base || null;
+  }
+
+  /** 本地合成基地址：选宿主模型就用它的 base_url，否则用 cfg.url。 */
+  function localBase(): string {
+    return selfModelBase() ?? String(cfg.url || "").replace(/\/+$/, "");
+  }
+
   /** 云端合成要的三样：地址、key、音色。配了 tts 模型就用模型配置，否则用本插件自己填的。 */
   function cloudTarget() {
     const engine = String(cfg.engine ?? "local").trim();
@@ -772,6 +789,8 @@ export async function apply(ctx: Context) {
       : String(cfg.cloud_model ?? "").trim();
     if (id) {
       const link = ctx.models.connection(id);
+      if (link.type !== "tts") throw new Error(`模型配置「${link.name}」不是文字转语音类型`);
+      if (link.protocol !== "openai-compatible") throw new Error(`「${link.name}」的协议是 ${link.protocol}，嗓子云端只认 OpenAI 兼容的 /tools/tts`);
       const key = expand(link.api_key);
       if (!key) throw new Error(`模型配置「${link.name}」里没有可用的 key`);
       return {
@@ -1041,7 +1060,7 @@ export async function apply(ctx: Context) {
     const key = `${picked.ref_audio}|${picked.prompt_text}`;
     if (!force && referSync.key === key && Date.now() - referSync.at < REFER_RETRY_MS) return referSync.ok;
     try {
-      const res = await fetch(`${cfg.url}/change_refer`, {
+      const res = await fetch(`${localBase()}/change_refer`, {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
@@ -1103,8 +1122,9 @@ export async function apply(ctx: Context) {
   async function postTts(payload: Record<string, unknown>): Promise<Buffer> {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), Number(cfg.timeout_ms) || 120_000);
+    const base = localBase();
     try {
-      const res = await fetch(`${cfg.url}/tts`, {
+      const res = await fetch(`${base}/tts`, {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify(payload),
@@ -1121,7 +1141,7 @@ export async function apply(ctx: Context) {
       if (controller.signal.aborted) throw new Error("语音合成超时");
       if (typeof error?.message === "string" && error.message.startsWith("语音合成失败")) throw error;
       if (typeof error?.message === "string" && error.message.includes("音频太小")) throw error;
-      throw new Error(`连不上 GPT-SoVITS（${cfg.url}）：${error?.message ?? error}`);
+      throw new Error(`连不上 GPT-SoVITS（${base}）：${error?.message ?? error}`);
     } finally {
       clearTimeout(timer);
     }
@@ -1392,7 +1412,14 @@ export async function apply(ctx: Context) {
       await reload();
       const status = { ...(await gsvStatus(g)), host: g.host, port: g.port, earInstalled: await hasEar(ctx.tools) };
       res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" });
-      res.end(renderPage(cfg, status, ctx.models.list("tts")));
+      let ttsModels: any[] = [];
+      try {
+        ttsModels = ctx.models.list("tts");
+      } catch (error: any) {
+        ctx.logger?.warn?.(`嗓子设置页：读不到宿主 TTS 模型列表：${String(error?.message ?? error)}`);
+        ttsModels = [];
+      }
+      res.end(renderPage(cfg, status, ttsModels));
     },
     { title: "嗓子", navigation: true },
   );
