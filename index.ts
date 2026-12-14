@@ -770,15 +770,44 @@ export async function apply(ctx: Context) {
     const e = String(cfg.engine ?? "local").trim();
     if (e !== "tts:" + SELF_TTS_ID) return null;
     const link = ctx.models.connection(SELF_TTS_ID);
+    if (link.type !== "tts") throw new Error(`模型配置「${link.name}」不是文字转语音类型`);
     const proto = String(link.protocol ?? "");
-    if (proto && proto !== "voice-gsv") throw new Error(`引擎选的是嗓子自己那条模型，但它的协议是 ${proto}`);
+    if (proto !== "voice-gsv") throw new Error(`引擎选的是嗓子自己那条模型，但它的协议是 ${proto || "空"}`);
     const base = String(link.base_url ?? "").trim().replace(/\/+$/, "");
-    return base || null;
+    if (!base) throw new Error("嗓子模型没有配置合成地址");
+    return base;
   }
 
   /** 本地合成基地址：选宿主模型就用它的 base_url，否则用 cfg.url。 */
   function localBase(): string {
     return selfModelBase() ?? String(cfg.url || "").replace(/\/+$/, "");
+  }
+
+  // 模型地址用于请求和探测。进程的启动参数、PID 归属仍由本机配置决定。
+  function engineTarget() {
+    const bound = selfModelBase();
+    if (!bound) return { host: g.host, port: g.port, base: String(cfg.url || "").replace(/\/+$/, ""), managed: true };
+    const url = new URL(bound);
+    if (!["http:", "https:"].includes(url.protocol)) throw new Error("嗓子模型地址需要 HTTP 或 HTTPS");
+    const host = url.hostname.replace(/^\[|\]$/g, "");
+    const port = Number(url.port || (url.protocol === "https:" ? 443 : 80));
+    return { host, port, base: bound, managed: host === g.host && port === g.port };
+  }
+
+  async function engineStatus() {
+    const target = engineTarget();
+    const { host, port } = target;
+    if (target.managed) return { ...await gsvStatus(g), host, port, base: target.base };
+    return { host, port, open: await portOpen(port, host), pids: [], sidecar: null, base: target.base };
+  }
+
+  async function startEngine(target = engineTarget()) {
+    if (!target.managed) {
+      if (await portOpen(target.port, target.host))
+        return { started: false as const, reason: `绑定引擎已在运行（${target.host}:${target.port}）` };
+      throw new Error(`绑定地址 ${target.host}:${target.port} 与本机启动配置 ${g.host}:${g.port} 不一致，未启动本机进程`);
+    }
+    return gsvStart(g, { info: (m) => ctx.logger.info(m), warn: (m) => ctx.logger.warn(m) });
   }
 
   /** 云端合成要的三样：地址、key、音色。配了 tts 模型就用模型配置，否则用本插件自己填的。 */
@@ -1052,15 +1081,20 @@ export async function apply(ctx: Context) {
    * 把当前音色设成引擎的默认参考音。设过之后 /tts 可以不带 ref_audio_path 与 prompt_text，
    * 少两个每轮都要逐字对上的字段（写错一个字音色就飘）。
    */
-  async function syncRefer(force = false): Promise<boolean> {
+  function referKey(base: string, picked: ReturnType<typeof resolveVoice>) {
+    return JSON.stringify([base, picked.ref_audio, picked.prompt_text, picked.prompt_lang]);
+  }
+
+  async function syncRefer(force = false, endpoint?: string): Promise<boolean> {
     if (!engineIsLocal()) return referSync.ok;
     if (cfg.sync_default_refer === false) return referSync.ok;
     const picked = resolveVoice(cfg);
     if (!picked.ref_audio) return referSync.ok;
-    const key = `${picked.ref_audio}|${picked.prompt_text}`;
+    const base = endpoint ?? localBase();
+    const key = referKey(base, picked);
     if (!force && referSync.key === key && Date.now() - referSync.at < REFER_RETRY_MS) return referSync.ok;
     try {
-      const res = await fetch(`${localBase()}/change_refer`, {
+      const res = await fetch(`${base}/change_refer`, {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
@@ -1083,8 +1117,9 @@ export async function apply(ctx: Context) {
     return referSync.ok;
   }
 
-  async function synth(text: string, speedOverride?: number, voiceName?: string): Promise<Buffer> {
-    if (!engineIsLocal()) return synthCloud(text);
+  async function synth(text: string, speedOverride?: number, voiceName?: string, endpoint?: string): Promise<Buffer> {
+    if (endpoint === undefined && !engineIsLocal()) return synthCloud(text);
+    const target = endpoint ?? localBase();
     // POST JSON：整段文本不进 URL。gsv.cpp 只收 JSON 体，不收 form（实测 form 报 bad json）。
     const picked = resolveVoice(cfg, voiceName);
     if (!picked.ref_audio) throw new Error("没配参考音频，念不了");
@@ -1102,27 +1137,26 @@ export async function apply(ctx: Context) {
       prompt_lang: picked.prompt_lang,
       prompt_text: picked.prompt_text,
     };
-    const pickedKey = `${picked.ref_audio}|${picked.prompt_text}`;
+    const pickedKey = referKey(target, picked);
     const omitRef = cfg.sync_default_refer !== false && referSync.ok && referSync.key === pickedKey;
     ctx.logger?.info?.(`合成：${omitRef ? "引擎已记默认音色，不带参考音字段" : "带参考音字段"}`);
     try {
-      return await postTts({ ...base, ...(omitRef ? {} : withRef) });
+      return await postTts(target, { ...base, ...(omitRef ? {} : withRef) });
     } catch (error: any) {
       if (!omitRef) throw error;
       // 引擎可能重启过，默认参考音跟着丢了。清掉标记，带上字段重打一次，顺手补一次同步。
       referSync = { ok: false, at: 0, key: "", error: "引擎可能重启过，默认音色丢了" };
       ctx.logger?.warn?.(`引擎没记住默认音色（${error?.message ?? error}），这一句改带参考音重打`);
-      const buf = await postTts({ ...base, ...withRef });
-      void syncRefer(true).catch(() => false);
+      const buf = await postTts(target, { ...base, ...withRef });
+      void syncRefer(true, target).catch(() => false);
       return buf;
     }
   }
 
   /** 真发一次 /tts，回音频字节。错误按类型翻成人话。 */
-  async function postTts(payload: Record<string, unknown>): Promise<Buffer> {
+  async function postTts(base: string, payload: Record<string, unknown>): Promise<Buffer> {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), Number(cfg.timeout_ms) || 120_000);
-    const base = localBase();
     try {
       const res = await fetch(`${base}/tts`, {
         method: "POST",
@@ -1160,15 +1194,18 @@ export async function apply(ctx: Context) {
     const check = () => {
       if (wantPlay && mine !== gen) throw new Error(CANCELLED);
     };
-    if (engineIsLocal() && !resolveVoice(cfg, voiceName).ref_audio) throw new Error("没配参考音频，念不了");
-    if (engineIsLocal() && !(await portOpen(g.port, g.host))) {
-      throw new Error(`GPT-SoVITS 没在跑（${g.host}:${g.port}）。用 gsv_start 起它。`);
-    }
-    if (engineIsLocal() && cfg.sync_default_refer !== false && !referSync.ok) {
-      await syncRefer().catch(() => false);
+    const target = engineIsLocal() ? engineTarget() : null;
+    if (target) {
+      if (!resolveVoice(cfg, voiceName).ref_audio) throw new Error("没配参考音频，念不了");
+      if (!(await portOpen(target.port, target.host))) {
+        throw new Error(`GPT-SoVITS 没在跑（${target.host}:${target.port}）。${target.managed ? "用 gsv_start 起它。" : "请检查绑定地址。"}`);
+      }
+      if (cfg.sync_default_refer !== false && (!referSync.ok || referSync.key !== referKey(target.base, resolveVoice(cfg)))) {
+        await syncRefer(false, target.base).catch(() => false);
+      }
     }
     check();
-    const buf = await synth(text, speed, voiceName);
+    const buf = await synth(text, speed, voiceName, target?.base);
     check();
     const file = await saveWav(buf);
     if (wantPlay) {
@@ -1323,9 +1360,10 @@ export async function apply(ctx: Context) {
     description: "查语音服务在不在：端口通不通、占用端口的 PID 是哪些。",
     schema: { type: "object", properties: {} },
     danger: "safe",
-    run: async () => {
+    run: safe(async () => {
       await reload();
-      const s = await gsvStatus(g);
+      const s = await engineStatus();
+      if (!s.sidecar) return `绑定引擎${s.open ? "在运行" : "连不上"}（${s.host}:${s.port}）`;
       const sc = s.sidecar.open
       ? s.sidecar.ready
         ? `在跑且已就绪（预热 ${s.sidecar.warm_ms ?? "?"} ms）`
@@ -1333,9 +1371,9 @@ export async function apply(ctx: Context) {
       : s.sidecar.configured
         ? "没起"
         : "没配";
-      if (!s.open) return `未在运行（${g.host}:${g.port} 连不上）；文本前端${sc}（端口 ${s.sidecar.port}）`;
-      return `在运行（${g.host}:${g.port}），PID：${s.pids.join(", ") || "查不到"}；文本前端${sc}（端口 ${s.sidecar.port}）`;
-    },
+      if (!s.open) return `未在运行（${s.host}:${s.port} 连不上）；文本前端${sc}（端口 ${s.sidecar.port}）`;
+      return `在运行（${s.host}:${s.port}），PID：${s.pids.join(", ") || "查不到"}；文本前端${sc}（端口 ${s.sidecar.port}）`;
+    }),
   });
 
   ctx.tools.register({
@@ -1349,7 +1387,7 @@ export async function apply(ctx: Context) {
     danger: "ask",
     run: safe(async (args: any) => {
       await reload();
-      const r = await gsvStart(g, { info: (m) => ctx.logger.info(m), warn: (m) => ctx.logger.warn(m) });
+      const r = await startEngine();
       if (!r.started) {
         const sc: any = (r as any).sidecar;
         if (sc?.started) {
@@ -1410,7 +1448,11 @@ export async function apply(ctx: Context) {
     "/plugins/voice-gsv/",
     async (_req: any, res: any) => {
       await reload();
-      const status = { ...(await gsvStatus(g)), host: g.host, port: g.port, earInstalled: await hasEar(ctx.tools) };
+      const state = await engineStatus().catch((error: any) => {
+        ctx.logger.warn(`嗓子设置页：${error?.message ?? error}`);
+        return null;
+      });
+      const status = { open: state?.open ?? false, pids: state?.pids ?? [], earInstalled: await hasEar(ctx.tools) };
       res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" });
       let ttsModels: any[] = [];
       try {
@@ -1419,7 +1461,15 @@ export async function apply(ctx: Context) {
         ctx.logger?.warn?.(`嗓子设置页：读不到宿主 TTS 模型列表：${String(error?.message ?? error)}`);
         ttsModels = [];
       }
-      res.end(renderPage(cfg, status, ttsModels));
+      // 状态栏显示绑定目标，监听地址表单仍保留本机启动配置。
+      let html = renderPage(cfg, status, ttsModels);
+      if (!state || !state.sidecar) {
+        const label = state
+          ? `绑定引擎${state.open ? "在运行" : "连不上"}（${state.host}:${state.port}）`
+          : "绑定模型不可用，请检查模型配置";
+        html = html.replace(/(id="state">)[^<]*/, (_, tag) => tag + label);
+      }
+      res.end(html);
     },
     { title: "嗓子", navigation: true },
   );
@@ -1427,11 +1477,12 @@ export async function apply(ctx: Context) {
   ctx.web.api("/plugins/voice-gsv/status", async (_req: any, res: any) => {
     try {
       await reload();
-      const s = await gsvStatus(g);
+      const { base, ...status } = await engineStatus();
+      const synced = referSync.key === referKey(base, resolveVoice(cfg));
       return replyJson(res, 200, {
         ok: true,
-        status: { ...s, host: g.host, port: g.port },
-        referSync: { ok: referSync.ok, at: referSync.at, error: referSync.error },
+        status,
+        referSync: { ok: synced && referSync.ok, at: synced ? referSync.at : 0, error: synced ? referSync.error : "" },
         voiceWarning: staleVoice(cfg),
       });
     } catch (error: any) {
@@ -1442,7 +1493,7 @@ export async function apply(ctx: Context) {
   ctx.web.api("/plugins/voice-gsv/start", async (_req: any, res: any) => {
     try {
       await reload();
-      const r = await gsvStart(g, { info: (m) => ctx.logger.info(m), warn: (m) => ctx.logger.warn(m) });
+      const r = await startEngine();
       return replyJson(res, 200, {
         ok: true,
         started: r.started,
@@ -1684,7 +1735,7 @@ export async function apply(ctx: Context) {
   ctx.web.api("/plugins/voice-gsv/engine-models", async (_req: any, res: any) => {
     try {
       await reload();
-      const base = joinUrl(String(cfg.url || ""), "/models");
+      const base = joinUrl(localBase(), "/models");
       const ctrl = new AbortController();
       const timer = setTimeout(() => ctrl.abort(), 6000);
       const started = Date.now();
@@ -1803,11 +1854,18 @@ export async function apply(ctx: Context) {
   ctx.on("whalelife/ready", async () => {
     await reload();
     if (!g.auto_start) return;
-    if (await portOpen(g.port, g.host)) {
-      ctx.logger.info(`GSV 已在运行，不重复拉起（${g.host}:${g.port}）`);
+    let target: ReturnType<typeof engineTarget>;
+    try {
+      target = engineTarget();
+    } catch (error: any) {
+      ctx.logger.warn(`GSV 未拉起：${error?.message ?? error}`);
       return;
     }
-    const r = await gsvStart(g, { info: (m) => ctx.logger.info(m), warn: (m) => ctx.logger.warn(m) }).catch((error: any) => ({
+    if (await portOpen(target.port, target.host)) {
+      ctx.logger.info(`GSV 已在运行，不重复拉起（${target.host}:${target.port}）`);
+      return;
+    }
+    const r = await startEngine(target).catch((error: any) => ({
       started: false,
       reason: error?.message ?? String(error),
     }));
