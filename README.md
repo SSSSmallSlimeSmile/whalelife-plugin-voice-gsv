@@ -131,7 +131,7 @@ POST /plugins/voice-gsv/sync-refer   把当前音色设成引擎默认参考音
   "voices": [{ "name": "furina", "ref_audio": "...\\refs\\furina_ref23.wav", "prompt_text": "...", "prompt_lang": "zh" }],
   "ref_audio": "...\\refs\\furina_ref23.wav",
   "prompt_text": "参考音频对应的原文",
-  "text_lang": "zh",
+  "text_lang": "auto",
   "prompt_lang": "zh",
   "speed": 1.1,
   "max_chars": 110,
@@ -161,12 +161,18 @@ POST /plugins/voice-gsv/sync-refer   把当前音色设成引擎默认参考音
 | `max_chars` | `110` | 每段最多多少字，超了按句切 |
 | `pipe_sentences` | `true` | 句子级流水，见「已知短板」 |
 | `sync_default_refer` | `true` | 第一次念话前把当前音色同步给引擎，之后省略两个字段 |
+| `out_keep_days` | `7` | 输出目录里的 wav 保留几天，过期即清（1–365） |
+| `out_max_files` | `300` | 输出目录最多留几个 wav，超了从最旧的删（1–200000） |
 | `gsv.auto_start` | `false` | 跟随宿主启动。常驻占显存，默认关 |
 | `gsv.start_wait_ms` | `180000` | `gsv_start(wait:true)` 等 ready 的上限 |
 
 旧配置里的 `python` 键已不再读（那时引擎叫 `gsv.python`，换 gsv.cpp 后改名）。
 
 文本前端由插件管理，端口取显式 `sidecar_port` > 引擎参数里的 `--sidecar` > 9882；程序从 `gsv_server.exe` 往上找 `python\python.exe` 和 `frontend\text_sidecar.py`，也可用 `sidecar_exe` / `sidecar_script` 指定。引擎活着而前端单独死了，`gsv_start` 会把前端补起来并在回执里写明补的是哪一头。
+
+### 输出目录会自己清
+
+每次念话存的 wav 都在 `data/out`。启动 60 秒后清一次，之后每 6 小时一次：先删超过 `out_keep_days`（默认 7 天）的，剩下的还多于 `out_max_files`（默认 300 个）就从最旧的往下删。清理只动这一层目录里、文件名以 `.wav` 结尾的普通文件；目录是链接、路径对不上时整轮跳过。被删掉的那几条，聊天记录里 `[[voice:…]]` 就点不开了。
 
 ## 边界：做什么、不做什么
 
@@ -178,7 +184,7 @@ POST /plugins/voice-gsv/sync-refer   把当前音色设成引擎默认参考音
 
 ### 中英混排
 
-引擎自己判语种，`text_lang` 传什么都一样（同一句 `zh` / `auto` 出来的 wav 逐字节相同）。它把整段判成中文时，字母会按中文音素硬拼——「K 盘」「4.3 GB」就念歪了。
+`text_lang` 默认 `auto`，由引擎按句判语种：纯英文词按英文念。把它设成 `zh` 会把整段当中文、字母按中文音素硬拼（「K 盘」「4.3 GB」就念歪了）。0.6.3 起不再把正文里被中文夹住的单字母替换成近似音，单字母只在你显式加入「强制按中文念」名单时才逐字母拼读。
 
 `forSpeech` 只改「送进去会读歪」的几类：数字、盘符、被中文夹住的单个字母、箭头。成句英文不动。缩写怎么念由两栏名单决定，在「念出来」页：
 

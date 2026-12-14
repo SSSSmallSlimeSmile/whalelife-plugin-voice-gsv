@@ -92,7 +92,7 @@ async function cleanOutput(settings: Partial<Config>, signal: AbortSignal, warn:
   const cutoff = Date.now() - out_keep_days * 86_400_000;
   const files: { path: string; mtime: number; ino: number }[] = [];
   try {
-    if ((await lstat(root)).isSymbolicLink() || await realpath(root) !== root)
+    if ((await lstat(root)).isSymbolicLink() || !samePath(await realpath(root), root))
       throw new Error("输出目录含路径链接，跳过清理");
   } catch (error: any) {
     if (error?.code === "ENOENT") return 0;
@@ -119,7 +119,7 @@ async function cleanOutput(settings: Partial<Config>, signal: AbortSignal, warn:
     try {
       const current = await lstat(file.path);
       if (!current.isFile() || current.ino !== file.ino || current.mtimeMs !== file.mtime
-        || await realpath(file.path) !== file.path) continue;
+        || !samePath(await realpath(file.path), file.path)) continue;
       if (signal.aborted) break;
       await unlink(file.path);
       removed++;
