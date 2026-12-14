@@ -681,6 +681,11 @@ export async function apply(ctx: Context) {
   let gen = 0;
   const CANCELLED = "念话被打断";
 
+  // 清理参数存坏了（0、负数、非数字）就落回默认值，不让整轮清理停摆。
+  function cleanLimit(value: any, fallback: number, max: number): number {
+    const n = typeof value === "number" ? value : (typeof value === "string" && value.trim() !== "" ? Number(value) : NaN);
+    return Number.isFinite(n) && n >= 1 ? Math.min(max, Math.round(n)) : fallback;
+  }
   async function readSettings() {
     const saved = await ctx.config.read<any>("config.json");
     if (!saved || typeof saved !== "object" || Array.isArray(saved)) throw new Error("嗓子配置读取失败");
@@ -694,7 +699,10 @@ export async function apply(ctx: Context) {
         if (error?.code !== "ENOENT") throw new Error("嗓子配置读取失败，请检查配置后重试");
       }
     }
-    return saved;
+    const out: any = { ...saved };
+    out.out_keep_days = cleanLimit(out.out_keep_days, DEFAULTS.out_keep_days, 365);
+    out.out_max_files = cleanLimit(out.out_max_files, DEFAULTS.out_max_files, 200000);
+    return out;
   }
 
   async function reload() {
@@ -1747,6 +1755,9 @@ export async function apply(ctx: Context) {
       const saved = await readSettings();
       const merged: any = { ...saved, ...top };
       if (Object.keys(gsv).length) merged.gsv = { ...((saved?.gsv as any) ?? {}), ...gsv };
+      // 旧配置里存着的坏值存不进 top，但会留在 merged 里；写盘前顺手纠回默认。
+      merged.out_keep_days = cleanLimit(merged.out_keep_days, DEFAULTS.out_keep_days, 365);
+      merged.out_max_files = cleanLimit(merged.out_max_files, DEFAULTS.out_max_files, 200000);
       await ctx.config.save("config.json", merged);
       await reload();
       return replyJson(res, 200, { ok: true, saved: [...Object.keys(top), ...Object.keys(gsv).map((k) => "gsv." + k)], effective: { out_keep_days: merged.out_keep_days, out_max_files: merged.out_max_files } });

@@ -862,7 +862,11 @@ $("loadvoices").onclick = async () => {
     show("err", "没读到：" + (error && error.message ? error.message : error));
   }
 };
+let saveSeq = 0;
 async function saveAll() {
+  const seq = ++saveSeq;
+  const typedDays = $("out_keep_days").value;
+  const typedMax = $("out_max_files").value;
   show("wait", "保存中…");
   const body = {
     top: {
@@ -903,16 +907,32 @@ async function saveAll() {
   };
   try {
     const r = await post("/plugins/voice-gsv/save", body);
+    if (seq !== saveSeq) return;
     const saved = Array.isArray(r && r.saved) ? r.saved : [];
     const eff = (r && r.effective) || {};
     const missed = [];
     if (saved.indexOf("out_keep_days") < 0) missed.push("保留几天");
     if (saved.indexOf("out_max_files") < 0) missed.push("最多留几个");
-    if (typeof eff.out_keep_days === "number") $("out_keep_days").value = String(eff.out_keep_days);
-    if (typeof eff.out_max_files === "number") $("out_max_files").value = String(eff.out_max_files);
-    if (missed.length) show("err", "这个值不合法，没存（要大于 0 的整数）：" + missed.join("、") + "。已回填实际保存的数，其余字段已保存。");
+    const b: any = body;
+    const otherMissed = [];
+    [["port", "端口"], ["host", "主机"], ["engine", "合成引擎"], ["auto_scope", "自动念的范围"]].forEach(function (pair) {
+      const key = pair[0], label = pair[1];
+      const gsvHas = key in (b.gsv || {}), topHas = key in (b.top || {});
+      if (!gsvHas && !topHas) return;
+      const sent = gsvHas ? b.gsv[key] : b.top[key];
+      if (String(sent).trim() === "") return;
+      if (saved.indexOf((gsvHas ? "gsv." : "") + key) < 0) otherMissed.push(label);
+    });
+    let filled = false;
+    if (typeof eff.out_keep_days === "number" && $("out_keep_days").value === typedDays) { $("out_keep_days").value = String(eff.out_keep_days); filled = true; }
+    if (typeof eff.out_max_files === "number" && $("out_max_files").value === typedMax) { $("out_max_files").value = String(eff.out_max_files); filled = true; }
+    const parts = [];
+    if (missed.length) parts.push("这几个数不合法，没存（要 1 起的整数）：" + missed.join("、"));
+    if (otherMissed.length) parts.push("这几项没存：" + otherMissed.join("、"));
+    if (parts.length) show("err", parts.join("；") + "。" + (filled ? "已把实际保存的数填回框里。" : "") + "其余字段已保存。");
     else show("ok", "已保存。语音参数下一次念就生效；引擎参数（程序、参数、端口）下一次启动服务才用新的。");
   } catch (error) {
+    if (seq !== saveSeq) return;
     show("err", "保存失败：" + (error && error.message ? error.message : error));
   }
 }
