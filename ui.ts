@@ -112,6 +112,14 @@ export function sanitize(input: any): { top: Record<string, unknown>; gsv: Recor
     const n = Number(src.max_chars);
     if (Number.isFinite(n)) top.max_chars = Math.min(200, Math.max(40, Math.round(n)));
   }
+  if ("out_keep_days" in src) {
+    const n = Number(src.out_keep_days);
+    if (Number.isFinite(n) && n > 0) top.out_keep_days = Math.min(365, Math.max(1, Math.round(n)));
+  }
+  if ("out_max_files" in src) {
+    const n = Number(src.out_max_files);
+    if (Number.isFinite(n) && n >= 1) top.out_max_files = Math.min(200000, Math.max(1, Math.round(n)));
+  }
   if ("engine" in src) {
     const value = text(src.engine);
     if (value === "local" || value === "deepseek") top.engine = value;
@@ -379,6 +387,14 @@ export function renderPage(cfg: any, status: any = {}, ttsList: any[] = []): str
   <div class="pg-item"><div class="pg-row"><label class="pg-label" for="start_wait_ms">等待就绪上限（毫秒）</label><input type="number" id="start_wait_ms" step="1000" min="10000" max="600000" value="${esc(g.start_wait_ms)}"><p class="pg-hint">只在需要「等它真起来」时用，默认 180 秒。</p></div></div>
 </div>
 
+
+
+<p class="pg-sub">输出文件清理</p>
+<p class="pg-hint" style="margin:0 0 16px">每次念话存下的 wav 都在 data 的 out 目录里。启动 60 秒后清一次，之后每 6 小时一次：先删超过保留天数的，剩下的还多于上限就从最旧的开始删。被删掉的那几条在聊天记录里点不开——只留你设的量。</p>
+<div class="pg-pair">
+  <div class="pg-item"><div class="pg-row"><label class="pg-label" for="out_keep_days">保留几天</label><input type="number" id="out_keep_days" step="1" min="1" max="365" value="${esc(c.out_keep_days ?? 7)}"><p class="pg-hint">默认 7 天。比这个旧的 wav 会被清掉。至少要 1。</p></div></div>
+  <div class="pg-item"><div class="pg-row"><label class="pg-label" for="out_max_files">最多留几个</label><input type="number" id="out_max_files" step="50" min="1" max="200000" value="${esc(c.out_max_files ?? 300)}"><p class="pg-hint">默认 300 个。天数清完还超这个数，就从最旧的往下删，直到剩这么多。</p></div></div>
+</div>
 
 </section>
 
@@ -863,6 +879,8 @@ async function saveAll() {
     voice: $("voice").value,
     sample_steps: $("sample_steps").value,
       max_chars: $("max_chars").value,
+      out_keep_days: $("out_keep_days").value,
+      out_max_files: $("out_max_files").value,
       pronounce_keep: $("pronounce_keep").value,
       pronounce_cn: $("pronounce_cn").value,
       cloud_key: $("cloud_key").value,
