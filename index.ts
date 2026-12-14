@@ -1749,7 +1749,7 @@ export async function apply(ctx: Context) {
       if (Object.keys(gsv).length) merged.gsv = { ...((saved?.gsv as any) ?? {}), ...gsv };
       await ctx.config.save("config.json", merged);
       await reload();
-      return replyJson(res, 200, { ok: true, saved: [...Object.keys(top), ...Object.keys(gsv).map((k) => "gsv." + k)] });
+      return replyJson(res, 200, { ok: true, saved: [...Object.keys(top), ...Object.keys(gsv).map((k) => "gsv." + k)], effective: { out_keep_days: merged.out_keep_days, out_max_files: merged.out_max_files } });
     } catch (error: any) {
       return replyJson(res, 400, { ok: false, error: error?.message ?? String(error) });
     }

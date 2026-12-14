@@ -25,6 +25,9 @@ const ENGINE_RELEASES = "https://github.com/KakaruHayate/gsv.cpp/releases";
 const bool = (v: any) => v === true || v === "on" || v === "true";
 const text = (v: any) => String(v ?? "").trim();
 
+/** 只认数字和数字字符串：true、[1] 这类被 Number() 变成 1 的值一律拒绝。 */
+const numberOnly = (v: any): number => (typeof v === "number" ? v : typeof v === "string" && v.trim() !== "" ? Number(v) : NaN);
+
 /** 返回 { top, gsv }：顶层是语音参数，gsv 是服务进程那一组。 */
 export function sanitize(input: any): { top: Record<string, unknown>; gsv: Record<string, unknown> } {
   const raw = input && typeof input === "object" ? input : {};
@@ -113,11 +116,11 @@ export function sanitize(input: any): { top: Record<string, unknown>; gsv: Recor
     if (Number.isFinite(n)) top.max_chars = Math.min(200, Math.max(40, Math.round(n)));
   }
   if ("out_keep_days" in src) {
-    const n = Number(src.out_keep_days);
+    const n = numberOnly(src.out_keep_days);
     if (Number.isFinite(n) && n > 0) top.out_keep_days = Math.min(365, Math.max(1, Math.round(n)));
   }
   if ("out_max_files" in src) {
-    const n = Number(src.out_max_files);
+    const n = numberOnly(src.out_max_files);
     if (Number.isFinite(n) && n >= 1) top.out_max_files = Math.min(200000, Math.max(1, Math.round(n)));
   }
   if ("engine" in src) {
@@ -393,7 +396,7 @@ export function renderPage(cfg: any, status: any = {}, ttsList: any[] = []): str
 <p class="pg-hint" style="margin:0 0 16px">每次念话存下的 wav 都在 data 的 out 目录里。启动 60 秒后清一次，之后每 6 小时一次：先删超过保留天数的，剩下的还多于上限就从最旧的开始删。被删掉的那几条在聊天记录里点不开——只留你设的量。</p>
 <div class="pg-pair">
   <div class="pg-item"><div class="pg-row"><label class="pg-label" for="out_keep_days">保留几天</label><input type="number" id="out_keep_days" step="1" min="1" max="365" value="${esc(c.out_keep_days ?? 7)}"><p class="pg-hint">默认 7 天。比这个旧的 wav 会被清掉。至少要 1。</p></div></div>
-  <div class="pg-item"><div class="pg-row"><label class="pg-label" for="out_max_files">最多留几个</label><input type="number" id="out_max_files" step="50" min="1" max="200000" value="${esc(c.out_max_files ?? 300)}"><p class="pg-hint">默认 300 个。天数清完还超这个数，就从最旧的往下删，直到剩这么多。</p></div></div>
+  <div class="pg-item"><div class="pg-row"><label class="pg-label" for="out_max_files">最多留几个</label><input type="number" id="out_max_files" step="1" min="1" max="200000" value="${esc(c.out_max_files ?? 300)}"><p class="pg-hint">默认 300 个。天数清完还超这个数，就从最旧的往下删，直到剩这么多。</p></div></div>
 </div>
 
 </section>
@@ -899,8 +902,16 @@ async function saveAll() {
     },
   };
   try {
-    await post("/plugins/voice-gsv/save", body);
-    show("ok", "已保存。语音参数下一次念就生效；引擎参数（程序、参数、端口）下一次启动服务才用新的。");
+    const r = await post("/plugins/voice-gsv/save", body);
+    const saved = Array.isArray(r && r.saved) ? r.saved : [];
+    const eff = (r && r.effective) || {};
+    const missed = [];
+    if (saved.indexOf("out_keep_days") < 0) missed.push("保留几天");
+    if (saved.indexOf("out_max_files") < 0) missed.push("最多留几个");
+    if (typeof eff.out_keep_days === "number") $("out_keep_days").value = String(eff.out_keep_days);
+    if (typeof eff.out_max_files === "number") $("out_max_files").value = String(eff.out_max_files);
+    if (missed.length) show("err", "这个值不合法，没存（要大于 0 的整数）：" + missed.join("、") + "。已回填实际保存的数，其余字段已保存。");
+    else show("ok", "已保存。语音参数下一次念就生效；引擎参数（程序、参数、端口）下一次启动服务才用新的。");
   } catch (error) {
     show("err", "保存失败：" + (error && error.message ? error.message : error));
   }
