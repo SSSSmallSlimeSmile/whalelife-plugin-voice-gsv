@@ -9,10 +9,10 @@ import type { Context } from "../../core/context.ts";
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
 import { existsSync, readFileSync } from "node:fs";
-import { mkdir, writeFile, open, readdir, stat, rename } from "node:fs/promises";
+import { mkdir, writeFile, open, readdir, stat, rename, lstat, realpath, unlink } from "node:fs/promises";
 import { createConnection } from "node:net";
 import { request } from "node:http";
-import { join, dirname, basename } from "node:path";
+import { join, dirname, basename, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { readBody, renderPage, sanitize } from "./ui.ts";
 import { probeVoices } from "./voices.ts";
@@ -51,6 +51,8 @@ const DEFAULTS = {
   pronounce_cn: ["ms=毫秒", "px=像素", "pt=磅", "cm=厘米", "mm=毫米"] as string[],
   timeout_ms: 120_000,
   out_dir: join(HERE, "data", "out"),
+  out_keep_days: 7,
+  out_max_files: 300,
   engine: "local",
   cloud_model: "",
   cloud_path: "/tools/tts",
@@ -77,6 +79,61 @@ const DEFAULTS = {
 
 type GsvConfig = typeof DEFAULTS.gsv;
 type Config = Omit<typeof DEFAULTS, "gsv"> & { gsv: GsvConfig };
+
+// 只处理输出目录第一层的普通 WAV。路径或保留策略无效时整轮跳过。
+async function cleanOutput(settings: Partial<Config>, signal: AbortSignal, warn: (message: string) => void) {
+  const { out_dir = DEFAULTS.out_dir, out_keep_days = DEFAULTS.out_keep_days,
+    out_max_files = DEFAULTS.out_max_files } = settings;
+  if (typeof out_dir !== "string" || !out_dir.trim() || !Number.isFinite(out_keep_days)
+    || out_keep_days <= 0 || !Number.isSafeInteger(out_max_files) || out_max_files < 1)
+    throw new Error("输出目录、保留天数或数量上限无效");
+  const root = resolve(out_dir);
+  if (dirname(root) === root) throw new Error("不能清理磁盘根目录");
+  const cutoff = Date.now() - out_keep_days * 86_400_000;
+  const files: { path: string; mtime: number; ino: number }[] = [];
+  try {
+    if ((await lstat(root)).isSymbolicLink() || await realpath(root) !== root)
+      throw new Error("输出目录含路径链接，跳过清理");
+  } catch (error: any) {
+    if (error?.code === "ENOENT") return 0;
+    throw error;
+  }
+  for (const entry of await readdir(root, { withFileTypes: true })) {
+    if (signal.aborted) return 0;
+    if (!entry.isFile() || !/\.wav$/i.test(entry.name)) continue;
+    const path = resolve(root, entry.name);
+    if (dirname(path) !== root) continue;
+    try {
+      const info = await lstat(path);
+      if (info.isFile()) files.push({ path, mtime: info.mtimeMs, ino: info.ino });
+    } catch (error: any) {
+      warn(`输出文件检查失败：${entry.name}（${error.message}）`);
+    }
+  }
+  // 按时间升序先处理全部过期文件，再按实际剩余数量淘汰最旧的。
+  files.sort((a, b) => a.mtime - b.mtime || a.path.localeCompare(b.path));
+  let removed = 0;
+  let remaining = files.length;
+  for (const file of files) {
+    if (signal.aborted || (file.mtime >= cutoff && remaining <= out_max_files)) break;
+    try {
+      const current = await lstat(file.path);
+      if (!current.isFile() || current.ino !== file.ino || current.mtimeMs !== file.mtime
+        || await realpath(file.path) !== file.path) continue;
+      if (signal.aborted) break;
+      await unlink(file.path);
+      removed++;
+      remaining--;
+    } catch (error: any) {
+      if (error.code === "ENOENT") {
+        remaining--;
+        continue;
+      }
+      warn(`输出文件删除失败：${basename(file.path)}（${error.message}）`);
+    }
+  }
+  return removed;
+}
 
 const safe = <A, S>(fn: (args: A, session: S) => Promise<unknown> | unknown) =>
   async (args: A, session: S) => {
@@ -624,9 +681,24 @@ export async function apply(ctx: Context) {
   let gen = 0;
   const CANCELLED = "念话被打断";
 
+  async function readSettings() {
+    const saved = await ctx.config.read<any>("config.json");
+    if (!saved || typeof saved !== "object" || Array.isArray(saved)) throw new Error("嗓子配置读取失败");
+    // 宿主也会把读取失败表示为 {}。仅在空快照时区分首次使用、空对象和读坏的配置。
+    if (!Object.keys(saved).length) {
+      try {
+        const raw = JSON.parse(readFileSync(join(HERE, "data", "config.json"), "utf8"));
+        if (!raw || typeof raw !== "object" || Array.isArray(raw) || Object.keys(raw).length)
+          throw new Error("配置快照不一致");
+      } catch (error: any) {
+        if (error?.code !== "ENOENT") throw new Error("嗓子配置读取失败，请检查配置后重试");
+      }
+    }
+    return saved;
+  }
+
   async function reload() {
-    const saved = await ctx.config.read<any>("config.json").catch(() => null);
-    const flat = saved && typeof saved === "object" ? saved : {};
+    const flat = await readSettings();
     cfg = {
       ...DEFAULTS,
       ...flat,
@@ -637,7 +709,40 @@ export async function apply(ctx: Context) {
     g = cfg.gsv;
     return cfg;
   }
-  await reload();
+  const initial = await reload().catch(error => {
+    ctx.logger.warn(`嗓子暂未载入配置：${error.message}`);
+    return null;
+  });
+
+  ctx.effect(() => {
+    let running = false;
+    let interval: ReturnType<typeof setInterval> | undefined;
+    const sweep = async () => {
+      if (running || ctx.signal.aborted) return;
+      running = true;
+      try {
+        const settings = await readSettings();
+        if (ctx.signal.aborted) return;
+        const count = await cleanOutput(settings, ctx.signal, message => ctx.logger.warn(message));
+        if (count) ctx.logger.info(`嗓子输出目录已清理 ${count} 个 WAV 文件`);
+      } catch (error: any) {
+        ctx.logger.warn(`嗓子输出目录清理失败：${error.message}`);
+      } finally {
+        running = false;
+      }
+    };
+    const first = setTimeout(() => {
+      if (ctx.signal.aborted) return;
+      void sweep();
+      interval = setInterval(sweep, 6 * 60 * 60 * 1000);
+      interval.unref();
+    }, 60_000);
+    first.unref();
+    return () => {
+      clearTimeout(first);
+      if (interval) clearInterval(interval);
+    };
+  });
 
   /** 白名单归一：数组或逗号/空白分隔的字符串都认，去空去重、截断。 */
   function normalizeKeep(raw: unknown): string[] {
@@ -758,16 +863,16 @@ export async function apply(ctx: Context) {
   }
 
   /** 引擎是不是「本地那种」：选 local，或者选了宿主里嗓子自己那条 tts 模型（插件调用协议）。 */
-  function engineIsLocal(): boolean {
-    const e = String(cfg.engine ?? "local").trim();
+  function engineIsLocal(source = cfg): boolean {
+    const e = String(source.engine ?? "local").trim();
     if (!e || e === "local") return true;
     return e === "tts:" + SELF_TTS_ID;
   }
 
   /** 选了宿主里「嗓子自己那条」模型时：先向宿主核实它还活着（删了/停用了会抛），并跟随它的地址。
    *  返回 null = engine 就是 local，独立本地运行，不看宿主模型。 */
-  function selfModelBase(): string | null {
-    const e = String(cfg.engine ?? "local").trim();
+  function selfModelBase(source: Config): string | null {
+    const e = String(source.engine ?? "local").trim();
     if (e !== "tts:" + SELF_TTS_ID) return null;
     const link = ctx.models.connection(SELF_TTS_ID);
     if (link.type !== "tts") throw new Error(`模型配置「${link.name}」不是文字转语音类型`);
@@ -775,33 +880,37 @@ export async function apply(ctx: Context) {
     if (proto !== "voice-gsv") throw new Error(`引擎选的是嗓子自己那条模型，但它的协议是 ${proto || "空"}`);
     const base = String(link.base_url ?? "").trim().replace(/\/+$/, "");
     if (!base) throw new Error("嗓子模型没有配置合成地址");
+    const url = new URL(base);
+    if (!/^https?:\/\//i.test(base) || url.username || url.password || url.search || url.hash)
+      throw new Error("嗓子模型地址需要可拼接接口路径的 HTTP 或 HTTPS 地址");
     return base;
   }
 
   /** 本地合成基地址：选宿主模型就用它的 base_url，否则用 cfg.url。 */
-  function localBase(): string {
-    return selfModelBase() ?? String(cfg.url || "").replace(/\/+$/, "");
+  function localBase(source: Config): string {
+    return selfModelBase(source) ?? String(source.url || "").replace(/\/+$/, "");
   }
 
   // 模型地址用于请求和探测。进程的启动参数、PID 归属仍由本机配置决定。
-  function engineTarget() {
-    const bound = selfModelBase();
-    if (!bound) return { host: g.host, port: g.port, base: String(cfg.url || "").replace(/\/+$/, ""), managed: true };
+  function engineTarget(source: Config) {
+    const g = source.gsv;
+    const bound = selfModelBase(source);
+    if (!bound) return { host: g.host, port: g.port, base: String(source.url || "").replace(/\/+$/, ""), managed: true, launch: g };
     const url = new URL(bound);
-    if (!["http:", "https:"].includes(url.protocol)) throw new Error("嗓子模型地址需要 HTTP 或 HTTPS");
     const host = url.hostname.replace(/^\[|\]$/g, "");
     const port = Number(url.port || (url.protocol === "https:" ? 443 : 80));
-    return { host, port, base: bound, managed: host === g.host && port === g.port };
+    return { host, port, base: bound, managed: host === g.host && port === g.port, launch: g };
   }
 
-  async function engineStatus() {
-    const target = engineTarget();
+  async function engineStatus(source: Config) {
+    const target = engineTarget(source);
     const { host, port } = target;
-    if (target.managed) return { ...await gsvStatus(g), host, port, base: target.base };
+    if (target.managed) return { ...await gsvStatus(target.launch), host, port, base: target.base };
     return { host, port, open: await portOpen(port, host), pids: [], sidecar: null, base: target.base };
   }
 
-  async function startEngine(target = engineTarget()) {
+  async function startEngine(target: ReturnType<typeof engineTarget>) {
+    const g = target.launch;
     if (!target.managed) {
       if (await portOpen(target.port, target.host))
         return { started: false as const, reason: `绑定引擎已在运行（${target.host}:${target.port}）` };
@@ -811,7 +920,7 @@ export async function apply(ctx: Context) {
   }
 
   /** 云端合成要的三样：地址、key、音色。配了 tts 模型就用模型配置，否则用本插件自己填的。 */
-  function cloudTarget() {
+  function cloudTarget(cfg: Config) {
     const engine = String(cfg.engine ?? "local").trim();
     const id = engine.startsWith("tts:")
       ? engine.slice(4).trim()
@@ -843,8 +952,8 @@ export async function apply(ctx: Context) {
     };
   }
 
-  async function synthCloud(text: string) {
-    const target = cloudTarget();
+  async function synthCloud(cfg: Config, text: string) {
+    const target = cloudTarget(cfg);
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), Number(cfg.cloud_timeout_ms) || 60_000);
     try {
@@ -1085,12 +1194,17 @@ export async function apply(ctx: Context) {
     return JSON.stringify([base, picked.ref_audio, picked.prompt_text, picked.prompt_lang]);
   }
 
-  async function syncRefer(force = false, endpoint?: string): Promise<boolean> {
-    if (!engineIsLocal()) return referSync.ok;
-    if (cfg.sync_default_refer === false) return referSync.ok;
+  function referStatus(cfg: Config, base: string) {
     const picked = resolveVoice(cfg);
-    if (!picked.ref_audio) return referSync.ok;
-    const base = endpoint ?? localBase();
+    if (!engineIsLocal(cfg) || cfg.sync_default_refer === false || !picked.ref_audio
+      || referSync.key !== referKey(base, picked)) return { ok: false, at: 0, error: "" };
+    return { ok: referSync.ok, at: referSync.at, error: referSync.error };
+  }
+
+  async function syncRefer(cfg: Config, base: string, force = false): Promise<boolean> {
+    if (!engineIsLocal(cfg) || cfg.sync_default_refer === false) return false;
+    const picked = resolveVoice(cfg);
+    if (!picked.ref_audio) return false;
     const key = referKey(base, picked);
     if (!force && referSync.key === key && Date.now() - referSync.at < REFER_RETRY_MS) return referSync.ok;
     try {
@@ -1117,9 +1231,8 @@ export async function apply(ctx: Context) {
     return referSync.ok;
   }
 
-  async function synth(text: string, speedOverride?: number, voiceName?: string, endpoint?: string): Promise<Buffer> {
-    if (endpoint === undefined && !engineIsLocal()) return synthCloud(text);
-    const target = endpoint ?? localBase();
+  async function synth(cfg: Config, target: string | undefined, text: string, speedOverride?: number, voiceName?: string): Promise<Buffer> {
+    if (target === undefined) return synthCloud(cfg, text);
     // POST JSON：整段文本不进 URL。gsv.cpp 只收 JSON 体，不收 form（实测 form 报 bad json）。
     const picked = resolveVoice(cfg, voiceName);
     if (!picked.ref_audio) throw new Error("没配参考音频，念不了");
@@ -1141,20 +1254,20 @@ export async function apply(ctx: Context) {
     const omitRef = cfg.sync_default_refer !== false && referSync.ok && referSync.key === pickedKey;
     ctx.logger?.info?.(`合成：${omitRef ? "引擎已记默认音色，不带参考音字段" : "带参考音字段"}`);
     try {
-      return await postTts(target, { ...base, ...(omitRef ? {} : withRef) });
+      return await postTts(cfg, target, { ...base, ...(omitRef ? {} : withRef) });
     } catch (error: any) {
       if (!omitRef) throw error;
       // 引擎可能重启过，默认参考音跟着丢了。清掉标记，带上字段重打一次，顺手补一次同步。
       referSync = { ok: false, at: 0, key: "", error: "引擎可能重启过，默认音色丢了" };
       ctx.logger?.warn?.(`引擎没记住默认音色（${error?.message ?? error}），这一句改带参考音重打`);
-      const buf = await postTts(target, { ...base, ...withRef });
-      void syncRefer(true, target).catch(() => false);
+      const buf = await postTts(cfg, target, { ...base, ...withRef });
+      void syncRefer(cfg, target, true);
       return buf;
     }
   }
 
   /** 真发一次 /tts，回音频字节。错误按类型翻成人话。 */
-  async function postTts(base: string, payload: Record<string, unknown>): Promise<Buffer> {
+  async function postTts(cfg: Config, base: string, payload: Record<string, unknown>): Promise<Buffer> {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), Number(cfg.timeout_ms) || 120_000);
     try {
@@ -1181,7 +1294,7 @@ export async function apply(ctx: Context) {
     }
   }
 
-  async function saveWav(buf: Buffer): Promise<string> {
+  async function saveWav(cfg: Config, buf: Buffer): Promise<string> {
     await mkdir(cfg.out_dir, { recursive: true });
     const file = join(cfg.out_dir, `${Date.now()}-${Math.random().toString(36).slice(2, 6)}.wav`);
     await writeFile(file, buf);
@@ -1189,25 +1302,25 @@ export async function apply(ctx: Context) {
   }
 
   /** 单句：合成一段，落盘，可选播放。 */
-  async function speakOne(text: string, wantPlay: boolean, speed?: number, voiceName?: string) {
+  async function speakOne(cfg: Config, text: string, wantPlay: boolean, speed?: number, voiceName?: string) {
     const mine = gen;
     const check = () => {
       if (wantPlay && mine !== gen) throw new Error(CANCELLED);
     };
-    const target = engineIsLocal() ? engineTarget() : null;
+    const target = engineIsLocal(cfg) ? engineTarget(cfg) : null;
     if (target) {
       if (!resolveVoice(cfg, voiceName).ref_audio) throw new Error("没配参考音频，念不了");
       if (!(await portOpen(target.port, target.host))) {
         throw new Error(`GPT-SoVITS 没在跑（${target.host}:${target.port}）。${target.managed ? "用 gsv_start 起它。" : "请检查绑定地址。"}`);
       }
       if (cfg.sync_default_refer !== false && (!referSync.ok || referSync.key !== referKey(target.base, resolveVoice(cfg)))) {
-        await syncRefer(false, target.base).catch(() => false);
+        await syncRefer(cfg, target.base);
       }
     }
     check();
-    const buf = await synth(text, speed, voiceName, target?.base);
+    const buf = await synth(cfg, target?.base, text, speed, voiceName);
     check();
-    const file = await saveWav(buf);
+    const file = await saveWav(cfg, buf);
     if (wantPlay) {
       check();
       try {
@@ -1226,7 +1339,7 @@ export async function apply(ctx: Context) {
       if (mine !== gen) throw new Error(CANCELLED);
     };
     const playSegment = async (buf: Buffer) => {
-      const file = await saveWav(buf);
+      const file = await saveWav(cfg, buf);
       check();
       try {
         await playFile(file);
@@ -1234,9 +1347,10 @@ export async function apply(ctx: Context) {
         check();
       }
     };
-    await reload();
+    const cfg = await reload();
     check();
-    if (engineIsLocal() && !resolveVoice(cfg, voiceName).ref_audio) throw new Error("没配参考音频，念不了");
+    const endpoint = engineIsLocal(cfg) ? localBase(cfg) : undefined;
+    if (endpoint !== undefined && !resolveVoice(cfg, voiceName).ref_audio) throw new Error("没配参考音频，念不了");
     const clean = forSpeech(rawText, cfg.pronounce_keep, cfg.pronounce_cn);
     if (!clean) throw new Error("这段话过滤后没什么可念的");
     // 只在「清洗后只剩代码/表格占位」时才拒念。原来的门槛是剩余字数 < 6，
@@ -1252,7 +1366,7 @@ export async function apply(ctx: Context) {
     // 不做波形拼接——那样容易把头写坏，也不做交叉淡化。
     const piped = cfg.pipe_sentences !== false && parts.length > 1;
     if (piped) {
-      const take = (text: string) => synth(text, speed, voiceName).then((buf) => ({ buf } as const), (error) => ({ error } as const));
+      const take = (text: string) => synth(cfg, endpoint, text, speed, voiceName).then((buf) => ({ buf } as const), (error) => ({ error } as const));
       let pending = take(parts[0]);
       for (let i = 0; i < parts.length; i += 1) {
         const now = await pending;
@@ -1265,7 +1379,7 @@ export async function apply(ctx: Context) {
     } else {
       for (const part of parts) {
         check();
-        const buf = await synth(part, speed, voiceName);
+        const buf = await synth(cfg, endpoint, part, speed, voiceName);
         check();
         await playSegment(buf);
       }
@@ -1298,13 +1412,13 @@ export async function apply(ctx: Context) {
     },
     danger: "ask",
     run: safe(async (args: any) => {
-      await reload();
+      const cfg = await reload();
       const text = String(args?.text ?? "").trim().slice(0, 200);
       if (!text) throw new Error("text 不能为空");
       const wantPlay = args?.play !== false;
       const warn = staleVoice(cfg);
       if (!wantPlay) {
-        const file = await speakOne(text, false, args?.speed, args?.voice);
+        const file = await speakOne(cfg, text, false, args?.speed, args?.voice);
         return `已生成：${text.slice(0, 40)}${text.length > 40 ? "…" : ""}\n把下面这行原样放进回复就能在页面里播放：\n[[voice:${file}]]${warn ? "\n注意：" + warn : ""}`;
       }
       // 播放这条路只有一把钥匙：跟 /say、mouth_say 共用 busy。
@@ -1324,7 +1438,7 @@ export async function apply(ctx: Context) {
       let file: string;
       busy = true;
       try {
-        file = await speakOne(text, true, args?.speed, args?.voice);
+        file = await speakOne(cfg, text, true, args?.speed, args?.voice);
       } finally {
         busy = false;
         if (queue.length) pump();
@@ -1345,14 +1459,14 @@ export async function apply(ctx: Context) {
       required: ["text"],
     },
     danger: "safe",
-    run: async (args: any) => {
-      await reload();
+    run: safe(async (args: any) => {
+      const cfg = await reload();
       const text = String(args?.text ?? "").trim();
       if (!text) return "没做：没有文本。";
       if (!cfg.enabled) return "嗓子的「念出来」是关着的，没出声。";
       enqueue(text);
       return "已交给嗓子念。";
-    },
+    }),
   });
 
   ctx.tools.register({
@@ -1361,8 +1475,7 @@ export async function apply(ctx: Context) {
     schema: { type: "object", properties: {} },
     danger: "safe",
     run: safe(async () => {
-      await reload();
-      const s = await engineStatus();
+      const s = await engineStatus(await reload());
       if (!s.sidecar) return `绑定引擎${s.open ? "在运行" : "连不上"}（${s.host}:${s.port}）`;
       const sc = s.sidecar.open
       ? s.sidecar.ready
@@ -1386,8 +1499,10 @@ export async function apply(ctx: Context) {
     },
     danger: "ask",
     run: safe(async (args: any) => {
-      await reload();
-      const r = await startEngine();
+      const cfg = await reload();
+      const target = engineTarget(cfg);
+      const g = target.launch;
+      const r = await startEngine(target);
       if (!r.started) {
         const sc: any = (r as any).sidecar;
         if (sc?.started) {
@@ -1411,8 +1526,9 @@ export async function apply(ctx: Context) {
       const scState = side.ready
         ? `，文本前端已就绪（预热 ${side.health?.warm_ms ?? "?"} ms）`
         : "，没配文本前端（英文和多语种会 500）";
-      const synced = await syncRefer(true);
-      return `已就绪（${g.host}:${g.port}）${scState}${synced ? "，默认音色已同步" : referSync.error ? `，默认音色没同步上：${referSync.error}` : ""}`;
+      const synced = await syncRefer(cfg, target.base, true);
+      const { error } = referStatus(cfg, target.base);
+      return `已就绪（${g.host}:${g.port}）${scState}${synced ? "，默认音色已同步" : error ? `，默认音色没同步上：${error}` : ""}`;
     }),
   });
 
@@ -1447,8 +1563,15 @@ export async function apply(ctx: Context) {
   ctx.web.page(
     "/plugins/voice-gsv/",
     async (_req: any, res: any) => {
-      await reload();
-      const state = await engineStatus().catch((error: any) => {
+      const cfg = await reload().catch((error: any) => {
+        ctx.logger.warn(`嗓子设置页：${error?.message ?? error}`);
+        return null;
+      });
+      if (!cfg) {
+        res.writeHead(503, { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" });
+        return res.end("嗓子配置读取失败，请检查配置后刷新。");
+      }
+      const state = await engineStatus(cfg).catch((error: any) => {
         ctx.logger.warn(`嗓子设置页：${error?.message ?? error}`);
         return null;
       });
@@ -1476,13 +1599,12 @@ export async function apply(ctx: Context) {
 
   ctx.web.api("/plugins/voice-gsv/status", async (_req: any, res: any) => {
     try {
-      await reload();
-      const { base, ...status } = await engineStatus();
-      const synced = referSync.key === referKey(base, resolveVoice(cfg));
+      const cfg = await reload();
+      const { base, ...status } = await engineStatus(cfg);
       return replyJson(res, 200, {
         ok: true,
         status,
-        referSync: { ok: synced && referSync.ok, at: synced ? referSync.at : 0, error: synced ? referSync.error : "" },
+        referSync: referStatus(cfg, base),
         voiceWarning: staleVoice(cfg),
       });
     } catch (error: any) {
@@ -1492,8 +1614,9 @@ export async function apply(ctx: Context) {
 
   ctx.web.api("/plugins/voice-gsv/start", async (_req: any, res: any) => {
     try {
-      await reload();
-      const r = await startEngine();
+      const target = engineTarget(await reload());
+      const g = target.launch;
+      const r = await startEngine(target);
       return replyJson(res, 200, {
         ok: true,
         started: r.started,
@@ -1528,12 +1651,14 @@ export async function apply(ctx: Context) {
   // 把当前音色设成引擎的默认参考音。引擎重启后要重设一次；正常由 speakOne / gsv_start 自动做。
   ctx.web.api("/plugins/voice-gsv/sync-refer", async (_req: any, res: any) => {
     try {
-      await reload();
-      const synced = await syncRefer(true);
+      const cfg = await reload();
+      const base = localBase(cfg);
+      await syncRefer(cfg, base, true);
+      const current = referStatus(cfg, base);
       return replyJson(res, 200, {
         ok: true,
-        synced,
-        referSync: { ok: referSync.ok, at: referSync.at, error: referSync.error },
+        synced: current.ok,
+        referSync: current,
       });
     } catch (error: any) {
       return replyJson(res, 500, { ok: false, error: error?.message ?? String(error) });
@@ -1619,7 +1744,7 @@ export async function apply(ctx: Context) {
     try {
       const { top, gsv } = sanitize(await readBody(req));
       if (!Object.keys(top).length && !Object.keys(gsv).length) throw new Error("没有可保存的字段");
-      const saved: any = (await ctx.config.read<any>("config.json").catch(() => null)) ?? {};
+      const saved = await readSettings();
       const merged: any = { ...saved, ...top };
       if (Object.keys(gsv).length) merged.gsv = { ...((saved?.gsv as any) ?? {}), ...gsv };
       await ctx.config.save("config.json", merged);
@@ -1632,8 +1757,7 @@ export async function apply(ctx: Context) {
 
   ctx.web.api("/plugins/voice-gsv/voices", async (_req: any, res: any) => {
     try {
-      await reload();
-      const found = await probeVoices(cloudTarget());
+      const found = await probeVoices(cloudTarget(await reload()));
       return replyJson(res, 200, { ok: true, ...found });
     } catch (error: any) {
       return replyJson(res, 500, { ok: false, error: error?.message ?? String(error) });
@@ -1734,8 +1858,8 @@ export async function apply(ctx: Context) {
   // 问引擎：现在认识哪几个模型包（音色名）。只读，不动配置。
   ctx.web.api("/plugins/voice-gsv/engine-models", async (_req: any, res: any) => {
     try {
-      await reload();
-      const base = joinUrl(localBase(), "/models");
+      const cfg = await reload();
+      const base = joinUrl(localBase(cfg), "/models");
       const ctrl = new AbortController();
       const timer = setTimeout(() => ctrl.abort(), 6000);
       const started = Date.now();
@@ -1852,11 +1976,11 @@ export async function apply(ctx: Context) {
 
   // 伴随 WhaleLife 启动：只补缺，不重复拉起。默认关着，手动点。
   ctx.on("whalelife/ready", async () => {
-    await reload();
-    if (!g.auto_start) return;
     let target: ReturnType<typeof engineTarget>;
     try {
-      target = engineTarget();
+      const cfg = await reload();
+      if (!cfg.gsv.auto_start) return;
+      target = engineTarget(cfg);
     } catch (error: any) {
       ctx.logger.warn(`GSV 未拉起：${error?.message ?? error}`);
       return;
@@ -1872,7 +1996,7 @@ export async function apply(ctx: Context) {
     ctx.logger.info(r.started ? `GSV 已随主程序拉起（pid=${(r as any).pid ?? "?"}）` : `GSV 未拉起：${(r as any).reason ?? "?"}`);
   });
 
-  if (g.stop_on_exit) {
+  if (initial?.gsv.stop_on_exit) {
     ctx.on("whalelife/shutdown", async () => {
       try {
         const r = await gsvStop(g);
@@ -1883,7 +2007,7 @@ export async function apply(ctx: Context) {
     });
   }
 
-  ctx.logger?.info?.(
+  if (initial) ctx.logger?.info?.(
     `嗓子就绪（引擎 ${engineIsLocal() ? "本地 " + cfg.url : "云端 " + cfg.cloud_voice}，自动念 ${cfg.auto_read ? (cfg.auto_scope === "all" ? "全部" : cfg.auto_scope === "lead" ? "只念开头" : "只 F9") : "关"}）`,
   );
 }
