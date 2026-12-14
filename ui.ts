@@ -913,7 +913,7 @@ async function saveAll() {
     const missed = [];
     if (saved.indexOf("out_keep_days") < 0) missed.push("保留几天");
     if (saved.indexOf("out_max_files") < 0) missed.push("最多留几个");
-    const b: any = body;
+    const b = body;
     const otherMissed = [];
     [["port", "端口"], ["host", "主机"], ["engine", "合成引擎"], ["auto_scope", "自动念的范围"]].forEach(function (pair) {
       const key = pair[0], label = pair[1];
