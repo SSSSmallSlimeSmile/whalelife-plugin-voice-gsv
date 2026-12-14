@@ -21,6 +21,9 @@ import { checkDeploy, deployStatus, hashLocal, rootFromExe, startInstall, ENGINE
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 
+/** 宿主「使用配置」里嗓子自己那条 tts 模型的 id；engine 选它 = 走本地引擎。 */
+const SELF_TTS_ID = "voice-gsv";
+
 const DEFAULTS = {
   enabled: true,
   /** 自动念总开关。默认关着：勾上才自动出声。 */
@@ -754,6 +757,13 @@ export async function apply(ctx: Context) {
     pump();
   }
 
+  /** 引擎是不是「本地那种」：选 local，或者选了宿主里嗓子自己那条 tts 模型（插件调用协议）。 */
+  function engineIsLocal(): boolean {
+    const e = String(cfg.engine ?? "local").trim();
+    if (!e || e === "local") return true;
+    return e === "tts:" + SELF_TTS_ID;
+  }
+
   /** 云端合成要的三样：地址、key、音色。配了 tts 模型就用模型配置，否则用本插件自己填的。 */
   function cloudTarget() {
     const engine = String(cfg.engine ?? "local").trim();
@@ -1024,7 +1034,7 @@ export async function apply(ctx: Context) {
    * 少两个每轮都要逐字对上的字段（写错一个字音色就飘）。
    */
   async function syncRefer(force = false): Promise<boolean> {
-    if (String(cfg.engine || "local") !== "local") return referSync.ok;
+    if (!engineIsLocal()) return referSync.ok;
     if (cfg.sync_default_refer === false) return referSync.ok;
     const picked = resolveVoice(cfg);
     if (!picked.ref_audio) return referSync.ok;
@@ -1055,7 +1065,7 @@ export async function apply(ctx: Context) {
   }
 
   async function synth(text: string, speedOverride?: number, voiceName?: string): Promise<Buffer> {
-    if (String(cfg.engine || "local") !== "local") return synthCloud(text);
+    if (!engineIsLocal()) return synthCloud(text);
     // POST JSON：整段文本不进 URL。gsv.cpp 只收 JSON 体，不收 form（实测 form 报 bad json）。
     const picked = resolveVoice(cfg, voiceName);
     if (!picked.ref_audio) throw new Error("没配参考音频，念不了");
@@ -1130,11 +1140,11 @@ export async function apply(ctx: Context) {
     const check = () => {
       if (wantPlay && mine !== gen) throw new Error(CANCELLED);
     };
-    if (String(cfg.engine || "local") === "local" && !resolveVoice(cfg, voiceName).ref_audio) throw new Error("没配参考音频，念不了");
-    if (String(cfg.engine || "local") === "local" && !(await portOpen(g.port, g.host))) {
+    if (engineIsLocal() && !resolveVoice(cfg, voiceName).ref_audio) throw new Error("没配参考音频，念不了");
+    if (engineIsLocal() && !(await portOpen(g.port, g.host))) {
       throw new Error(`GPT-SoVITS 没在跑（${g.host}:${g.port}）。用 gsv_start 起它。`);
     }
-    if (String(cfg.engine || "local") === "local" && cfg.sync_default_refer !== false && !referSync.ok) {
+    if (engineIsLocal() && cfg.sync_default_refer !== false && !referSync.ok) {
       await syncRefer().catch(() => false);
     }
     check();
@@ -1169,8 +1179,7 @@ export async function apply(ctx: Context) {
     };
     await reload();
     check();
-    const engine = String(cfg.engine || "local");
-    if (engine === "local" && !resolveVoice(cfg, voiceName).ref_audio) throw new Error("没配参考音频，念不了");
+    if (engineIsLocal() && !resolveVoice(cfg, voiceName).ref_audio) throw new Error("没配参考音频，念不了");
     const clean = forSpeech(rawText, cfg.pronounce_keep, cfg.pronounce_cn);
     if (!clean) throw new Error("这段话过滤后没什么可念的");
     // 只在「清洗后只剩代码/表格占位」时才拒念。原来的门槛是剩余字数 < 6，
@@ -1790,6 +1799,6 @@ export async function apply(ctx: Context) {
   }
 
   ctx.logger?.info?.(
-    `嗓子就绪（引擎 ${String(cfg.engine || "local") === "local" ? "本地 " + cfg.url : "云端 " + cfg.cloud_voice}，自动念 ${cfg.auto_read ? (cfg.auto_scope === "all" ? "全部" : cfg.auto_scope === "lead" ? "只念开头" : "只 F9") : "关"}）`,
+    `嗓子就绪（引擎 ${engineIsLocal() ? "本地 " + cfg.url : "云端 " + cfg.cloud_voice}，自动念 ${cfg.auto_read ? (cfg.auto_scope === "all" ? "全部" : cfg.auto_scope === "lead" ? "只念开头" : "只 F9") : "关"}）`,
   );
 }

@@ -206,6 +206,9 @@ const VOICE_NAMES: Record<string, string> = {
   tide: "tide　暗潮，男声",
 };
 
+/** 宿主「使用配置」里嗓子自己那条 tts 模型的 id；选了它按本地引擎算。 */
+const SELF_TTS_ID = "voice-gsv";
+
 function engineOptions(current: any, list: any[], esc: (v: any) => string): string {
   const now = String(current ?? "").trim() || "local";
   const rows = [
@@ -246,7 +249,7 @@ export function renderPage(cfg: any, status: any = {}, ttsList: any[] = []): str
     : `没在运行（${esc(g.host)}:${esc(g.port)} 连不上）`;
   const argsText = Array.isArray(g.args) ? g.args.join("\n") : String(g.args ?? "").trim().split(/\s+/).join("\n");
   const engineNow = String(c.engine ?? "local");
-  const cloud = engineNow !== "local";
+  const cloud = engineNow !== "local" && engineNow !== "tts:" + SELF_TTS_ID;
   const fromModel = engineNow.startsWith("tts:");
   const scopeNow = c.auto_scope === "all" || c.auto_scope === "lead" ? c.auto_scope : "f9";
   const autoOn = c.auto_read === true;
@@ -522,7 +525,7 @@ function paint(state) {
 }
 function cloudSync() {
   const value = $("engine").value;
-  const isCloud = value !== "local";
+  const isCloud = value !== "local" && value !== "tts:${SELF_TTS_ID}";
   const fromModel = value.indexOf("tts:") === 0;
   $("cloud_key").disabled = !isCloud || fromModel;
   $("cloud_voice").disabled = !isCloud;
@@ -828,7 +831,7 @@ $("loadvoices").onclick = async () => {
     select.innerHTML = list.map((v) => '<option value="' + v + '">' + (NAMES[v] || v) + "</option>").join("");
     const keepOk = list.indexOf(keep) >= 0;
     select.value = keepOk ? keep : list[0];
-    const cloudNow = $("engine").value !== "local";
+    const cloudNow = $("engine").value !== "local" && $("engine").value !== "tts:${SELF_TTS_ID}";
     show(
       "ok",
       "云端报了 " + list.length + " 个音色：" + list.join("、") +
