@@ -597,6 +597,32 @@ export async function trainOverview() {
 }
 
 
+// ── Gradio 补丁兜底 ──────────────────────────────────────────────────
+// 这台机的 gradio 4.44.1 与 starlette 1.x 不兼容：routes.py 里的
+// templates.TemplateResponse(...) 还是旧签名（模板名排第一），渲染会 500，
+// WebUI 起不来。补丁打在 venv 的 site-packages 里，gradio 一重装就丢。
+// 所以每次起 WebUI 之前查一次：旧签名就自动补上，原件先备份。
+const GRADIO_ROUTES_FILE = join(dirname(dirname(TRAIN_PATHS.python)), "Lib", "site-packages", "gradio", "routes.py");
+const GRADIO_TPL_OLD = "templates.TemplateResponse(\n                    template,\n";
+const GRADIO_TPL_NEW = "templates.TemplateResponse(\n                    request,\n                    template,\n";
+
+export async function ensureGradioPatch(): Promise<{ ok: boolean; patched: boolean; path: string; note: string }> {
+  try {
+    if (!existsSync(GRADIO_ROUTES_FILE))
+      return { ok: false, patched: false, path: GRADIO_ROUTES_FILE, note: "找不到 gradio/routes.py" };
+    const text = await readFile(GRADIO_ROUTES_FILE, "utf8");
+    if (text.includes(GRADIO_TPL_NEW)) return { ok: true, patched: false, path: GRADIO_ROUTES_FILE, note: "补丁在" };
+    if (!text.includes(GRADIO_TPL_OLD))
+      return { ok: true, patched: false, path: GRADIO_ROUTES_FILE, note: "TemplateResponse 的样子认不出来（gradio 换了版本？），没动" };
+    const backup = GRADIO_ROUTES_FILE + ".bak-starlette";
+    if (!existsSync(backup)) await writeFile(backup, text, "utf8");
+    await writeFile(GRADIO_ROUTES_FILE, text.replace(GRADIO_TPL_OLD, GRADIO_TPL_NEW), "utf8");
+    return { ok: true, patched: true, path: GRADIO_ROUTES_FILE, note: "自动补上了（原件备份在 " + backup + "）" };
+  } catch (error: any) {
+    return { ok: false, patched: false, path: GRADIO_ROUTES_FILE, note: "补丁没打成：" + String(error?.message ?? error) };
+  }
+}
+
 // ── 原版 WebUI（GPT-SoVITS / Gradio 9874）──────────────────────────────
 let webuiChild: ReturnType<typeof spawn> | null = null;
 
@@ -633,6 +659,7 @@ export async function webuiStart() {
   const script = join(TRAIN_PATHS.repoRoot, "webui.py");
   if (!existsSync(TRAIN_PATHS.python)) return { ok: false, error: "找不到 python：" + TRAIN_PATHS.python };
   if (!existsSync(script)) return { ok: false, error: "找不到 webui.py：" + script };
+  const gradioPatch = await ensureGradioPatch();
   await mkdir(LOG_DIR, { recursive: true });
   const logFile = join(LOG_DIR, "webui.log");
   try { await appendFile(logFile, "\n=== " + new Date().toLocaleString("zh-CN", { hour12: false }) + " 启动原版 WebUI ===\n", "utf8"); } catch {}
@@ -649,7 +676,7 @@ export async function webuiStart() {
   webuiChild = child;
   child.on("error", () => {});
   child.unref();
-  return { ok: true, started: true, pid: child.pid ?? null, logFile };
+  return { ok: true, started: true, pid: child.pid ?? null, logFile, gradioPatch };
 }
 
 /** 停原版 WebUI：按 9874 端口找进程，连进程树一起收。 */
