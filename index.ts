@@ -80,7 +80,11 @@ const DEFAULTS = {
 type GsvConfig = typeof DEFAULTS.gsv;
 type Config = Omit<typeof DEFAULTS, "gsv"> & { gsv: GsvConfig };
 
-// 只处理输出目录第一层的普通 WAV。路径或保留策略无效时整轮跳过。
+// 只清插件自己生成的音频（saveWav 命名：13 位时间戳 '-' 1~6 位随机 .wav）。
+// 用户放进输出目录的参考音、别的 WAV 一律不碰；ref_audio / voices[].ref_audio 即使正好符合命名也排除。
+// 路径或保留策略无效时整轮跳过。
+const OWN_WAV = /^\d{13}-[0-9a-z]{1,6}\.wav$/i;
+
 async function cleanOutput(settings: Partial<Config>, signal: AbortSignal, warn: (message: string) => void) {
   const { out_dir = DEFAULTS.out_dir, out_keep_days = DEFAULTS.out_keep_days,
     out_max_files = DEFAULTS.out_max_files } = settings;
@@ -98,11 +102,19 @@ async function cleanOutput(settings: Partial<Config>, signal: AbortSignal, warn:
     if (error?.code === "ENOENT") return 0;
     throw error;
   }
+  const keep: string[] = [];
+  const keepRef = (value: unknown) => {
+    if (typeof value === "string" && value.trim()) keep.push(resolve(value.trim()));
+  };
+  keepRef((settings as any).ref_audio);
+  const voiceList: any[] = Array.isArray((settings as any).voices) ? (settings as any).voices : [];
+  for (const one of voiceList) keepRef(one?.ref_audio);
+  const isKept = (path: string) => keep.some((one) => samePath(one, path));
   for (const entry of await readdir(root, { withFileTypes: true })) {
     if (signal.aborted) return 0;
-    if (!entry.isFile() || !/\.wav$/i.test(entry.name)) continue;
+    if (!entry.isFile() || !OWN_WAV.test(entry.name)) continue;
     const path = resolve(root, entry.name);
-    if (dirname(path) !== root) continue;
+    if (dirname(path) !== root || isKept(path)) continue;
     try {
       const info = await lstat(path);
       if (info.isFile()) files.push({ path, mtime: info.mtimeMs, ino: info.ino });

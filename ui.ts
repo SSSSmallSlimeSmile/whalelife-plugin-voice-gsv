@@ -284,7 +284,6 @@ export function renderPage(cfg: any, status: any = {}, ttsList: any[] = []): str
 <main class="page">
 <section class="panel">
 <div class="panel-header">
-  <h2>嗓子</h2>
   <div class="pg-tabs">
     <button class="pg-tab on" type="button" data-pg="pg-say">念出来</button>
     <button class="pg-tab" type="button" data-pg="pg-voice">音色</button>
