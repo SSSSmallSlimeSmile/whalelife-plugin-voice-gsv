@@ -1,5 +1,9 @@
 # 变更日志
 
+## 0.7.2
+
+- 原版 WebUI 改用 `pythonw.exe` 启动，不再弹出控制台窗口（Windows Terminal 标签页）；找不到 pythonw 时才退回 python.exe。日志仍写 `data/train/logs/webui.log`。
+
 ## 0.7.1
 
 - 新增「关于」页签：把 README 原文渲染成使用教程。
