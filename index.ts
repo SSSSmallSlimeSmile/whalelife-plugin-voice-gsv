@@ -1332,6 +1332,54 @@ export async function apply(ctx: Context) {
   }
 
   /**
+   * 尾部静音判据：wav 最后 N 毫秒的 RMS。
+   * gsv.cpp 偶尔会把最后一个字尾裁掉（同一句话每次时长不一样，尾 20ms 还在响就断了）。
+   * 正常收尾那段是静音（RMS ~0.002），被裁的 0.02~0.04。只认 8/16 位 PCM，算不出返回 null。
+   */
+  const TAIL_CUT_RMS = 0.012;
+  function tailRmsOf(buf: Buffer, ms = 20): number | null {
+    try {
+      if (buf.length < 44 || buf.toString("ascii", 0, 4) !== "RIFF" || buf.toString("ascii", 8, 12) !== "WAVE") return null;
+      let at = 12;
+      let fmt: { tag: number; channels: number; rate: number; bits: number } | null = null;
+      let dataAt = 0;
+      let dataSize = 0;
+      while (at + 8 <= buf.length) {
+        const id = buf.toString("ascii", at, at + 4);
+        const size = buf.readUInt32LE(at + 4);
+        at += 8;
+        if (id === "fmt " && at + 16 <= buf.length) {
+          fmt = { tag: buf.readUInt16LE(at), channels: buf.readUInt16LE(at + 2), rate: buf.readUInt32LE(at + 4), bits: buf.readUInt16LE(at + 14) };
+        } else if (id === "data") {
+          dataAt = at;
+          dataSize = Math.min(size, buf.length - at);
+          break;
+        }
+        at += size + (size % 2);
+      }
+      if (!fmt || !dataAt || !dataSize || !fmt.rate || !fmt.channels) return null;
+      if (fmt.tag !== 1 || (fmt.bits !== 16 && fmt.bits !== 8)) return null;
+      const frameBytes = Math.max(1, (fmt.bits / 8) * fmt.channels);
+      const frames = Math.floor(dataSize / frameBytes);
+      const chunk = Math.min(frames, Math.max(1, Math.round(fmt.rate * (ms / 1000))));
+      if (chunk < 1) return null;
+      let sum = 0;
+      for (let f = frames - chunk; f < frames; f += 1) {
+        const off = dataAt + f * frameBytes;
+        for (let c = 0; c < fmt.channels; c += 1) {
+          const p = off + c * (fmt.bits / 8);
+          if (p + fmt.bits / 8 > buf.length) break;
+          const v = fmt.bits === 16 ? buf.readInt16LE(p) / 32768 : (buf[p] - 128) / 128;
+          sum += v * v;
+        }
+      }
+      return Math.sqrt(sum / (chunk * fmt.channels));
+    } catch {
+      return null;
+    }
+  }
+
+  /**
    * 检查当前这套参考音到底能不能用。只读，不落盘、不调引擎。
    * 判据都来自「引擎会怎么用这份文件」，不是审美评分。
    */
@@ -1449,7 +1497,7 @@ export async function apply(ctx: Context) {
     return referSync.ok;
   }
 
-  async function synth(cfg: Config, target: string | undefined, text: string, speedOverride?: number, voiceName?: string): Promise<Buffer> {
+  async function synth(cfg: Config, target: string | undefined, text: string, speedOverride?: number, voiceName?: string, seed?: number): Promise<Buffer> {
     if (target === undefined) return synthCloud(cfg, text);
     // POST JSON：整段文本不进 URL。gsv.cpp 只收 JSON 体，不收 form（实测 form 报 bad json）。
     const picked = resolveVoice(cfg, voiceName);
@@ -1460,6 +1508,7 @@ export async function apply(ctx: Context) {
       text_split_method: "cut5",
       media_type: "wav",
       speed_factor: Number(speedOverride ?? cfg.speed),
+      ...(seed !== undefined ? { seed } : {}),
       ...(String(cfg.voice || "").trim() ? { voice: String(cfg.voice).trim() } : {}),
       ...(Number(cfg.sample_steps) > 0 ? { sample_steps: Number(cfg.sample_steps) } : {}),
     };
@@ -1482,6 +1531,31 @@ export async function apply(ctx: Context) {
       void syncRefer(cfg, target, true);
       return buf;
     }
+  }
+
+  /**
+   * 合成 + 尾部截断兜底：尾 20ms 还在响就换一个随机 seed 再合一次（最多两次），取收尾最干净那份。
+   * 引擎侧（gsv.cpp）会随机把最后一个字尾裁掉，插件这边只能重抽。
+   */
+  async function synthWithTailCheck(cfg: Config, target: string | undefined, text: string, speedOverride?: number, voiceName?: string): Promise<Buffer> {
+    if (target === undefined) return synth(cfg, target, text, speedOverride, voiceName);
+    let best = await synth(cfg, target, text, speedOverride, voiceName);
+    let bestR = tailRmsOf(best);
+    if (bestR === null || bestR <= TAIL_CUT_RMS) return best;
+    ctx.logger?.warn?.(`合成收尾疑似被裁（尾 20ms RMS ${bestR.toFixed(3)}），换 seed 重试：${text.slice(0, 20)}`);
+    for (let i = 0; i < 2; i += 1) {
+      try {
+        const seed = Math.floor(Math.random() * 2147483646) + 1;
+        const again = await synth(cfg, target, text, speedOverride, voiceName, seed);
+        const r = tailRmsOf(again);
+        if (r !== null && r < bestR) { best = again; bestR = r; }
+        if (bestR <= TAIL_CUT_RMS) break;
+      } catch (error: any) {
+        ctx.logger?.warn?.(`尾部兜底重合成失败：${error?.message ?? error}`);
+        break;
+      }
+    }
+    return best;
   }
 
   /** 真发一次 /tts，回音频字节。错误按类型翻成人话。 */
@@ -1556,7 +1630,7 @@ export async function apply(ctx: Context) {
     activeSynth += 1;
     let buf: Buffer;
     try {
-      buf = await synth(cfg, target?.base, text, speed, voiceName);
+      buf = await synthWithTailCheck(cfg, target?.base, text, speed, voiceName);
       lastEngineUse = Date.now();
     } finally {
       activeSynth -= 1;
@@ -1609,7 +1683,7 @@ export async function apply(ctx: Context) {
       activeSynth += 1;
       let buf: Buffer;
       try {
-        buf = await synth(cfg, endpoint, text, speed, voiceName);
+        buf = await synthWithTailCheck(cfg, endpoint, text, speed, voiceName);
         lastEngineUse = Date.now();
       } finally {
         activeSynth -= 1;
@@ -2066,6 +2140,13 @@ export async function apply(ctx: Context) {
         if (!(await portOpen(target.port, target.host))) throw new Error(`GPT-SoVITS 没在跑（${target.host}:${target.port}）`);
         buf = await postTts(cfg, target.base, payload);
         lastEngineUse = Date.now();
+        // 尾部截断兜底：尾 20ms 还在响就换 seed 再打一次，取收尾更干净那份
+        let tr = tailRmsOf(buf);
+        for (let i = 0; i < 2 && tr !== null && tr > TAIL_CUT_RMS; i += 1) {
+          const b2 = await postTts(cfg, target.base, { ...payload, seed: Math.floor(Math.random() * 2147483646) + 1 });
+          const r2 = tailRmsOf(b2);
+          if (r2 !== null && r2 < tr) { buf = b2; tr = r2; }
+        }
       } finally {
         activeSynth -= 1;
       }
