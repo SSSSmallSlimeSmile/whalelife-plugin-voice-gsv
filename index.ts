@@ -87,12 +87,70 @@ const DEFAULTS = {
 type GsvConfig = typeof DEFAULTS.gsv;
 type Config = Omit<typeof DEFAULTS, "gsv"> & { gsv: GsvConfig };
 
-// 只清插件自己生成的音频（saveWav 命名：13 位时间戳 '-' 1~6 位随机 .wav）。
-// 用户放进输出目录的参考音、别的 WAV 一律不碰；ref_audio / voices[].ref_audio 即使正好符合命名也排除。
+// 只清插件自己生成的音频。saveWav 的命名是 13 位时间戳 '-' 4 位 base36 随机 + .wav。
+// 光靠文件名长得像不算数——共享目录里用户自己的备份也可能叫 1700000000000-ab12.wav。
+// 归属确认两条，认不出的一律保留：
+//   1) saveWav 写完时记进 data/owned.json 的；
+//   2) 早期版本没登记的：命名严格是「13 位时间戳-4 位小写字母数字」且 mtime 与名字里的时间戳相差 ≤2 分钟
+//      （saveWav 是命名后立刻写盘，旧产物仍按这个兜住）。
+// 用户放进输出目录的参考音、别的 WAV 一律不碰；ref_audio / voices[].ref_audio 即使认得出也排除。
 // 路径或保留策略无效时整轮跳过。
-const OWN_WAV = /^\d{13}-[0-9a-z]{1,6}\.wav$/i;
+const OWN_WAV = /^\d{13}-[0-9a-z]{4}\.wav$/i;
+const OWNED_FILE = join(HERE, "data", "owned.json");
+type OwnedMap = Record<string, string[]>;
+let ownedCache: OwnedMap | null = null;
 
-async function cleanOutput(settings: Partial<Config>, signal: AbortSignal, warn: (message: string) => void) {
+function loadOwned(): OwnedMap {
+  if (!ownedCache) {
+    try {
+      const raw = JSON.parse(readFileSync(OWNED_FILE, "utf8"));
+      ownedCache = raw && typeof raw === "object" ? (raw as OwnedMap) : {};
+    } catch { ownedCache = {}; }
+  }
+  return ownedCache;
+}
+async function saveOwned() {
+  try {
+    await mkdir(dirname(OWNED_FILE), { recursive: true });
+    await writeFile(OWNED_FILE, JSON.stringify(ownedCache ?? {}));
+  } catch { /* 清单写不进去只影响下次归属判断，不影响合成 */ }
+}
+function ownedListFor(dir: string): string[] {
+  const map = loadOwned();
+  const list = map[resolve(dir)];
+  return Array.isArray(list) ? list : [];
+}
+/** 这个文件能不能确认是嗓子生成的。 */
+function isOwnWav(name: string, mtimeMs: number, listed: Set<string>): boolean {
+  if (listed.has(name)) return true;
+  if (!OWN_WAV.test(name)) return false;
+  const ts = Number(name.slice(0, 13));
+  return Number.isFinite(ts) && Math.abs(mtimeMs - ts) <= 120_000;
+}
+/** saveWav 写完顺手登记一笔，以后清理才认得出是自家产物。 */
+export async function noteOwned(dir: string, name: string) {
+  const map = loadOwned();
+  const key = resolve(dir);
+  const list = Array.isArray(map[key]) ? map[key] : (map[key] = []);
+  if (!list.includes(name)) {
+    list.push(name);
+    if (list.length > 2000) list.splice(0, list.length - 2000);
+    await saveOwned();
+  }
+}
+/** 清掉之后从清单里划掉。 */
+async function forgetOwned(dir: string, names: string[]) {
+  if (!names.length) return;
+  const map = loadOwned();
+  const key = resolve(dir);
+  const list = map[key];
+  if (!Array.isArray(list)) return;
+  const gone = new Set(names);
+  map[key] = list.filter((one) => !gone.has(one));
+  await saveOwned();
+}
+
+export async function cleanOutput(settings: Partial<Config>, signal: AbortSignal, warn: (message: string) => void) {
   const { out_dir = DEFAULTS.out_dir, out_keep_days = DEFAULTS.out_keep_days,
     out_max_files = DEFAULTS.out_max_files } = settings;
   if (typeof out_dir !== "string" || !out_dir.trim() || !Number.isFinite(out_keep_days)
@@ -117,14 +175,17 @@ async function cleanOutput(settings: Partial<Config>, signal: AbortSignal, warn:
   const voiceList: any[] = Array.isArray((settings as any).voices) ? (settings as any).voices : [];
   for (const one of voiceList) keepRef(one?.ref_audio);
   const isKept = (path: string) => keep.some((one) => samePath(one, path));
+  const listed = new Set(ownedListFor(root));
   for (const entry of await readdir(root, { withFileTypes: true })) {
     if (signal.aborted) return 0;
-    if (!entry.isFile() || !OWN_WAV.test(entry.name)) continue;
+    if (!entry.isFile()) continue;
     const path = resolve(root, entry.name);
     if (dirname(path) !== root || isKept(path)) continue;
     try {
       const info = await lstat(path);
-      if (info.isFile()) files.push({ path, mtime: info.mtimeMs, ino: info.ino });
+      if (!info.isFile()) continue;
+      if (!isOwnWav(entry.name, info.mtimeMs, listed)) continue; // 认不出归属的：留着
+      files.push({ path, mtime: info.mtimeMs, ino: info.ino });
     } catch (error: any) {
       warn(`输出文件检查失败：${entry.name}（${error.message}）`);
     }
@@ -132,6 +193,7 @@ async function cleanOutput(settings: Partial<Config>, signal: AbortSignal, warn:
   // 按时间升序先处理全部过期文件，再按实际剩余数量淘汰最旧的。
   files.sort((a, b) => a.mtime - b.mtime || a.path.localeCompare(b.path));
   let removed = 0;
+  const removedNames: string[] = [];
   let remaining = files.length;
   for (const file of files) {
     if (signal.aborted || (file.mtime >= cutoff && remaining <= out_max_files)) break;
@@ -142,6 +204,7 @@ async function cleanOutput(settings: Partial<Config>, signal: AbortSignal, warn:
       if (signal.aborted) break;
       await unlink(file.path);
       removed++;
+      removedNames.push(basename(file.path));
       remaining--;
     } catch (error: any) {
       if (error.code === "ENOENT") {
@@ -151,6 +214,7 @@ async function cleanOutput(settings: Partial<Config>, signal: AbortSignal, warn:
       warn(`输出文件删除失败：${basename(file.path)}（${error.message}）`);
     }
   }
+  await forgetOwned(root, removedNames);
   return removed;
 }
 
@@ -782,7 +846,9 @@ export async function apply(ctx: Context) {
   // 闲置自动停：引擎常驻约 3 GB 内存，闲久了自动关掉；下一次要合成时 ensureEngine 会再拉起来。
   // 只管「本地引擎 + 本实例启动的那个」；正在念/正在合成/正在拉起时不动手。0 = 不停。
   ctx.effect(() => {
+    let stopping = false; // 上一次停引擎还没收尾就不再进一轮
     const timer = setInterval(async () => {
+      if (stopping) return;
       try {
         if (ctx.signal.aborted) return;
         const minutes = Number(g.idle_stop_minutes ?? 0);
@@ -793,10 +859,15 @@ export async function apply(ctx: Context) {
         if (!target.managed) return;
         if (Date.now() - lastEngineUse < minutes * 60_000) return;
         if (!(await portOpen(target.port, target.host))) return;
-        ctx.logger?.info?.(`嗓子引擎闲置超过 ${minutes} 分钟，自动停机`);
-        const r = await gsvStop(g);
-        referSync = { ok: false, at: 0, key: "", error: "空闲自动停引擎后需重新同步默认音色" };
-        if (!r.stopped) ctx.logger?.warn?.(`嗓子闲置停引擎没停成：${JSON.stringify(r.refused ?? [])}`);
+        stopping = true;
+        try {
+          ctx.logger?.info?.(`嗓子引擎闲置超过 ${minutes} 分钟，自动停机`);
+          const r = await gsvStop(g);
+          referSync = { ok: false, at: 0, key: "", error: "空闲自动停引擎后需重新同步默认音色" };
+          if (!r.stopped) ctx.logger?.warn?.(`嗓子闲置停引擎没停成：${JSON.stringify(r.refused ?? [])}`);
+        } finally {
+          stopping = false;
+        }
       } catch (error: any) {
         ctx.logger?.warn?.(`嗓子闲置停引擎失败：${error?.message ?? error}`);
       }
@@ -877,12 +948,36 @@ export async function apply(ctx: Context) {
    */
   function leadParagraph(input: string): string {
     const budget = Math.min(Math.max(20, Number(cfg.max_chars) || 110), 80);
+    // 句末判定：中文句末标点，或英文句号（字母数字后那个点）。行尾的引号、括号不算句末，剥掉再看。
+    const TAIL = /[」』”’）)\]】》]+$/;
+    const isEnd = (s: string) => {
+      const t = s.trim().replace(TAIL, "");
+      return /[。！？!?…]$/.test(t) || /[A-Za-z0-9)]\.$/.test(t);
+    };
+    // 第一段本身就超预算时：截到预算内最后一个句末；找不到句末退到最后一个逗号，再不行硬截。
+    const clipLead = (text: string): string => {
+      const head = text.slice(0, budget);
+      for (let i = head.length - 1; i > budget * 0.4; i -= 1) {
+        if (/[。！？!?…]/.test(head[i])) return head.slice(0, i + 1);
+      }
+      for (let i = head.length - 1; i > budget * 0.4; i -= 1) {
+        if (/[，,、；;：:]/.test(head[i])) return head.slice(0, i);
+      }
+      const space = head.lastIndexOf(" ");
+      if (space > budget * 0.4) return head.slice(0, space);
+      return head.replace(TAIL, "");
+    };
     let out = "";
     let inList = false;
     for (const block of String(input ?? "").split(/\n\s*\n/)) {
       const lines = block.split(/\r?\n/);
       const first = lines.find((line) => line.trim() && !RULE_LINE.test(line.trim()));
       if (first === undefined) {
+        inList = false;
+        continue;
+      }
+      // 整块都是标题行（「## 小标题」那种）：标题不念，往后找正文。
+      if (lines.every((line) => !line.trim() || /^#{1,6}\s/.test(line.trim()))) {
         inList = false;
         continue;
       }
@@ -905,10 +1000,17 @@ export async function apply(ctx: Context) {
       if (!clean) continue;
       const meat = clean.replace(/代码略|表格略/g, "").replace(/[\s\p{P}\p{S}]/gu, "");
       if (meat.length < 2) continue;
-      if (out && out.length + clean.length > budget) break;
-      out = out ? out + (/[。！？!?：:，,、；;…]$/.test(out) ? "" : "，") + clean : clean;
-      if (out.length >= budget) break;
-      if (out.length >= 12 && /[。！？!?…]$/.test(clean)) break;
+      let piece = clean;
+      let clipped = false;
+      if (!out && piece.length > budget) {
+        piece = clipLead(piece);
+        clipped = true;
+      }
+      if (out && out.length + 1 + piece.length > budget) break;
+      const sep = out ? (isEnd(out) || /[，,、；;：:]$/.test(out) ? "" : "，") : "";
+      out = out ? out + sep + piece : piece;
+      if (out.length >= budget || clipped) break;
+      if (out.length >= 12 && isEnd(piece)) break;
     }
     return out.replace(/[，,、；;：:]+$/, "");
   }
@@ -983,7 +1085,10 @@ export async function apply(ctx: Context) {
         return { started: false as const, reason: `绑定引擎已在运行（${target.host}:${target.port}）` };
       throw new Error(`绑定地址 ${target.host}:${target.port} 与本机启动配置 ${g.host}:${g.port} 不一致，未启动本机进程`);
     }
-    return gsvStart(g, { info: (m) => ctx.logger.info(m), warn: (m) => ctx.logger.warn(m) });
+    const r = await gsvStart(g, { info: (m) => ctx.logger.info(m), warn: (m) => ctx.logger.warn(m) });
+    // 刚拉起来（或本来就开着）的引擎从这一刻起算闲置，别让旧的时间戳马上把它停掉。
+    lastEngineUse = Date.now();
+    return r;
   }
 
   /** 本地引擎不在时：开了「闲置自动停」就按需拉起来并等端口通；没开则什么都不做，调用方照旧报没在跑。 */
@@ -1411,6 +1516,7 @@ export async function apply(ctx: Context) {
     await mkdir(cfg.out_dir, { recursive: true });
     const file = join(cfg.out_dir, `${Date.now()}-${Math.random().toString(36).slice(2, 6)}.wav`);
     await writeFile(file, buf);
+    await noteOwned(cfg.out_dir, basename(file));
     return file;
   }
 
@@ -1952,12 +2058,12 @@ export async function apply(ctx: Context) {
       if (/^(off|auto|f4|f8|f16)$/.test(String(body?.dbcache ?? ""))) payload.dbcache = String(body.dbcache);
       if (/^[012]$/.test(String(body?.dit_uncond_reuse ?? ""))) payload.dit_uncond_reuse = Number(body.dit_uncond_reuse);
       if (String(cfg.voice ?? "").trim()) payload.voice = String(cfg.voice).trim();
-      await ensureEngine(cfg);
-      if (!(await portOpen(target.port, target.host))) throw new Error(`GPT-SoVITS 没在跑（${target.host}:${target.port}）`);
       const started = Date.now();
       activeSynth += 1;
       let buf: Buffer;
       try {
+        await ensureEngine(cfg);
+        if (!(await portOpen(target.port, target.host))) throw new Error(`GPT-SoVITS 没在跑（${target.host}:${target.port}）`);
         buf = await postTts(cfg, target.base, payload);
         lastEngineUse = Date.now();
       } finally {
@@ -2295,30 +2401,29 @@ export async function apply(ctx: Context) {
     ctx.logger.info(r.started ? `GSV 已随主程序拉起（pid=${(r as any).pid ?? "?"}）` : `GSV 未拉起：${(r as any).reason ?? "?"}`);
   });
 
-  if (initial?.gsv.stop_on_exit) {
-    ctx.on("whalelife/shutdown", async () => {
-      try {
-        const r = await gsvStop(g);
-        ctx.logger.info(stopMessage(r, g));
-      } catch (error: any) {
-        ctx.logger.warn(`GSV 停止状态无法确认：${error?.message ?? error}`);
-      }
-    });
-  }
+  // 两项「随宿主关闭」都按关闭那一刻的配置判：只在载入时看一次的话，页面里改的开关要重载才作数。
+  ctx.on("whalelife/shutdown", async () => {
+    try {
+      const now = await reload().catch(() => initial);
+      if (!now || now.gsv.stop_on_exit === false) return;
+      const r = await gsvStop(g);
+      ctx.logger.info(stopMessage(r, g));
+    } catch (error: any) {
+      ctx.logger.warn(`GSV 停止状态无法确认：${error?.message ?? error}`);
+    }
+  });
 
   // 原版 WebUI 是 detached 起的，宿主退了它还留着。默认跟着宿主一起收掉（设置里能关）。
-  if (initial?.webui_stop_on_exit !== false) {
-    ctx.on("whalelife/shutdown", async () => {
-      try {
-        const now = await reload().catch(() => initial);
-        if (now?.webui_stop_on_exit === false) return;
-        const r = await webuiStop();
-        if (r?.stopped) ctx.logger.info(`原版 WebUI 随宿主关闭（收了 ${r.stopped} 个进程）`);
-      } catch (error: any) {
-        ctx.logger.warn(`原版 WebUI 随宿主关闭失败：${error?.message ?? String(error)}`);
-      }
-    });
-  }
+  ctx.on("whalelife/shutdown", async () => {
+    try {
+      const now = await reload().catch(() => initial);
+      if (!now || now.webui_stop_on_exit === false) return;
+      const r = await webuiStop();
+      if (r?.stopped) ctx.logger.info(`原版 WebUI 随宿主关闭（收了 ${r.stopped} 个进程）`);
+    } catch (error: any) {
+      ctx.logger.warn(`原版 WebUI 随宿主关闭失败：${error?.message ?? String(error)}`);
+    }
+  });
 
   if (initial) ctx.logger?.info?.(
     `嗓子就绪（引擎 ${engineIsLocal() ? "本地 " + cfg.url : "云端 " + cfg.cloud_voice}，自动念 ${cfg.auto_read ? (cfg.auto_scope === "all" ? "全部" : cfg.auto_scope === "lead" ? "只念开头" : "只 F9") : "关"}）`,

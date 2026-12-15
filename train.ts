@@ -81,6 +81,8 @@ export interface TrainJob {
 let jobs: TrainJob[] | null = null;
 let saving: Promise<unknown> = Promise.resolve();
 const active = new Map<string, ReturnType<typeof spawn>>();
+/** 这个进程里 pipeline 还在跑的任务 id（只在内存，不落盘）。宿主 reload 后这份集合会空。 */
+const runningHere = new Set<string>();
 
 function pidAlive(pid: number | null | undefined): boolean {
   if (!pid || !Number.isFinite(pid)) return false;
@@ -406,6 +408,10 @@ export async function trainStart(options: any) {
     manifestFile: "",
     error: "",
   };
+  // 上面一串 await 之间可能又进来一条 trainStart：这里同步再判一次，再 unshift。
+  if (jobs!.some((one) => one.state === "running" || one.state === "orphan"))
+    return { ok: false, error: "已经有一条训练在跑，等它结束或先停掉。" };
+  runningHere.add(id);
   jobs!.unshift(job);
   await saveJobs();
   void pipeline(job);
@@ -422,6 +428,8 @@ async function appendLog(file: string, text: string) {
 
 function runStep(job: TrainJob, phase: string, args: string[], cwd: string): Promise<number> {
   return new Promise((resolveStep) => {
+    // 已经按了停（或已经被停掉）就别再开下一个子进程。
+    if (job.stopped || job.state !== "running") { resolveStep(-1); return; }
     job.phase = phase;
     void saveJobs();
     const child = spawn(TRAIN_PATHS.python, args, {
@@ -450,7 +458,7 @@ function runStep(job: TrainJob, phase: string, args: string[], cwd: string): Pro
   });
 }
 
-async function latestTrained(weightsDir: string): Promise<string> {
+async function latestTrained(weightsDir: string, since = 0): Promise<string> {
   try {
     const names = (await readdir(weightsDir)).filter((one) => one.toLowerCase().endsWith(".pth"));
     if (!names.length) return "";
@@ -463,8 +471,11 @@ async function latestTrained(weightsDir: string): Promise<string> {
         }
       }),
     );
-    withTime.sort((a, b) => b.mtime - a.mtime);
-    return join(weightsDir, withTime[0].name);
+    // 只要这次训练开始之后写出来的权重：目录里上次半途失败留下的旧 pth 不能算。
+    const fresh = withTime.filter((one) => one.mtime >= since);
+    if (!fresh.length) return "";
+    fresh.sort((a, b) => b.mtime - a.mtime);
+    return join(weightsDir, fresh[0].name);
   } catch {
     return "";
   }
@@ -475,6 +486,7 @@ function finish(job: TrainJob, state: TrainJob["state"], error: string) {
   job.error = error;
   job.endedAt = Date.now();
   job.pid = null;
+  runningHere.delete(job.id);
   void saveJobs();
 }
 
@@ -485,8 +497,8 @@ async function pipeline(job: TrainJob) {
     if (job.stopped) return finish(job, "stopped", "已手动停止");
     if (code !== 0) throw new Error(`训练脚本退出码 ${code}，看日志最后几行`);
 
-    const pth = await latestTrained(job.weightsDir);
-    if (!pth) throw new Error("训练结束但没找到权重文件：" + job.weightsDir);
+    const pth = await latestTrained(job.weightsDir, job.startedAt);
+    if (!pth) throw new Error("训练结束但没找到这次写出的权重文件：" + job.weightsDir);
     job.trainedPth = pth;
     await saveJobs();
 
@@ -561,12 +573,18 @@ export async function trainOverview() {
   let dirty = false;
   for (const job of jobs!) {
     if (job.state !== "running") continue;
+    if (runningHere.has(job.id)) continue; // 本进程正在跑，没断
+    const alive = pidAlive(job.pid);
     if (job.owner !== process.pid) {
-      const alive = pidAlive(job.pid);
       job.state = alive ? "orphan" : "failed";
       job.error = alive ? "插件重载过：训练进程还在跑，但这边接不上后续步骤了。" : "插件重载过，这条训练断了。";
-      dirty = true;
+    } else {
+      // owner 是自己却不在这份内存集合里：要么模块 reload 后重新读了盘，要么进程被外部掐了。
+      // 以前这里不判，同进程 reload 后 job 会永远停在 running。
+      job.state = alive ? "orphan" : "failed";
+      job.error = alive ? "插件重载过：训练进程还在跑，但这边接不上后续步骤了。" : "训练进程已经不在了（被系统掐掉或插件重载），这条训练断了。";
     }
+    dirty = true;
   }
   if (dirty) await saveJobs();
   const view: any[] = [];
@@ -585,6 +603,7 @@ export async function trainOverview() {
       open: await tcpOpen(WEBUI_PORT),
       cwd: TRAIN_PATHS.repoRoot,
       python: TRAIN_PATHS.python,
+      lastError: lastWebuiError,
     },
     paths: {
       python: existsSync(TRAIN_PATHS.python),
@@ -625,6 +644,12 @@ export async function ensureGradioPatch(): Promise<{ ok: boolean; patched: boole
 
 // ── 原版 WebUI（GPT-SoVITS / Gradio 9874）──────────────────────────────
 let webuiChild: ReturnType<typeof spawn> | null = null;
+/** 上次起 WebUI 失败的原因（进程一起来就退等）。overview 带给页面显示。 */
+let lastWebuiError = "";
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
 
 function pidOnPort(port: number): Promise<number[]> {
   return new Promise((resolve) => {
@@ -642,6 +667,20 @@ function pidOnPort(port: number): Promise<number[]> {
   });
 }
 
+/** 进程名 + 命令行，只给 webuiStop 核对身份用。读不到返回 null。 */
+export function processInfo(pid: number): Promise<{ name: string; commandLine: string } | null> {
+  return new Promise((resolve) => {
+    const cmd = `[Console]::OutputEncoding=[Text.Encoding]::UTF8; $p = Get-CimInstance Win32_Process -Filter "ProcessId=${pid}"; if ($p) { Write-Output ($p.Name + [char]9 + $p.CommandLine) }`;
+    execFile("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", cmd], { windowsHide: true, timeout: 10_000 }, (err, stdout) => {
+      if (err || !stdout) return resolve(null);
+      const line = String(stdout).replace(/\r?\n$/, "");
+      const cut = line.indexOf("\t");
+      if (cut < 0) return resolve(null);
+      resolve({ name: line.slice(0, cut).trim(), commandLine: line.slice(cut + 1).trim() });
+    });
+  });
+}
+
 function webuiEnv(): Record<string, string> {
   const e: Record<string, string | undefined> = { ...process.env, GRADIO_ANALYTICS_ENABLED: "False", PYTHONIOENCODING: "utf-8" };
   for (const k of ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"]) delete e[k];
@@ -652,7 +691,10 @@ function webuiEnv(): Record<string, string> {
 
 /** 起原版 WebUI（detached：宿主重启/重载后它还在）。已起或正在起就如实说。 */
 export async function webuiStart() {
-  if (await tcpOpen(WEBUI_PORT)) return { ok: true, already: true };
+  if (await tcpOpen(WEBUI_PORT)) {
+    lastWebuiError = "";
+    return { ok: true, already: true };
+  }
   if (webuiChild && (webuiChild as any).exitCode === null && pidAlive((webuiChild as any).pid)) {
     return { ok: true, starting: true, pid: (webuiChild as any).pid };
   }
@@ -660,6 +702,12 @@ export async function webuiStart() {
   if (!existsSync(TRAIN_PATHS.python)) return { ok: false, error: "找不到 python：" + TRAIN_PATHS.python };
   if (!existsSync(script)) return { ok: false, error: "找不到 webui.py：" + script };
   const gradioPatch = await ensureGradioPatch();
+  const patchNote = gradioPatch?.note ?? "";
+  // 补丁没打成（找不到 routes.py / 写不进去）：别接着起，直接如实报。
+  if (gradioPatch && gradioPatch.ok === false) {
+    lastWebuiError = "gradio 补丁没打成：" + patchNote;
+    return { ok: false, error: lastWebuiError, path: gradioPatch.path, gradioPatch, patchNote };
+  }
   await mkdir(LOG_DIR, { recursive: true });
   const logFile = join(LOG_DIR, "webui.log");
   try { await appendFile(logFile, "\n=== " + new Date().toLocaleString("zh-CN", { hour12: false }) + " 启动原版 WebUI ===\n", "utf8"); } catch {}
@@ -674,22 +722,65 @@ export async function webuiStart() {
   });
   if (fd !== null) { try { closeSync(fd); } catch {} }
   webuiChild = child;
-  child.on("error", () => {});
+  // 起不来（缺依赖、端口冲突、OOM）时 python 通常一两秒就退了：听到 exit/error 就判失败，不再只说「已启动」。
+  const exitState: { value: { code: number | null; error?: string } | null } = { value: null };
+  child.on("error", (error: any) => {
+    exitState.value = exitState.value ?? { code: null, error: String(error?.message ?? error) };
+    if (webuiChild === child) webuiChild = null;
+  });
+  child.on("exit", (code: number | null) => {
+    exitState.value = exitState.value ?? { code };
+    if (webuiChild === child) webuiChild = null;
+  });
   child.unref();
-  return { ok: true, started: true, pid: child.pid ?? null, logFile, gradioPatch };
+  const deadline = Date.now() + 6000;
+  while (Date.now() < deadline) {
+    if (await tcpOpen(WEBUI_PORT, "127.0.0.1", 400)) {
+      lastWebuiError = "";
+      return { ok: true, started: true, ready: true, pid: child.pid ?? null, logFile, gradioPatch, patchNote };
+    }
+    if (exitState.value) break;
+    await sleep(500);
+  }
+  if (exitState.value) {
+    const tail = await tailLog(logFile, 8);
+    const why = exitState.value.error ? `（${exitState.value.error}）` : `（退出码 ${exitState.value.code ?? "?"}）`;
+    lastWebuiError = `WebUI 进程起来就退了${why}。日志：${logFile}${tail ? "\n" + tail : ""}`;
+    return { ok: false, error: lastWebuiError, logFile, gradioPatch, patchNote };
+  }
+  return { ok: true, started: true, pid: child.pid ?? null, logFile, gradioPatch, patchNote };
 }
 
-/** 停原版 WebUI：按 9874 端口找进程，连进程树一起收。 */
-export async function webuiStop() {
-  let pids = await pidOnPort(WEBUI_PORT);
-  const own = (webuiChild as any)?.pid;
+/** 停原版 WebUI：按 9874 端口找进程，连进程树一起收。杀的必须是 python + webui.py，别的程序不误杀。 */
+export async function webuiStop(port: number = WEBUI_PORT) {
+  let pids = await pidOnPort(port);
+  const own = (webuiChild as any)?.pid as number | undefined;
   if (!pids.length && own && pidAlive(own)) pids = [own];
   if (!pids.length) { webuiChild = null; return { ok: true, stopped: 0, pids: [] as number[] }; }
+  const kill: number[] = [];
+  const refused: { pid: number; name: string }[] = [];
   for (const pid of pids) {
+    if (own && pid === own) { kill.push(pid); continue; }
+    const info = await processInfo(pid);
+    if (!info) { refused.push({ pid, name: "查不到进程信息" }); continue; }
+    if (/^python/i.test(info.name) && /webui\.py/i.test(info.commandLine)) kill.push(pid);
+    else refused.push({ pid, name: `${info.name} ${info.commandLine}`.trim().slice(0, 160) });
+  }
+  for (const pid of kill) {
     await new Promise<void>((resolveKill) => {
       execFile("taskkill", ["/PID", String(pid), "/T", "/F"], { windowsHide: true }, () => resolveKill());
     });
   }
   webuiChild = null;
-  return { ok: true, stopped: pids.length, pids };
+  if (kill.length) lastWebuiError = "";
+  if (refused.length) {
+    return {
+      ok: false,
+      stopped: kill.length,
+      pids: kill,
+      refused,
+      error: `端口 ${port} 上有不是原版 WebUI 的进程，没动：` + refused.map((one) => `PID ${one.pid}（${one.name}）`).join("、"),
+    };
+  }
+  return { ok: true, stopped: kill.length, pids: kill };
 }

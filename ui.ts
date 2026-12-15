@@ -275,11 +275,12 @@ const ABOUT_STYLE = `
 `;
 
 export function mdToHtml(md: string): string {
-  const esc = (x: string) => String(x).replace(/[&<>]/g, (ch) => (ch === "&" ? "&amp;" : ch === "<" ? "&lt;" : "&gt;"));
+  const esc = (x: string) => String(x).replace(/[&<>"]/g, (ch) => (ch === "&" ? "&amp;" : ch === "<" ? "&lt;" : ch === ">" ? "&gt;" : "&quot;"));
   const inline = (x: string) =>
     esc(x)
       .replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1")
-      .replace(/\[([^\]]+)\]\(([^)]+)\)/g, '<a href="$2" target="_blank" rel="noreferrer">$1</a>')
+      .replace(/\[([^\]]+)\]\(([^)]+)\)/g, (whole: string, label: string, href: string) =>
+        /^(https?:\/\/|#|\/|\.{1,2}\/)/i.test(href) ? '<a href="' + href + '" target="_blank" rel="noreferrer">' + label + "</a>" : label)
       .replace(/\*\*([^*]+)\*\*/g, "<b>$1</b>")
       .replace(/`([^`]+)`/g, "<code>$1</code>");
   const lines = String(md ?? "").replace(/\r\n/g, "\n").split("\n");
@@ -1214,7 +1215,8 @@ function trWebui(w) {
   if (w && w.open) {
     el.innerHTML = "WebUI 在跑：<code>" + esc(w.url || "http://127.0.0.1:9874") + "</code>，点上面那个按钮直接打开。";
   } else {
-    el.innerHTML = "WebUI 没起。点「启动 WebUI」让插件在后台拉起它（首次要几十秒，起来后它会自己开一个浏览器页）；也可以在 <code>" + esc((w && w.cwd) || "K:\\GPT-SoVITS\\repo") + "</code> 里手动跑 <code>venv\\Scripts\\python.exe webui.py</code>。";
+    var err = (w && w.lastError) ? '<div class="pg-result err" style="margin-top:6px">' + esc(String(w.lastError)).replace(/\\n/g, "<br>") + '</div>' : "";
+    el.innerHTML = "WebUI 没起。点「启动 WebUI」让插件在后台拉起它（首次要几十秒，起来后它会自己开一个浏览器页）；也可以在 <code>" + esc((w && w.cwd) || "K:\\GPT-SoVITS\\repo") + "</code> 里手动跑 <code>venv\\Scripts\\python.exe webui.py</code>。" + err;
   }
 }
 var TR_WEBUI_TIMER = null;
@@ -1224,7 +1226,8 @@ async function trWebuiStart() {
   try {
     var r = await post("/plugins/voice-gsv/train/webui/start", {});
     if (!r.ok) { trShow("err", "启动失败：" + (r.error || "未知原因")); return; }
-    trShow("wait", r.already ? "WebUI 已经在跑了。" : ("WebUI 正在启动（pid " + (r.pid == null ? "?" : r.pid) + "）…好了会自动显示。"));
+    var note = (r.patchNote && r.patchNote !== "补丁在") ? "（gradio 补丁：" + r.patchNote + "）" : "";
+    trShow("wait", (r.already ? "WebUI 已经在跑了。" : ("WebUI 正在启动（pid " + (r.pid == null ? "?" : r.pid) + "）…好了会自动显示。")) + note);
     TR_WEBUI_TICKS = 0;
     if (!TR_WEBUI_TIMER) TR_WEBUI_TIMER = setInterval(function () {
       TR_WEBUI_TICKS++;
