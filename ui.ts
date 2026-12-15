@@ -253,7 +253,93 @@ function voiceOptions(current: any): string {
     .join("");
 }
 
-export function renderPage(cfg: any, status: any = {}, ttsList: any[] = []): string {
+const ABOUT_STYLE = `
+.about-md{line-height:1.75;font-size:14px;max-width:980px}
+.about-md h1{font-size:20px;margin:0 0 8px}
+.about-md h2{font-size:16px;margin:24px 0 8px;padding-bottom:6px;border-bottom:1px solid rgba(127,127,127,.25)}
+.about-md h3{font-size:14px;margin:16px 0 6px}
+.about-md h4{font-size:13.5px;margin:12px 0 4px}
+.about-md p{margin:8px 0}
+.about-md ul,.about-md ol{margin:8px 0;padding-left:22px}
+.about-md li{margin:3px 0}
+.about-md code{font-family:ui-monospace,Consolas,monospace;font-size:12.5px;background:rgba(127,127,127,.14);padding:1px 5px;border-radius:4px}
+.about-md pre{background:rgba(127,127,127,.10);border:1px solid rgba(127,127,127,.2);border-radius:8px;padding:10px 12px;overflow:auto}
+.about-md pre code{background:transparent;padding:0}
+.about-md table{border-collapse:collapse;margin:10px 0;font-size:13px;display:block;overflow:auto}
+.about-md th,.about-md td{border:1px solid rgba(127,127,127,.3);padding:5px 9px;text-align:left;vertical-align:top}
+.about-md th{background:rgba(127,127,127,.10)}
+.about-md blockquote{margin:8px 0;padding:2px 12px;border-left:3px solid rgba(124,92,255,.45);opacity:.85}
+.about-md a{color:#6d4aff}
+.about-md hr{border:none;border-top:1px solid rgba(127,127,127,.25);margin:18px 0}
+`;
+
+export function mdToHtml(md: string): string {
+  const esc = (x: string) => String(x).replace(/[&<>]/g, (ch) => (ch === "&" ? "&amp;" : ch === "<" ? "&lt;" : "&gt;"));
+  const inline = (x: string) =>
+    esc(x)
+      .replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1")
+      .replace(/\[([^\]]+)\]\(([^)]+)\)/g, '<a href="$2" target="_blank" rel="noreferrer">$1</a>')
+      .replace(/\*\*([^*]+)\*\*/g, "<b>$1</b>")
+      .replace(/`([^`]+)`/g, "<code>$1</code>");
+  const lines = String(md ?? "").replace(/\r\n/g, "\n").split("\n");
+  const out: string[] = [];
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i];
+    const fence = /^```(\w*)\s*$/.exec(line);
+    if (fence) {
+      const buf: string[] = [];
+      i++;
+      while (i < lines.length && !/^```\s*$/.test(lines[i])) { buf.push(lines[i]); i++; }
+      i++;
+      out.push("<pre><code>" + esc(buf.join("\n")) + "</code></pre>");
+      continue;
+    }
+    const hm = /^(#{1,4})\s+(.*)$/.exec(line);
+    if (hm) {
+      const n = hm[1].length;
+      out.push("<h" + n + ">" + inline(hm[2]) + "</h" + n + ">");
+      i++;
+      continue;
+    }
+    if (/^\|/.test(line) && /^\|[\s:|-]+\|?\s*$/.test(lines[i + 1] ?? "")) {
+      const cells = (row: string) => row.replace(/^\|/, "").replace(/\|$/, "").split("|").map((x) => x.trim());
+      const head = cells(line);
+      i += 2;
+      const rows: string[] = [];
+      while (i < lines.length && /^\|/.test(lines[i])) {
+        rows.push("<tr>" + cells(lines[i]).map((x) => "<td>" + inline(x) + "</td>").join("") + "</tr>");
+        i++;
+      }
+      out.push("<table><thead><tr>" + head.map((x) => "<th>" + inline(x) + "</th>").join("") + "</tr></thead><tbody>" + rows.join("") + "</tbody></table>");
+      continue;
+    }
+    if (/^\s*([-*]|\d+\.)\s+/.test(line)) {
+      const ordered = /^\s*\d+\.\s+/.test(line);
+      const items: string[] = [];
+      while (i < lines.length && /^\s*([-*]|\d+\.)\s+/.test(lines[i])) {
+        items.push("<li>" + inline(lines[i].replace(/^\s*([-*]|\d+\.)\s+/, "")) + "</li>");
+        i++;
+      }
+      out.push((ordered ? "<ol>" : "<ul>") + items.join("") + (ordered ? "</ol>" : "</ul>"));
+      continue;
+    }
+    if (/^>\s?/.test(line)) {
+      const buf: string[] = [];
+      while (i < lines.length && /^>\s?/.test(lines[i])) { buf.push(lines[i].replace(/^>\s?/, "")); i++; }
+      out.push("<blockquote>" + inline(buf.join(" ")) + "</blockquote>");
+      continue;
+    }
+    if (/^\s*$/.test(line)) { i++; continue; }
+    if (/^---+$/.test(line.trim())) { out.push("<hr>"); i++; continue; }
+    const buf: string[] = [];
+    while (i < lines.length && !/^\s*$/.test(lines[i]) && !/^(#{1,4}\s|```|>\s?|\|)/.test(lines[i]) && !/^\s*([-*]|\d+\.)\s+/.test(lines[i])) { buf.push(lines[i]); i++; }
+    out.push("<p>" + inline(buf.join(" ")) + "</p>");
+  }
+  return out.join("\n");
+}
+
+export function renderPage(cfg: any, status: any = {}, ttsList: any[] = [], aboutHtml: string = ""): string {
   const c = cfg ?? {};
   const g = c.gsv ?? {};
   const esc = (value: any) =>
@@ -292,7 +378,7 @@ export function renderPage(cfg: any, status: any = {}, ttsList: any[] = []): str
 <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>嗓子 · 配置</title>
 <link rel="stylesheet" href="/ui/styles.css">
-<style>${STYLE}</style></head><body>
+<style>${STYLE}${ABOUT_STYLE}</style></head><body>
 <main class="page">
 <section class="panel">
 <div class="panel-header">
@@ -303,6 +389,7 @@ export function renderPage(cfg: any, status: any = {}, ttsList: any[] = []): str
     <button class="pg-tab" type="button" data-pg="pg-engine">引擎</button>
 <button class="pg-tab" type="button" data-pg="pg-deploy">部署</button>
     <button class="pg-tab" type="button" data-pg="pg-cloud">云端</button>
+    <button class="pg-tab" type="button" data-pg="pg-about">关于</button>
   </div>
   <div class="pg-actions"><button class="btn primary" type="button" id="save">保存</button></div>
 </div>
@@ -512,6 +599,12 @@ export function renderPage(cfg: any, status: any = {}, ttsList: any[] = []): str
   <div class="pg-item"><div class="pg-row"><label class="pg-label" for="cloud_voice">云端音色</label><select id="cloud_voice"${dis}>${voiceOptions(c.cloud_voice)}</select><p class="pg-hint">云端没有音色列表接口，点「检测」让它自己报一遍；本地引擎在跑时也能点，只作备份用<button class="btn" type="button" id="loadvoices">检测云端音色</button></p></div></div>
 </div>
 </section>
+
+<section class="pg-pg" id="pg-about" hidden>
+<p class="pg-tip">这一页是随插件发布的使用教程（README 原文），跟着版本走。装、配、调、排错都在下面。</p>
+<div class="about-md">${aboutHtml || "<p>（没读到 README.md，插件目录下应该有这一份。）</p>"}</div>
+</section>
+
 
 <div class="pg-result" id="out" hidden></div>
 </div>

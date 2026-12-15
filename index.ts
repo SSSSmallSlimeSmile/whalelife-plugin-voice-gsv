@@ -14,7 +14,7 @@ import { createConnection } from "node:net";
 import { request } from "node:http";
 import { join, dirname, basename, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { readBody, renderPage, sanitize } from "./ui.ts";
+import { readBody, renderPage, sanitize, mdToHtml } from "./ui.ts";
 import { probeVoices } from "./voices.ts";
 import { forSpeech, splitForSpeech, fixWavHeader, joinUrl, KEEP_DEFAULT } from "./speech.ts";
 import { checkDeploy, deployStatus, hashLocal, rootFromExe, startInstall, ENGINE_ASSET } from "./deploy.ts";
@@ -1735,7 +1735,13 @@ export async function apply(ctx: Context) {
         ttsModels = [];
       }
       // 状态栏显示绑定目标，监听地址表单仍保留本机启动配置。
-      let html = renderPage(cfg, status, ttsModels);
+      let aboutHtml = "";
+      try {
+        aboutHtml = mdToHtml(readFileSync(join(HERE, "README.md"), "utf8"));
+      } catch (error: any) {
+        ctx.logger?.warn?.(`嗓子设置页：读不到 README.md：${String(error?.message ?? error)}`);
+      }
+      let html = renderPage(cfg, status, ttsModels, aboutHtml);
       if (!state || !state.sidecar) {
         const label = state
           ? `绑定引擎${state.open ? "在运行" : "连不上"}（${state.host}:${state.port}）`
