@@ -76,6 +76,12 @@ C:\GSV\refs
 
 没声音时按顺序查：页面报错 → 引擎端口和合成地址 → 当前音色的参考音和原文 → 宿主电脑的音量和输出设备。
 
+### 调音台（手动合成、试音色）
+
+「调音台」页签：选音色、填一句文字（≤300 字），调步数 / 种子 / 温度 / 语种等参数，合成完就地播放，还可以和最近几次对比。
+对齐的是引擎 /docs 的 TtsRequest：**留空的参数交给引擎用它自己的默认值**，插件不替它编。
+调音台只走本地引擎；合成出的 wav 一样落在输出目录，按保留天数清理。
+
 ### 自动念
 
 「念出来」页的「自动念」默认关闭。勾上后在「什么时候出声」选一档：
@@ -108,6 +114,7 @@ POST /plugins/voice-gsv/status       引擎状态
 POST /plugins/voice-gsv/start        启动引擎
 POST /plugins/voice-gsv/stop         停止引擎
 POST /plugins/voice-gsv/say          念一段文字
+POST /plugins/voice-gsv/tune         调音台：手动合成一句（参数对齐引擎 /docs，不落配置）
 POST /plugins/voice-gsv/test         念固定试音句
 POST /plugins/voice-gsv/voices       读云端合法音色
 POST /plugins/voice-gsv/refs         列参考音目录里的 wav
@@ -163,8 +170,10 @@ POST /plugins/voice-gsv/sync-refer   把当前音色设成引擎默认参考音
 | `sync_default_refer` | `true` | 第一次念话前把当前音色同步给引擎，之后省略两个字段 |
 | `out_keep_days` | `7` | 输出目录里的 wav 保留几天，过期即清（1–365） |
 | `out_max_files` | `300` | 输出目录最多留几个 wav，超了从最旧的删（1–200000） |
+| `synth_cache` | `true` | 同一句 + 同一套参数复用已合成的 wav，不重调引擎 |
 | `gsv.auto_start` | `false` | 跟随宿主启动。常驻占显存，默认关 |
 | `gsv.start_wait_ms` | `180000` | `gsv_start(wait:true)` 等 ready 的上限 |
+| `gsv.idle_stop_minutes` | `15` | 闲置多少分钟自动停引擎（0 = 不停）；下一次要合成会自动再拉起。只停本机、本插件拉起的那只 |
 
 旧配置里的 `python` 键已不再读（那时引擎叫 `gsv.python`，换 gsv.cpp 后改名）。
 
@@ -220,7 +229,7 @@ POST /plugins/voice-gsv/sync-refer   把当前音色设成引擎默认参考音
 
 - **句子级流水在这台机器上收益接近零。** 148 字切两句、热态下：串行 28.1 s、流水 29.5 s，出声延迟都是等第一句合成的一秒。原因是合成比播放快一个数量级，瓶颈在播放。云端、步数调高、句子特别长时才可能有用。勾着不亏，别指望它把长文变快。
 - **参考音里长停顿会被学进去。** 开头怪音多半来自这里。要改得动引擎侧，见下条。
-- **两处引擎侧补丁，gsv.cpp 重装会丢**：
+- **两处引擎侧补丁，gsv.cpp 重装会丢**（部署页「检查」会逐条告警）：
   - `fast_langdetect` 目录要做 junction，否则 `text_lang` 填 `en` / `auto` 会 500。
   - `frontend.py` 的日语误判补丁：含拉丁字母的句子会走自动分段，短的纯汉字片段被判成 `ja`，念出来像日语。补丁让不含假名的 `ja` 段回退成 `zh`。原件备份在 `runtime/frontend/frontend/frontend.py.bak-langfix`。
 - **`/tts` 只收 POST JSON。** 表单体报 `bad json`；GET 也认但长文本会撞 URL 长度上限。

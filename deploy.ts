@@ -8,7 +8,7 @@
  */
 import { createHash } from "node:crypto";
 import { createWriteStream, existsSync } from "node:fs";
-import { mkdir, mkdtemp, open, readdir, rename, rm, stat } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, open, readFile, readdir, rename, rm, stat } from "node:fs/promises";
 import { spawn } from "node:child_process";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 
@@ -82,7 +82,30 @@ export async function checkDeploy(opts: DeployOpts) {
   } catch {
     /* 目录都没建，就是一套音色也没有 */
   }
-  return { ok: missing === 0, root, items, missing, present: items.length - missing, voices };
+  // 两处引擎侧补丁：gsv.cpp 重装/更新会丢，只读检查，不改任何东西。
+  const patches: { key: string; ok: boolean; path: string; note: string }[] = [];
+  const junction = join(root, "runtime", "frontend", "frontend", "GPT_SoVITS", "pretrained_models", "fast_langdetect");
+  try {
+    const st = await lstat(junction);
+    const hasBin = existsSync(join(junction, "lid.176.bin"));
+    patches.push({
+      key: "fast_langdetect junction",
+      ok: st.isSymbolicLink() && hasBin,
+      path: junction,
+      note: st.isSymbolicLink() ? (hasBin ? "junction 在，指向的目录里有 lid.176.bin" : "junction 在，但里面没有 lid.176.bin") : "不是 junction（重装后丢了），text_lang 填 en / auto 会 500",
+    });
+  } catch {
+    patches.push({ key: "fast_langdetect junction", ok: false, path: junction, note: "不在（重装后丢了），text_lang 填 en / auto 会 500" });
+  }
+  const frontendPy = join(root, "runtime", "frontend", "frontend", "frontend.py");
+  try {
+    const src = await readFile(frontendPy, "utf8");
+    const fixed = src.includes("_KANA_RE") && src.includes("_HANGUL_RE") && src.includes("误判防护");
+    patches.push({ key: "frontend.py 日语误判补丁", ok: fixed, path: frontendPy, note: fixed ? "补丁在（短汉字段不会按日语音读）" : "补丁不在（重装后丢了），短的纯汉字段可能被念成日语" });
+  } catch {
+    patches.push({ key: "frontend.py 日语误判补丁", ok: false, path: frontendPy, note: "读不到 frontend.py，补丁状态没法判断" });
+  }
+  return { ok: missing === 0, root, items, missing, present: items.length - missing, voices, patches };
 }
 
 type Job = {

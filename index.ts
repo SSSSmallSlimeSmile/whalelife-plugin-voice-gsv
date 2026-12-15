@@ -41,6 +41,8 @@ const DEFAULTS = {
   voices: [] as { name: string; ref_audio: string; prompt_text?: string; prompt_lang?: string }[],
   sample_steps: 4,
   max_chars: 110,
+  /** 同一句话 + 同一套参数命中就复用已有的 wav，不重调引擎。 */
+  synth_cache: true,
   /** 句子级流水：第一句合成完就出声，播的时候下一句已经在合成。默认开。 */
   pipe_sentences: true,
   /** 新的一段进来就掐掉正在念的那句（连排队一起清）。默认关，保持排队的老行为。 */
@@ -63,6 +65,8 @@ const DEFAULTS = {
   cloud_timeout_ms: 60_000,
   gsv: {
     auto_start: false,
+    /** 闲置多少分钟后自动停引擎（0 = 不停）。停了之后下一次要合成会自动再拉起来。 */
+    idle_stop_minutes: 15,
     stop_on_exit: true,
     exe: "",
     args: [] as string[],
@@ -687,6 +691,14 @@ export async function apply(ctx: Context) {
   let cfg: Config = { ...DEFAULTS } as Config;
   let g: GsvConfig = DEFAULTS.gsv;
   let busy = false;
+  /** 合成缓存：key → wav 路径。同文本同参数直接复用，不重调引擎。 */
+  const synthCache = new Map<string, string>();
+  /** 最近一次真用到引擎的时间；闲置自动停靠它判断。 */
+  let lastEngineUse = Date.now();
+  /** 正在合成中的请求数（调音台也走这条路）——有合成在跑就不许自动停引擎。 */
+  let activeSynth = 0;
+  /** 按需拉起引擎中：并发请求等同一个启动，不重复 spawn。 */
+  let engineStarting = false;
   // 队列项带语速和音色：排队的那句不该被按默认参数重念一遍。
   const queue: { text: string; speed?: number; voice?: string }[] = [];
   /** 每次「掐断」加一。合成/播放的循环带着本轮号，号一变就知道自己该收手了。 */
@@ -762,6 +774,32 @@ export async function apply(ctx: Context) {
       clearTimeout(first);
       if (interval) clearInterval(interval);
     };
+  });
+
+  // 闲置自动停：引擎常驻约 3 GB 内存，闲久了自动关掉；下一次要合成时 ensureEngine 会再拉起来。
+  // 只管「本地引擎 + 本实例启动的那个」；正在念/正在合成/正在拉起时不动手。0 = 不停。
+  ctx.effect(() => {
+    const timer = setInterval(async () => {
+      try {
+        if (ctx.signal.aborted) return;
+        const minutes = Number(g.idle_stop_minutes ?? 0);
+        if (!(minutes > 0)) return;
+        if (busy || queue.length || activeSynth > 0 || engineStarting) return;
+        if (!engineIsLocal()) return;
+        const target = engineTarget(cfg);
+        if (!target.managed) return;
+        if (Date.now() - lastEngineUse < minutes * 60_000) return;
+        if (!(await portOpen(target.port, target.host))) return;
+        ctx.logger?.info?.(`嗓子引擎闲置超过 ${minutes} 分钟，自动停机`);
+        const r = await gsvStop(g);
+        referSync = { ok: false, at: 0, key: "", error: "空闲自动停引擎后需重新同步默认音色" };
+        if (!r.stopped) ctx.logger?.warn?.(`嗓子闲置停引擎没停成：${JSON.stringify(r.refused ?? [])}`);
+      } catch (error: any) {
+        ctx.logger?.warn?.(`嗓子闲置停引擎失败：${error?.message ?? error}`);
+      }
+    }, 60_000);
+    timer.unref?.();
+    return () => clearInterval(timer);
   });
 
   /** 白名单归一：数组或逗号/空白分隔的字符串都认，去空去重、截断。 */
@@ -937,6 +975,52 @@ export async function apply(ctx: Context) {
       throw new Error(`绑定地址 ${target.host}:${target.port} 与本机启动配置 ${g.host}:${g.port} 不一致，未启动本机进程`);
     }
     return gsvStart(g, { info: (m) => ctx.logger.info(m), warn: (m) => ctx.logger.warn(m) });
+  }
+
+  /** 本地引擎不在时：开了「闲置自动停」就按需拉起来并等端口通；没开则什么都不做，调用方照旧报没在跑。 */
+  async function ensureEngine(source: Config) {
+    const target = engineTarget(source);
+    if (!target.managed) return;
+    if (await portOpen(target.port, target.host)) return;
+    if (!(Number(source.gsv.idle_stop_minutes) > 0)) return;
+    const waitMs = Number(source.gsv.start_wait_ms) || 180_000;
+    if (engineStarting) {
+      const deadline = Date.now() + waitMs;
+      while (engineStarting && Date.now() < deadline) await new Promise((r) => setTimeout(r, 500));
+      return;
+    }
+    engineStarting = true;
+    try {
+      ctx.logger?.info?.("嗓子引擎不在（闲置停过），按需拉起…");
+      await startEngine(target);
+      const deadline = Date.now() + waitMs;
+      while (Date.now() < deadline && !ctx.signal.aborted) {
+        if (await portOpen(target.port, target.host)) {
+          ctx.logger?.info?.("嗓子引擎已就绪");
+          return;
+        }
+        await new Promise((r) => setTimeout(r, 1500));
+      }
+      throw new Error(`按需拉起嗓子引擎超时（${waitMs} ms 内 ${target.port} 端口没通），看日志：${source.gsv.log || ""}`);
+    } finally {
+      engineStarting = false;
+    }
+  }
+
+  /** 合成缓存的键：文本 + 音色（参考音那几样）+ 语速 + 步数 + 语种 + 引擎地址。任一不同就不算同一句。 */
+  function cacheKeyFor(source: Config, base: string | undefined, text: string, speed: number | undefined, voiceName: string | undefined): string {
+    if (!base || source.synth_cache === false) return "";
+    const picked = resolveVoice(source, voiceName);
+    return JSON.stringify([
+      base, text, Number(speed ?? source.speed), picked.ref_audio, picked.prompt_text, picked.prompt_lang,
+      source.text_lang, String(source.voice ?? ""), Number(source.sample_steps) || 0,
+    ]);
+  }
+  function cacheStore(key: string, file: string) {
+    if (!key) return;
+    synthCache.delete(key);
+    synthCache.set(key, file);
+    while (synthCache.size > 300) synthCache.delete(synthCache.keys().next().value as string);
   }
 
   /** 云端合成要的三样：地址、key、音色。配了 tts 模型就用模型配置，否则用本插件自己填的。 */
@@ -1328,8 +1412,24 @@ export async function apply(ctx: Context) {
       if (wantPlay && mine !== gen) throw new Error(CANCELLED);
     };
     const target = engineIsLocal(cfg) ? engineTarget(cfg) : null;
+    // 缓存命中：同一句、同一套参数，已有 wav 就直接复用，不调引擎也不拉起它。
+    const key = cacheKeyFor(cfg, target?.base, text, speed, voiceName);
+    const cached = key ? synthCache.get(key) : undefined;
+    if (cached && existsSync(cached)) {
+      check();
+      lastEngineUse = Date.now();
+      if (wantPlay) {
+        try {
+          await playFile(cached);
+        } finally {
+          check();
+        }
+      }
+      return cached;
+    }
     if (target) {
       if (!resolveVoice(cfg, voiceName).ref_audio) throw new Error("没配参考音频，念不了");
+      await ensureEngine(cfg);
       if (!(await portOpen(target.port, target.host))) {
         throw new Error(`GPT-SoVITS 没在跑（${target.host}:${target.port}）。${target.managed ? "用 gsv_start 起它。" : "请检查绑定地址。"}`);
       }
@@ -1338,9 +1438,17 @@ export async function apply(ctx: Context) {
       }
     }
     check();
-    const buf = await synth(cfg, target?.base, text, speed, voiceName);
+    activeSynth += 1;
+    let buf: Buffer;
+    try {
+      buf = await synth(cfg, target?.base, text, speed, voiceName);
+      lastEngineUse = Date.now();
+    } finally {
+      activeSynth -= 1;
+    }
     check();
     const file = await saveWav(cfg, buf);
+    cacheStore(key, file);
     if (wantPlay) {
       check();
       try {
@@ -1358,19 +1466,13 @@ export async function apply(ctx: Context) {
     const check = () => {
       if (mine !== gen) throw new Error(CANCELLED);
     };
-    const playSegment = async (buf: Buffer) => {
-      const file = await saveWav(cfg, buf);
-      check();
-      try {
-        await playFile(file);
-      } finally {
-        check();
-      }
-    };
     const cfg = await reload();
     check();
     const endpoint = engineIsLocal(cfg) ? localBase(cfg) : undefined;
-    if (endpoint !== undefined && !resolveVoice(cfg, voiceName).ref_audio) throw new Error("没配参考音频，念不了");
+    if (endpoint !== undefined) {
+      if (!resolveVoice(cfg, voiceName).ref_audio) throw new Error("没配参考音频，念不了");
+      await ensureEngine(cfg);
+    }
     const clean = forSpeech(rawText, cfg.pronounce_keep, cfg.pronounce_cn);
     if (!clean) throw new Error("这段话过滤后没什么可念的");
     // 只在「清洗后只剩代码/表格占位」时才拒念。原来的门槛是剩余字数 < 6，
@@ -1381,12 +1483,32 @@ export async function apply(ctx: Context) {
     await mkdir(cfg.out_dir, { recursive: true });
     check();
     const started = Date.now();
+    // 一段 → 一个 wav 路径：同文本同参数命中缓存就复用已有文件，不调引擎。
+    const partFile = async (text: string): Promise<string> => {
+      const key = cacheKeyFor(cfg, endpoint, text, speed, voiceName);
+      const hit = key ? synthCache.get(key) : undefined;
+      if (hit && existsSync(hit)) {
+        lastEngineUse = Date.now();
+        return hit;
+      }
+      activeSynth += 1;
+      let buf: Buffer;
+      try {
+        buf = await synth(cfg, endpoint, text, speed, voiceName);
+        lastEngineUse = Date.now();
+      } finally {
+        activeSynth -= 1;
+      }
+      const file = await saveWav(cfg, buf);
+      cacheStore(key, file);
+      return file;
+    };
     // 句子级流水：先把第一句合成出来，开始播的时候第二句已经在合成。
     // 等待从「每句都等」变成「只等第一句」，接缝是一个完整的 wav 顺序播，
     // 不做波形拼接——那样容易把头写坏，也不做交叉淡化。
     const piped = cfg.pipe_sentences !== false && parts.length > 1;
     if (piped) {
-      const take = (text: string) => synth(cfg, endpoint, text, speed, voiceName).then((buf) => ({ buf } as const), (error) => ({ error } as const));
+      const take = (text: string) => partFile(text).then((file) => ({ file } as const), (error) => ({ error } as const));
       let pending = take(parts[0]);
       for (let i = 0; i < parts.length; i += 1) {
         const now = await pending;
@@ -1394,14 +1516,22 @@ export async function apply(ctx: Context) {
         if ("error" in now) throw now.error;
         if (i + 1 < parts.length) pending = take(parts[i + 1]);
         check();
-        await playSegment(now.buf);
+        try {
+          await playFile(now.file);
+        } finally {
+          check();
+        }
       }
     } else {
       for (const part of parts) {
         check();
-        const buf = await synth(cfg, endpoint, part, speed, voiceName);
+        const file = await partFile(part);
         check();
-        await playSegment(buf);
+        try {
+          await playFile(file);
+        } finally {
+          check();
+        }
       }
     }
     check();
@@ -1756,6 +1886,81 @@ export async function apply(ctx: Context) {
       }
     } catch (error: any) {
       if (error?.message === CANCELLED) return replyJson(res, 200, { ok: false, cancelled: true, error: "这一段被新的一句顶掉了" });
+      return replyJson(res, 500, { ok: false, error: error?.message ?? String(error) });
+    }
+  });
+
+  // 调音台：手动合成一句，参数对齐引擎 /docs 的 TtsRequest。返回 wav 路径和 /api/media 地址。
+  // 留空的参数不传，让引擎用它自己的默认值——不替它编默认值。
+  ctx.web.api("/plugins/voice-gsv/tune", async (req: any, res: any) => {
+    try {
+      const body: any = await readBody(req);
+      await reload();
+      const text = String(body?.text ?? "").trim().slice(0, 300);
+      if (!text) return replyJson(res, 400, { ok: false, error: "没有要合成的文字" });
+      if (!engineIsLocal(cfg)) return replyJson(res, 400, { ok: false, error: "调音台只走本地引擎；云端请用「念出来」那页" });
+      const target = engineTarget(cfg);
+      const voiceName = String(body?.voice ?? "").trim() || undefined;
+      const picked = resolveVoice(cfg, voiceName);
+      if (!picked.ref_audio) throw new Error("没配参考音频，念不了");
+      const pickNum = (value: any, min: number, max: number, int = false): number | undefined => {
+        if (value === undefined || value === null || value === "") return undefined;
+        const n = Number(value);
+        if (!Number.isFinite(n)) return undefined;
+        const clamped = Math.min(max, Math.max(min, n));
+        return int ? Math.round(clamped) : Math.round(clamped * 100) / 100;
+      };
+      const payload: Record<string, unknown> = {
+        text,
+        text_lang: /^(auto|zh|en|ja|ko|yue)$/.test(String(body?.text_lang ?? "")) ? String(body.text_lang) : cfg.text_lang,
+        text_split_method: /^cut[0-5]$/.test(String(body?.text_split_method ?? "")) ? String(body.text_split_method) : "cut5",
+        media_type: "wav",
+        speed_factor: pickNum(body?.speed, 0.5, 2) ?? (Number(cfg.speed) || 1.1),
+        sample_steps: pickNum(body?.sample_steps, 0, 32, true) ?? (Number(cfg.sample_steps) || 4),
+        seed: pickNum(body?.seed, -1, 2147483647, true) ?? -1,
+        ref_audio_path: picked.ref_audio,
+        prompt_lang: picked.prompt_lang,
+        prompt_text: picked.prompt_text,
+      };
+      const optional: [string, number, number, boolean][] = [
+        ["temperature", 0, 2, false],
+        ["top_p", 0, 1, false],
+        ["top_k", 0, 200, true],
+        ["cfg_rate", 0, 3, false],
+        ["repetition_penalty", 0, 5, false],
+        ["fragment_interval", 0, 3, false],
+      ];
+      for (const [key, min, max, int] of optional) {
+        const value = pickNum(body?.[key], min, max, int);
+        if (value !== undefined) payload[key] = value;
+      }
+      if (/^(off|auto|f4|f8|f16)$/.test(String(body?.dbcache ?? ""))) payload.dbcache = String(body.dbcache);
+      if (/^[012]$/.test(String(body?.dit_uncond_reuse ?? ""))) payload.dit_uncond_reuse = Number(body.dit_uncond_reuse);
+      if (String(cfg.voice ?? "").trim()) payload.voice = String(cfg.voice).trim();
+      await ensureEngine(cfg);
+      if (!(await portOpen(target.port, target.host))) throw new Error(`GPT-SoVITS 没在跑（${target.host}:${target.port}）`);
+      const started = Date.now();
+      activeSynth += 1;
+      let buf: Buffer;
+      try {
+        buf = await postTts(cfg, target.base, payload);
+        lastEngineUse = Date.now();
+      } finally {
+        activeSynth -= 1;
+      }
+      const file = await saveWav(cfg, buf);
+      const info = inspectWav(file);
+      return replyJson(res, 200, {
+        ok: true,
+        file,
+        url: "/api/media?path=" + encodeURIComponent(file),
+        ms: Date.now() - started,
+        bytes: buf.length,
+        seconds: info ? Number(info.seconds.toFixed(2)) : null,
+        voice: picked.name || "",
+        params: payload,
+      });
+    } catch (error: any) {
       return replyJson(res, 500, { ok: false, error: error?.message ?? String(error) });
     }
   });

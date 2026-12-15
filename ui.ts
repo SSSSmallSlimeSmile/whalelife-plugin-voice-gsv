@@ -132,6 +132,7 @@ export function sanitize(input: any): { top: Record<string, unknown>; gsv: Recor
   if ("pipe_sentences" in src) top.pipe_sentences = bool(src.pipe_sentences);
   if ("interrupt_reading" in src) top.interrupt_reading = bool(src.interrupt_reading);
   if ("auto_read" in src) top.auto_read = bool(src.auto_read);
+  if ("synth_cache" in src) top.synth_cache = bool(src.synth_cache);
   if ("auto_scope" in src) {
     const value = text(src.auto_scope).toLowerCase();
     if (value === "f9" || value === "all" || value === "lead") top.auto_scope = value;
@@ -165,6 +166,10 @@ export function sanitize(input: any): { top: Record<string, unknown>; gsv: Recor
   if ("start_wait_ms" in src) {
     const n = Math.round(Number(src.start_wait_ms));
     if (Number.isFinite(n)) gsv.start_wait_ms = Math.min(600_000, Math.max(10_000, n));
+  }
+  if ("idle_stop_minutes" in src) {
+    const n = numberOnly(src.idle_stop_minutes);
+    if (Number.isFinite(n)) gsv.idle_stop_minutes = Math.min(1440, Math.max(0, Math.round(n)));
   }
   if ("args" in src) {
     const raw = src.args;
@@ -276,6 +281,13 @@ export function renderPage(cfg: any, status: any = {}, ttsList: any[] = []): str
       ),
     )
     .join("");
+  const tuneVoiceOpts = ['<option value="">（当前配置的音色）</option>']
+    .concat(voiceList.map((one: any) => `<option value="${esc(one?.name ?? "")}">${esc(one?.name ?? "")}</option>`))
+    .join("");
+  const tuneLangNow = String(c.text_lang || "auto");
+  const tuneLangOpts = ["auto", "zh", "en", "ja", "ko", "yue"]
+    .map((v) => `<option value="${v}"${v === tuneLangNow ? " selected" : ""}>${v}</option>`)
+    .join("");
   return `<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>嗓子 · 配置</title>
@@ -287,6 +299,7 @@ export function renderPage(cfg: any, status: any = {}, ttsList: any[] = []): str
   <div class="pg-tabs">
     <button class="pg-tab on" type="button" data-pg="pg-say">念出来</button>
     <button class="pg-tab" type="button" data-pg="pg-voice">音色</button>
+    <button class="pg-tab" type="button" data-pg="pg-tune">调音台</button>
     <button class="pg-tab" type="button" data-pg="pg-engine">引擎</button>
 <button class="pg-tab" type="button" data-pg="pg-deploy">部署</button>
     <button class="pg-tab" type="button" data-pg="pg-cloud">云端</button>
@@ -359,6 +372,50 @@ export function renderPage(cfg: any, status: any = {}, ttsList: any[] = []): str
 <div class="pg-result" id="ref_report" hidden></div>
 </section>
 
+<section class="pg-pg" id="pg-tune" hidden>
+<p class="pg-tip">调音台：手动合成一句，用来比音色、试参数——和引擎原版那个 GUI 是同一件事，搬到网页上。<br>选参考音、填文字、调步数 / 种子 / 温度，合成完直接在这儿听。<b>留空的参数交给引擎用它自己的默认值</b>；合成的 wav 跟念话一样落在输出目录，按保留天数清理。</p>
+
+<div class="pg-item"><div class="pg-row"><label class="pg-label" for="tune_text">要合成的文字</label><textarea id="tune_text" rows="3" maxlength="300" placeholder="填一句想听的话，最多 300 字">嗓子调音台，现在开始试音。</textarea></div></div>
+
+<div class="pg-pair">
+  <div class="pg-item"><div class="pg-row"><label class="pg-label" for="tune_voice">音色（参考音）</label><select id="tune_voice">${tuneVoiceOpts}</select><p class="pg-hint">「当前配置的音色」= 「音色」那页选中的那套。</p></div></div>
+  <div class="pg-item"><div class="pg-row"><label class="pg-label" for="tune_text_lang">这段文字的语种</label><select id="tune_text_lang">${tuneLangOpts}</select><p class="pg-hint">auto 让引擎自己判（中英混排用它）；固定 zh 时英文按中文音素念。</p></div></div>
+</div>
+
+<div class="pg-pair">
+  <div class="pg-item"><div class="pg-row"><label class="pg-label" for="tune_speed">语速</label><input type="number" id="tune_speed" step="0.05" min="0.5" max="2" value="${esc(c.speed ?? 1.1)}"></div></div>
+  <div class="pg-item"><div class="pg-row"><label class="pg-label" for="tune_steps">采样步数</label><input type="number" id="tune_steps" step="1" min="0" max="32" value="${esc(c.sample_steps ?? 4)}"><p class="pg-hint">实测 4 步和 8 步听不出差别，16 步底噪反而更高。</p></div></div>
+</div>
+
+<div class="pg-pair">
+  <div class="pg-item"><div class="pg-row"><label class="pg-label" for="tune_seed">种子</label><input type="number" id="tune_seed" step="1" value="-1"><p class="pg-hint">-1 = 每次随机；填同一个数就复现同一条音频。</p></div></div>
+  <div class="pg-item"><div class="pg-row"><label class="pg-label" for="tune_temp">Temperature</label><input type="number" id="tune_temp" step="0.05" min="0" max="2" placeholder="留空 = 引擎默认"></div></div>
+</div>
+
+<div class="pg-pair">
+  <div class="pg-item"><div class="pg-row"><label class="pg-label" for="tune_topp">Top P</label><input type="number" id="tune_topp" step="0.05" min="0" max="1" placeholder="留空 = 引擎默认"></div></div>
+  <div class="pg-item"><div class="pg-row"><label class="pg-label" for="tune_topk">Top K</label><input type="number" id="tune_topk" step="1" min="0" max="200" placeholder="留空 = 引擎默认"></div></div>
+</div>
+
+<div class="pg-pair">
+  <div class="pg-item"><div class="pg-row"><label class="pg-label" for="tune_cfg">cfg_rate</label><input type="number" id="tune_cfg" step="0.05" min="0" max="3" placeholder="留空 = 引擎默认"></div></div>
+  <div class="pg-item"><div class="pg-row"><label class="pg-label" for="tune_rep">重复惩罚</label><input type="number" id="tune_rep" step="0.05" min="0" max="5" placeholder="留空 = 引擎默认"></div></div>
+</div>
+
+<div class="pg-pair">
+  <div class="pg-item"><div class="pg-row"><label class="pg-label" for="tune_split">文本分割方式</label><select id="tune_split"><option value="cut5" selected>cut5（按标点，默认）</option><option value="cut0">cut0（不分）</option><option value="cut1">cut1</option><option value="cut2">cut2</option><option value="cut3">cut3</option><option value="cut4">cut4</option></select></div></div>
+  <div class="pg-item"><div class="pg-row"><label class="pg-label" for="tune_cache">cache-dit</label><select id="tune_cache"><option value="">（引擎默认）</option><option value="off">off</option><option value="auto">auto</option><option value="f4">f4</option><option value="f8">f8</option><option value="f16">f16</option></select></div></div>
+</div>
+
+<div class="pg-btns" style="margin-top:6px">
+  <button class="btn primary" type="button" id="tune_run">合成这一句</button>
+  <button class="btn" type="button" id="tune_play">重放上一次</button>
+</div>
+<div class="pg-result" id="tune_out" hidden></div>
+<audio id="tune_audio" controls style="width:100%;margin-top:12px" preload="none"></audio>
+<div class="pg-item" style="margin-top:12px"><div class="pg-row"><p class="pg-sub">最近合成的（点一条重放）</p><div id="tune_hist"></div></div></div>
+</section>
+
 <section class="pg-pg" id="pg-engine" hidden>
 <p class="pg-hint" style="margin:0 0 26px">启动是异步的：命令发出去就返回，模型加载还要几十秒（gsv.cpp 约 25 秒），用「刷新状态」看端口通没通。停止是按端口 ${esc(g.port)} 找进程，连子进程一起结束。</p>
 
@@ -387,6 +444,10 @@ export function renderPage(cfg: any, status: any = {}, ttsList: any[] = []): str
 
 <div class="pg-pair">
   <div class="pg-item"><div class="pg-row"><label class="pg-label" for="start_wait_ms">等待就绪上限（毫秒）</label><input type="number" id="start_wait_ms" step="1000" min="10000" max="600000" value="${esc(g.start_wait_ms)}"><p class="pg-hint">只在需要「等它真起来」时用，默认 180 秒。</p></div></div>
+<div class="pg-pair">
+  <div class="pg-item"><div class="pg-row"><label class="pg-label" for="idle_stop_minutes">闲置多少分钟后自动停引擎</label><input type="number" id="idle_stop_minutes" step="1" min="0" max="1440" value="${esc(g.idle_stop_minutes ?? 15)}"><p class="pg-hint">默认 15，0 = 不停。引擎常驻占 3 GB 内存，闲久了自动关；下次要合成时自动再拉起来（要等模型加载）。</p></div></div>
+  <div class="pg-item"><div class="pg-row"><div class="pg-check"><input type="checkbox" id="synth_cache"${c.synth_cache !== false ? " checked" : ""}><label class="pg-label" for="synth_cache">同一句话复用上次合成的音频</label></div><p class="pg-hint">文本、音色、参数都一样就复用已有的 wav，不重调引擎。默认开；关掉则每次都重新合成。</p></div></div>
+</div>
 </div>
 
 
@@ -748,6 +809,8 @@ async function depCheck(cleanupWarning) {
       var bad = it.bytes === null || it.bytes < it.need;
       lines.push((bad ? "✗ " : "✓ ") + it.key + (it.bytes === null ? " 不在" : " " + sizeText(it.bytes)) + (it.note ? "（" + it.note + "）" : ""));
     });
+    if (r.patches && r.patches.length) lines.push("引擎侧补丁（重装 gsv.cpp 会丢，检查会告诉你还在不在这）：");
+    (r.patches || []).forEach(function (p) { lines.push((p.ok ? "✓ " : "✗ ") + p.key + " —— " + p.note); });
     lines.push(r.voices && r.voices.length ? "音色：" + r.voices.join("、") : "音色：一套都没有（voices\<名字>\manifest.json）");
     if (cleanupWarning) lines.push(cleanupWarning);
     depOut(r.ok ? "ok" : "err", lines);
@@ -873,6 +936,7 @@ async function saveAll() {
       sync_default_refer: $("sync_default_refer").checked,
       pipe_sentences: $("pipe_sentences").checked,
       interrupt_reading: $("interrupt_reading").checked,
+      synth_cache: $("synth_cache").checked,
       auto_read: $("auto_read").checked,
       auto_scope: $("auto_scope").value,
       engine: $("engine").value,
@@ -902,6 +966,7 @@ async function saveAll() {
       host: $("host").value,
       port: $("port").value,
       start_wait_ms: $("start_wait_ms").value,
+      idle_stop_minutes: $("idle_stop_minutes").value,
     },
   };
   try {
@@ -935,6 +1000,58 @@ async function saveAll() {
     show("err", "保存失败：" + (error && error.message ? error.message : error));
   }
 }
+var TUNE_HIST = [];
+function tuneShow(kind, text) {
+  var box = $("tune_out");
+  box.hidden = false;
+  box.className = "pg-result " + kind;
+  box.textContent = text;
+}
+function tuneDraw() {
+  var box = $("tune_hist");
+  box.innerHTML = "";
+  TUNE_HIST.forEach(function (one, i) {
+    var btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "btn";
+    btn.style.margin = "0 8px 8px 0";
+    btn.textContent = (i + 1) + ". " + one.text.slice(0, 14) + (one.text.length > 14 ? "…" : "") + " · " + (one.ms / 1000).toFixed(2) + "s";
+    btn.onclick = function () { $("tune_audio").src = one.url; $("tune_audio").play().catch(function () {}); };
+    box.appendChild(btn);
+  });
+}
+async function tuneRun() {
+  var body = {
+    text: $("tune_text").value.trim(),
+    voice: $("tune_voice").value,
+    text_lang: $("tune_text_lang").value,
+    speed: $("tune_speed").value,
+    sample_steps: $("tune_steps").value,
+    seed: $("tune_seed").value,
+    temperature: $("tune_temp").value,
+    top_p: $("tune_topp").value,
+    top_k: $("tune_topk").value,
+    cfg_rate: $("tune_cfg").value,
+    repetition_penalty: $("tune_rep").value,
+    text_split_method: $("tune_split").value,
+    dbcache: $("tune_cache").value,
+  };
+  if (!body.text) { tuneShow("err", "先填要合成的文字。"); return; }
+  tuneShow("wait", "合成中…（要几秒：引擎在跑，停过的话还得先拉起）");
+  try {
+    var r = await post("/plugins/voice-gsv/tune", body);
+    $("tune_audio").src = r.url;
+    $("tune_audio").play().catch(function () {});
+    TUNE_HIST.unshift({ url: r.url, text: body.text, ms: r.ms, bytes: r.bytes });
+    if (TUNE_HIST.length > 8) TUNE_HIST.length = 8;
+    tuneDraw();
+    tuneShow("ok", "合成好了：用时 " + (r.ms / 1000).toFixed(2) + " 秒 · " + Math.round(r.bytes / 1024) + " KB" + (r.seconds ? " · " + r.seconds + " 秒音频" : "") + (r.voice ? " · 音色 " + r.voice : "") + "\\n" + r.file);
+  } catch (error) {
+    tuneShow("err", "合成失败：" + (error && error.message ? error.message : error));
+  }
+}
+$("tune_run").onclick = function () { tuneRun(); };
+$("tune_play").onclick = function () { if ($("tune_audio").src) $("tune_audio").play().catch(function () {}); };
 $("auto_read").onchange = function () { $("auto_scope").disabled = !this.checked; };
 $("save").onclick = () => { saveAll(); };
 const PGTABS = Array.prototype.slice.call(document.querySelectorAll(".pg-tab"));
