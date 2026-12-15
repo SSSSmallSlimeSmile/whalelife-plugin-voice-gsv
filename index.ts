@@ -64,6 +64,8 @@ const DEFAULTS = {
   cloud_voice: "stella",
   cloud_format: "wav",
   cloud_timeout_ms: 60_000,
+  /** 原版 WebUI（9874）也随宿主一起关闭，默认开。 */
+  webui_stop_on_exit: true,
   gsv: {
     auto_start: false,
     /** 闲置多少分钟后自动停引擎（0 = 不停）。停了之后下一次要合成会自动再拉起来。 */
@@ -869,10 +871,13 @@ export async function apply(ctx: Context) {
   const LIST_INDENT = /^(?: {2}|\t)/;
 
   /**
-   * 取回复的第一段。空行分段，跳过只有代码/表格的块；开头是清单就跳过清单、念清单后面那段正文。
-   * 一段都取不到返回空串。
+   * 取回复的开头一段。空行分段，跳过只有代码/表格的块；开头是清单就跳过清单、念清单后面那段正文。
+   * 原先是只取第一个非空块——可它常常只是一句引子（「两件事都查了：」），听起来像半截被截断。
+   * 现在接着往后拼，凑够一句完整的话（或有 12 字以上并落到句末）才停，最长 80 字。取不到返回空串。
    */
   function leadParagraph(input: string): string {
+    const budget = Math.min(Math.max(20, Number(cfg.max_chars) || 110), 80);
+    let out = "";
     let inList = false;
     for (const block of String(input ?? "").split(/\n\s*\n/)) {
       const lines = block.split(/\r?\n/);
@@ -900,9 +905,12 @@ export async function apply(ctx: Context) {
       if (!clean) continue;
       const meat = clean.replace(/代码略|表格略/g, "").replace(/[\s\p{P}\p{S}]/gu, "");
       if (meat.length < 2) continue;
-      return clean;
+      if (out && out.length + clean.length > budget) break;
+      out = out ? out + (/[。！？!?：:，,、；;…]$/.test(out) ? "" : "，") + clean : clean;
+      if (out.length >= budget) break;
+      if (out.length >= 12 && /[。！？!?…]$/.test(clean)) break;
     }
-    return "";
+    return out.replace(/[，,、；;：:]+$/, "");
   }
 
   function enqueue(text: string, speed?: number, voice?: string) {
@@ -2294,6 +2302,20 @@ export async function apply(ctx: Context) {
         ctx.logger.info(stopMessage(r, g));
       } catch (error: any) {
         ctx.logger.warn(`GSV 停止状态无法确认：${error?.message ?? error}`);
+      }
+    });
+  }
+
+  // 原版 WebUI 是 detached 起的，宿主退了它还留着。默认跟着宿主一起收掉（设置里能关）。
+  if (initial?.webui_stop_on_exit !== false) {
+    ctx.on("whalelife/shutdown", async () => {
+      try {
+        const now = await reload().catch(() => initial);
+        if (now?.webui_stop_on_exit === false) return;
+        const r = await webuiStop();
+        if (r?.stopped) ctx.logger.info(`原版 WebUI 随宿主关闭（收了 ${r.stopped} 个进程）`);
+      } catch (error: any) {
+        ctx.logger.warn(`原版 WebUI 随宿主关闭失败：${error?.message ?? String(error)}`);
       }
     });
   }

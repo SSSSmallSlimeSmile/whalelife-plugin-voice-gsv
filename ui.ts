@@ -44,6 +44,7 @@ export function sanitize(input: any): { top: Record<string, unknown>; gsv: Recor
       target[key] = bool(src[key]);
     }
   }
+  if ("webui_stop_on_exit" in src) top.webui_stop_on_exit = bool(src.webui_stop_on_exit);
   if ("url" in src) {
     const value = text(src.url);
     if (value) top.url = value.replace(/\/+$/, "");
@@ -517,6 +518,7 @@ export function renderPage(cfg: any, status: any = {}, ttsList: any[] = [], abou
     <button class="btn" type="button" id="tr_webui_check">刷新 WebUI 状态</button>
   </div>
   <div class="pg-hint" id="tr_webui_state" style="margin:6px 0 0"></div>
+  <div class="pg-item" style="margin-top:8px"><div class="pg-row"><div class="pg-check"><input type="checkbox" id="webui_stop_on_exit"${c.webui_stop_on_exit !== false ? " checked" : ""}><label class="pg-label" for="webui_stop_on_exit">关闭 WhaleLife 时一并关掉原版 WebUI</label></div><p class="pg-hint">默认勾选。WebUI 是单独拉起来的（127.0.0.1:9874），宿主退出时把它也收掉，免得留在后台占内存。</p></div></div>
 </div></div>
 
 <div class="pg-pair">
@@ -1083,6 +1085,7 @@ async function saveAll() {
       speed: $("speed").value,
       voice_name: $("voice_name").value,
       voices: VOICES,
+      webui_stop_on_exit: $("webui_stop_on_exit").checked,
     voice: $("voice").value,
     sample_steps: $("sample_steps").value,
       max_chars: $("max_chars").value,
