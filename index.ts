@@ -1380,6 +1380,152 @@ export async function apply(ctx: Context) {
   }
 
   /**
+   * 收尾衰减判据：不只看「最后 20ms 安静」，而是看尾部有没有一路衰减到近零。
+   * 把尾部 250ms 切成 10ms 帧，从最后一个还有声的帧（>=0.02）起往后看：
+   *   - 不许回升（后帧 > 前帧 x1.3 + 0.003）
+   *   - 最后一帧要 < 0.006
+   * 返回 null = 读不出（不是 8/16 位 PCM）。
+   */
+  const TAIL_LAND = 0.006;
+  const TAIL_LOUD = 0.02;
+  const TAIL_RISE_MUL = 1.3;
+  const TAIL_RISE_ADD = 0.003;
+  function tailDecayOf(buf: Buffer): { ok: boolean; last: number; rises: number } | null {
+    try {
+      if (buf.length < 44 || buf.toString("ascii", 0, 4) !== "RIFF" || buf.toString("ascii", 8, 12) !== "WAVE") return null;
+      let at = 12;
+      let fmt: { tag: number; channels: number; rate: number; bits: number } | null = null;
+      let dataAt = 0;
+      let dataSize = 0;
+      while (at + 8 <= buf.length) {
+        const id = buf.toString("ascii", at, at + 4);
+        const size = buf.readUInt32LE(at + 4);
+        at += 8;
+        if (id === "fmt " && at + 16 <= buf.length) {
+          fmt = { tag: buf.readUInt16LE(at), channels: buf.readUInt16LE(at + 2), rate: buf.readUInt32LE(at + 4), bits: buf.readUInt16LE(at + 14) };
+        } else if (id === "data") {
+          dataAt = at;
+          dataSize = Math.min(size, buf.length - at);
+          break;
+        }
+        at += size + (size % 2);
+      }
+      if (!fmt || !dataAt || !dataSize || !fmt.rate || !fmt.channels) return null;
+      if (fmt.tag !== 1 || (fmt.bits !== 16 && fmt.bits !== 8)) return null;
+      const frameBytes = Math.max(1, (fmt.bits / 8) * fmt.channels);
+      const frames = Math.floor(dataSize / frameBytes);
+      const per = Math.max(1, Math.round(fmt.rate * 0.01));
+      const n = Math.min(25, Math.floor(frames / per));
+      if (n < 3) return null;
+      const seq: number[] = [];
+      for (let k = 0; k < n; k += 1) {
+        const startF = frames - (n - k) * per;
+        let sum = 0;
+        for (let f = startF; f < startF + per; f += 1) {
+          const off = dataAt + f * frameBytes;
+          for (let c = 0; c < fmt.channels; c += 1) {
+            const pp = off + c * (fmt.bits / 8);
+            if (pp + fmt.bits / 8 > buf.length) break;
+            const v = fmt.bits === 16 ? buf.readInt16LE(pp) / 32768 : (buf[pp] - 128) / 128;
+            sum += v * v;
+          }
+        }
+        seq.push(Math.sqrt(sum / (per * fmt.channels)));
+      }
+      const last = seq[seq.length - 1];
+      let firstLoud = -1;
+      for (let i = seq.length - 1; i >= 0; i -= 1) { if (seq[i] >= TAIL_LOUD) { firstLoud = i; break; } }
+      if (firstLoud < 0) return { ok: last < TAIL_LAND, last, rises: 0 };
+      let rises = 0;
+      for (let i = Math.max(1, firstLoud + 1); i < seq.length; i += 1) {
+        if (seq[i] > seq[i - 1] * TAIL_RISE_MUL + TAIL_RISE_ADD) rises += 1;
+      }
+      return { ok: rises === 0 && last < TAIL_LAND, last, rises };
+    } catch {
+      return null;
+    }
+  }
+
+  /** 哪份更干净：回升越少越好，最后一帧越低越好。读不出算最差。 */
+  function tailScoreOf(buf: Buffer): number {
+    const d = tailDecayOf(buf);
+    if (!d) return Number.POSITIVE_INFINITY;
+    return d.rises * 0.02 + d.last;
+  }
+
+  /** 收尾一路衰减到近零（读不出就放行）。 */
+  function tailClean(buf: Buffer): boolean {
+    const d = tailDecayOf(buf);
+    return d === null || d.ok;
+  }
+
+  /**
+   * 强制收尾：从最后一个还有声的 10ms 帧起，把到结尾那一段乘余弦淡出，落到零。
+   * 合成结果重抽几次仍没一路衰减时才用。读不出 / 不是 8-16 位 PCM → 原样返回。
+   */
+  function forceTailDecay(buf: Buffer): Buffer {
+    const out = Buffer.from(buf);
+    try {
+      let at = 12;
+      let fmt: { tag: number; channels: number; rate: number; bits: number } | null = null;
+      let dataAt = 0;
+      let dataSize = 0;
+      while (at + 8 <= out.length) {
+        const id = out.toString("ascii", at, at + 4);
+        const size = out.readUInt32LE(at + 4);
+        at += 8;
+        if (id === "fmt " && at + 16 <= out.length) fmt = { tag: out.readUInt16LE(at), channels: out.readUInt16LE(at + 2), rate: out.readUInt32LE(at + 4), bits: out.readUInt16LE(at + 14) };
+        else if (id === "data") { dataAt = at; dataSize = Math.min(size, out.length - at); break; }
+        at += size + (size % 2);
+      }
+      if (!fmt || !dataAt || !dataSize || !fmt.rate || !fmt.channels) return buf;
+      if (fmt.tag !== 1 || (fmt.bits !== 16 && fmt.bits !== 8)) return buf;
+      const frameBytes = Math.max(1, (fmt.bits / 8) * fmt.channels);
+      const frames = Math.floor(dataSize / frameBytes);
+      const per = Math.max(1, Math.round(fmt.rate * 0.01));
+      const n = Math.min(25, Math.floor(frames / per));
+      if (n < 3) return buf;
+      let lastLoud = -1;
+      for (let k = n - 1; k >= 0 && lastLoud < 0; k -= 1) {
+        const startF = frames - (n - k) * per;
+        let sum = 0;
+        for (let f = startF; f < startF + per; f += 1) {
+          const off = dataAt + f * frameBytes;
+          for (let c = 0; c < fmt.channels; c += 1) {
+            const pp = off + c * (fmt.bits / 8);
+            const v = fmt.bits === 16 ? out.readInt16LE(pp) / 32768 : (out[pp] - 128) / 128;
+            sum += v * v;
+          }
+        }
+        if (Math.sqrt(sum / (per * fmt.channels)) >= TAIL_LOUD) lastLoud = k;
+      }
+      if (lastLoud < 0) return buf;
+      let startF = frames - (n - lastLoud) * per;
+      const minFade = Math.max(1, Math.round(fmt.rate * 0.02));
+      if (frames - startF < minFade) startF = frames - minFade;
+      if (startF < 0) startF = 0;
+      const span = Math.max(1, frames - startF);
+      for (let f = startF; f < frames; f += 1) {
+        const gain = 0.5 * (1 + Math.cos(Math.PI * ((f - startF) / span)));
+        const off = dataAt + f * frameBytes;
+        for (let c = 0; c < fmt.channels; c += 1) {
+          const p = off + c * (fmt.bits / 8);
+          if (p + fmt.bits / 8 > out.length) break;
+          if (fmt.bits === 16) {
+            const v = Math.round(out.readInt16LE(p) * gain);
+            out.writeInt16LE(Math.max(-32768, Math.min(32767, v)), p);
+          } else {
+            out[p] = Math.max(0, Math.min(255, Math.round(128 + (out[p] - 128) * gain)));
+          }
+        }
+      }
+      return out;
+    } catch {
+      return buf;
+    }
+  }
+
+  /**
    * 检查当前这套参考音到底能不能用。只读，不落盘、不调引擎。
    * 判据都来自「引擎会怎么用这份文件」，不是审美评分。
    */
@@ -1540,19 +1686,34 @@ export async function apply(ctx: Context) {
   async function synthWithTailCheck(cfg: Config, target: string | undefined, text: string, speedOverride?: number, voiceName?: string): Promise<Buffer> {
     if (target === undefined) return synth(cfg, target, text, speedOverride, voiceName);
     let best = await synth(cfg, target, text, speedOverride, voiceName);
-    let bestR = tailRmsOf(best);
-    if (bestR === null || bestR <= TAIL_CUT_RMS) return best;
-    ctx.logger?.warn?.(`合成收尾疑似被裁（尾 20ms RMS ${bestR.toFixed(3)}），换 seed 重试：${text.slice(0, 20)}`);
+    // 短句（≤24 字）引擎给的时长随机性大（同一句 1.3~2.2 秒），短的那版听感像尾字被吞。再合成一遍，明显更长（>8%）就取它。
+    if (text.replace(/\s/g, "").length <= 24) {
+      try {
+        const again = await synth(cfg, target, text, speedOverride, voiceName, Math.floor(Math.random() * 2147483646) + 1);
+        if (again.length > best.length * 1.08) best = again;
+      } catch (error: any) {
+        ctx.logger?.warn?.(`短句二次合成失败：${error?.message ?? error}`);
+      }
+    }
+    if (tailClean(best)) return best;
+    ctx.logger?.warn?.(`合成收尾疑似没落零（尾 250ms 帧 ${JSON.stringify(tailDecayOf(best))}），换 seed 重试：${text.slice(0, 20)}`);
     for (let i = 0; i < 2; i += 1) {
       try {
         const seed = Math.floor(Math.random() * 2147483646) + 1;
         const again = await synth(cfg, target, text, speedOverride, voiceName, seed);
-        const r = tailRmsOf(again);
-        if (r !== null && r < bestR) { best = again; bestR = r; }
-        if (bestR <= TAIL_CUT_RMS) break;
+        if (tailScoreOf(again) < tailScoreOf(best)) best = again;
+        if (tailClean(best)) break;
       } catch (error: any) {
         ctx.logger?.warn?.(`尾部兜底重合成失败：${error?.message ?? error}`);
         break;
+      }
+    }
+    // 重抽也不干净：直接把尾巴强制淡出到零，不再赌运气
+    if (!tailClean(best)) {
+      const faded = forceTailDecay(best);
+      if (tailClean(faded)) {
+        ctx.logger?.warn?.(`尾部仍没落零，已强制淡出收尾：${text.slice(0, 20)}`);
+        return faded;
       }
     }
     return best;
@@ -2140,13 +2301,12 @@ export async function apply(ctx: Context) {
         if (!(await portOpen(target.port, target.host))) throw new Error(`GPT-SoVITS 没在跑（${target.host}:${target.port}）`);
         buf = await postTts(cfg, target.base, payload);
         lastEngineUse = Date.now();
-        // 尾部截断兜底：尾 20ms 还在响就换 seed 再打一次，取收尾更干净那份
-        let tr = tailRmsOf(buf);
-        for (let i = 0; i < 2 && tr !== null && tr > TAIL_CUT_RMS; i += 1) {
+        // 尾部兜底：收尾没有一路衰减到近零就换 seed 再打一次，取更干净那份
+        for (let i = 0; i < 2 && !tailClean(buf); i += 1) {
           const b2 = await postTts(cfg, target.base, { ...payload, seed: Math.floor(Math.random() * 2147483646) + 1 });
-          const r2 = tailRmsOf(b2);
-          if (r2 !== null && r2 < tr) { buf = b2; tr = r2; }
+          if (tailScoreOf(b2) < tailScoreOf(buf)) buf = b2;
         }
+        if (!tailClean(buf)) buf = forceTailDecay(buf);
       } finally {
         activeSynth -= 1;
       }
