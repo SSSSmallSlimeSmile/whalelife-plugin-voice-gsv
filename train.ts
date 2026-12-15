@@ -12,6 +12,7 @@ import { mkdir, readdir, readFile, writeFile, rename, stat, appendFile, open } f
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { freemem, totalmem } from "node:os";
+import net from "node:net";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const DATA = join(HERE, "data", "train");
@@ -19,6 +20,21 @@ const JOBS_FILE = join(DATA, "jobs.json");
 const LOG_DIR = join(DATA, "logs");
 const CONFIG_DIR = join(DATA, "configs");
 const MERGE_PY = join(DATA, "merge_lora.py");
+
+/** GPT-SoVITS 原版 WebUI（repo/config.py: webui_port_main = 9874） */
+export const WEBUI_PORT = 9874;
+export const WEBUI_URL = "http://127.0.0.1:" + WEBUI_PORT;
+
+function tcpOpen(port: number, host = "127.0.0.1", timeoutMs = 800): Promise<boolean> {
+  return new Promise((resolve) => {
+    const sock = net.connect({ host, port });
+    let done = false;
+    const finish = (v: boolean) => { if (done) return; done = true; sock.destroy(); resolve(v); };
+    sock.setTimeout(timeoutMs, () => finish(false));
+    sock.once("connect", () => finish(true));
+    sock.once("error", () => finish(false));
+  });
+}
 
 export const TRAIN_PATHS = {
   python: "K:\\GPT-SoVITS\\venv\\Scripts\\python.exe",
@@ -563,6 +579,13 @@ export async function trainOverview() {
     jobs: view,
     datasets: await listDatasets(),
     memory: { freeMb: mem.freeMb, totalMb: mem.totalMb, source: mem.source, needMb: TRAIN_MIN_FREE_MB },
+    webui: {
+      port: WEBUI_PORT,
+      url: WEBUI_URL,
+      open: await tcpOpen(WEBUI_PORT),
+      cwd: TRAIN_PATHS.repoRoot,
+      python: TRAIN_PATHS.python,
+    },
     paths: {
       python: existsSync(TRAIN_PATHS.python),
       trainScript: existsSync(TRAIN_PATHS.trainScript),

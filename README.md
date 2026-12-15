@@ -236,6 +236,40 @@ POST /plugins/voice-gsv/sync-refer   把当前音色设成引擎默认参考音
 - **云端那条路没在真浏览器里点过整轮**：`/voices`、试念都验过接口，页面那一跳没试。
 - 文本前端起来后一直不 ready 的超时分支没造出场景，它跟 ready 分支共用同一份判断。
 
+## 音色从哪来（流程图）
+
+两种来源，终点都是「念出来 / 调音台试听」：
+
+```text
+【零样本 · 快，立刻能用】
+  10–20 秒 单人无背景录音 + 逐字文本
+      │ 音色页 →「读目录」选它 → 填音色名 + 这段说的什么 →「存成音色」
+      ▼
+  voices/<音色>  ──▶  念出来 / 调音台 / speak 的 voice 参数
+
+【训练 · 慢，音色更像本人】
+  一堆录音（每段 3–10 秒，同一个人）
+      │ ① GPT-SoVITS 原版 WebUI（http://127.0.0.1:9874，训练页有「打开原版 WebUI」按钮）
+      │    切分 → 转写文字 → 校对 → 生成特征
+      ▼
+  GPT_SoVITS\logs\<数据集>\   （2-name2text.txt · 3-bert · 4-cnhubert · 6-name2semantic.tsv 齐了才算）
+      │ ② 嗓子 →「训练」页：选数据集，填新音色名、epochs →「开始训练」
+      │    训练 LoRA → 合并 LoRA → 导出 GGUF（cond + dit）→ 注册 voices/<音色>/manifest.json
+      ▼
+  引擎 /models 出现新音色  ──▶  调音台试听  ──▶  念出来
+```
+
+**WebUI 怎么起**（只在第 0 步预处理时用一下）：
+
+```text
+cd K:\GPT-SoVITS\repo
+K:\GPT-SoVITS\venv\Scripts\python.exe webui.py
+→ http://127.0.0.1:9874
+```
+
+训练页上有「打开原版 WebUI」按钮和「刷新 WebUI 状态」——后者只查 9874 端口有没有人在听。
+训练很吃内存（训练进程 8 GB 上下）：16 GB 机器开始前先停掉嗓子引擎和别的吃内存的程序，训练页内存不够也会直接拒绝开始。
+
 ## 音色库
 
 `voices` 是一组参考音，`voice_name` 选当前用哪套。念的时候按名字取，取不到就退回顶层的 `ref_audio` / `prompt_text`，所以老的单项配置照样能用。

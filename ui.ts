@@ -507,6 +507,16 @@ export function renderPage(cfg: any, status: any = {}, ttsList: any[] = [], abou
 <section class="pg-pg" id="pg-train" hidden>
 <p class="pg-tip">用自己的数据训一个新音色。预处理（切分、转写、特征）不在这里做——先在 GPT-SoVITS 的 WebUI 里跑完，产物落在 <code>logs/&lt;数据集名&gt;</code>，这里接着训。<br>一条龙：<b>训练 LoRA → 合并 → 导出 GGUF → 注册音色</b>；跑完重启引擎（或让它重读模型）后，<code>/models</code> 里能看到新音色。训练很吃内存，16 GB 机器跑之前先停掉引擎和别的吃内存的程序。</p>
 
+<div class="pg-item"><div class="pg-row">
+  <p class="pg-sub">第 0 步 · 数据预处理（原版 WebUI）</p>
+  <p class="pg-hint">切分、转写、特征都在这步做，插件不重写这层。原版页面 <code>http://127.0.0.1:9874</code>（<code>K:\\GPT-SoVITS\\repo\\webui.py</code>）；没起时在 repo 目录跑 <code>venv\\Scripts\\python.exe webui.py</code>。产物落在 <code>GPT_SoVITS\\logs\\&lt;数据集名&gt;</code>，回来在下面「数据集」里选它。</p>
+  <div class="pg-btns" style="margin:6px 0 0">
+    <a class="btn primary" id="tr_webui_open" href="http://127.0.0.1:9874" target="_blank" rel="noopener">打开原版 WebUI</a>
+    <button class="btn" type="button" id="tr_webui_check">刷新 WebUI 状态</button>
+  </div>
+  <div class="pg-hint" id="tr_webui_state" style="margin:6px 0 0"></div>
+</div></div>
+
 <div class="pg-pair">
   <div class="pg-item"><div class="pg-row"><label class="pg-label" for="tr_dataset">数据集</label><select id="tr_dataset"><option value="">（点「刷新」读取）</option></select><p class="pg-hint">GPT-SoVITS 的 logs 目录下的子目录名（已有预处理产物的那个）。</p></div></div>
   <div class="pg-item"><div class="pg-row"><label class="pg-label" for="tr_voice">新音色名</label><input type="text" id="tr_voice" placeholder="字母数字下划线短横，例如 kan5e3" maxlength="24"><p class="pg-hint">文件、manifest 用它命名；和引擎里已有的音色重名会被拒绝。</p></div></div>
@@ -1193,6 +1203,15 @@ function trShow(kind, text) {
   box.className = "pg-result " + kind;
   box.textContent = text;
 }
+function trWebui(w) {
+  var el = $("tr_webui_state");
+  if (!el) return;
+  if (w && w.open) {
+    el.innerHTML = "WebUI 在跑：<code>" + esc(w.url || "http://127.0.0.1:9874") + "</code>，点上面那个按钮直接打开。";
+  } else {
+    el.innerHTML = "WebUI 没起。在 <code>" + esc((w && w.cwd) || "K:\\GPT-SoVITS\\repo") + "</code> 里跑 <code>venv\\Scripts\\python.exe webui.py</code>，起来后再点「刷新 WebUI 状态」。";
+  }
+}
 async function trRefresh(silent) {
   try {
     var r = await post("/plugins/voice-gsv/train/overview", {});
@@ -1202,6 +1221,7 @@ async function trRefresh(silent) {
     sel.innerHTML = list.length ? list.map(function (n) { return '<option value="' + esc(n) + '">' + esc(n) + "</option>"; }).join("") : '<option value="">（logs 目录下没有数据集）</option>';
     if (cur && list.indexOf(cur) >= 0) sel.value = cur;
     TR_JOBS = Array.isArray(r.jobs) ? r.jobs : [];
+    if (r.webui) trWebui(r.webui);
     var box = $("tr_jobs");
     box.innerHTML = TR_JOBS.length ? TR_JOBS.map(function (j) {
       var when = new Date(j.startedAt).toLocaleString("zh-CN", { hour12: false });
@@ -1256,6 +1276,7 @@ async function trStopRun() {
   }
 }
 $("tr_refresh").onclick = function () { trRefresh(false); };
+$("tr_webui_check").onclick = function () { trRefresh(true); };
 $("tr_check").onclick = trCheck;
 $("tr_start").onclick = trStartRun;
 $("tr_stop").onclick = trStopRun;
