@@ -512,6 +512,8 @@ export function renderPage(cfg: any, status: any = {}, ttsList: any[] = [], abou
   <p class="pg-hint">切分、转写、特征都在这步做，插件不重写这层。原版页面 <code>http://127.0.0.1:9874</code>（<code>K:\\GPT-SoVITS\\repo\\webui.py</code>）；没起时在 repo 目录跑 <code>venv\\Scripts\\python.exe webui.py</code>。产物落在 <code>GPT_SoVITS\\logs\\&lt;数据集名&gt;</code>，回来在下面「数据集」里选它。</p>
   <div class="pg-btns" style="margin:6px 0 0">
     <a class="btn primary" id="tr_webui_open" href="http://127.0.0.1:9874" target="_blank" rel="noopener">打开原版 WebUI</a>
+    <button class="btn" type="button" id="tr_webui_start">启动 WebUI</button>
+    <button class="btn" type="button" id="tr_webui_stop">停止 WebUI</button>
     <button class="btn" type="button" id="tr_webui_check">刷新 WebUI 状态</button>
   </div>
   <div class="pg-hint" id="tr_webui_state" style="margin:6px 0 0"></div>
@@ -1209,7 +1211,36 @@ function trWebui(w) {
   if (w && w.open) {
     el.innerHTML = "WebUI 在跑：<code>" + esc(w.url || "http://127.0.0.1:9874") + "</code>，点上面那个按钮直接打开。";
   } else {
-    el.innerHTML = "WebUI 没起。在 <code>" + esc((w && w.cwd) || "K:\\GPT-SoVITS\\repo") + "</code> 里跑 <code>venv\\Scripts\\python.exe webui.py</code>，起来后再点「刷新 WebUI 状态」。";
+    el.innerHTML = "WebUI 没起。点「启动 WebUI」让插件在后台拉起它（首次要几十秒，起来后它会自己开一个浏览器页）；也可以在 <code>" + esc((w && w.cwd) || "K:\\GPT-SoVITS\\repo") + "</code> 里手动跑 <code>venv\\Scripts\\python.exe webui.py</code>。";
+  }
+}
+var TR_WEBUI_TIMER = null;
+var TR_WEBUI_TICKS = 0;
+async function trWebuiStart() {
+  trShow("wait", "正在启动原版 WebUI（首次加载要 30–60 秒）…");
+  try {
+    var r = await post("/plugins/voice-gsv/train/webui/start", {});
+    if (!r.ok) { trShow("err", "启动失败：" + (r.error || "未知原因")); return; }
+    trShow("wait", r.already ? "WebUI 已经在跑了。" : ("WebUI 正在启动（pid " + (r.pid == null ? "?" : r.pid) + "）…好了会自动显示。"));
+    TR_WEBUI_TICKS = 0;
+    if (!TR_WEBUI_TIMER) TR_WEBUI_TIMER = setInterval(function () {
+      TR_WEBUI_TICKS++;
+      if (TR_WEBUI_TICKS > 80) { clearInterval(TR_WEBUI_TIMER); TR_WEBUI_TIMER = null; trShow("err", "WebUI 迟迟没起来，看 data/train/logs/webui.log 里的报错。"); return; }
+      trRefresh(true);
+    }, 3000);
+    trRefresh(true);
+  } catch (e) {
+    trShow("err", "启动失败：" + (e && e.message ? e.message : e));
+  }
+}
+async function trWebuiStop() {
+  try {
+    var r = await post("/plugins/voice-gsv/train/webui/stop", {});
+    if (TR_WEBUI_TIMER) { clearInterval(TR_WEBUI_TIMER); TR_WEBUI_TIMER = null; }
+    trShow(r.ok ? "ok" : "err", r.ok ? ("WebUI 已停（收了 " + r.stopped + " 个进程）") : ("停不下：" + (r.error || "")));
+    trRefresh(true);
+  } catch (e) {
+    trShow("err", "停止失败：" + (e && e.message ? e.message : e));
   }
 }
 async function trRefresh(silent) {
@@ -1222,6 +1253,7 @@ async function trRefresh(silent) {
     if (cur && list.indexOf(cur) >= 0) sel.value = cur;
     TR_JOBS = Array.isArray(r.jobs) ? r.jobs : [];
     if (r.webui) trWebui(r.webui);
+    if (r.webui && r.webui.open && TR_WEBUI_TIMER) { clearInterval(TR_WEBUI_TIMER); TR_WEBUI_TIMER = null; }
     var box = $("tr_jobs");
     box.innerHTML = TR_JOBS.length ? TR_JOBS.map(function (j) {
       var when = new Date(j.startedAt).toLocaleString("zh-CN", { hour12: false });
@@ -1277,6 +1309,8 @@ async function trStopRun() {
 }
 $("tr_refresh").onclick = function () { trRefresh(false); };
 $("tr_webui_check").onclick = function () { trRefresh(true); };
+$("tr_webui_start").onclick = function () { trWebuiStart(); };
+$("tr_webui_stop").onclick = function () { trWebuiStop(); };
 $("tr_check").onclick = trCheck;
 $("tr_start").onclick = trStartRun;
 $("tr_stop").onclick = trStopRun;

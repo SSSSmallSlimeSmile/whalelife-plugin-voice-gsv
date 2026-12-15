@@ -7,7 +7,7 @@
  * 每一步的原始输出都落到 data/train/logs/<id>.log，页面读尾部显示。
  */
 import { spawn, execFile } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, openSync, closeSync } from "node:fs";
 import { mkdir, readdir, readFile, writeFile, rename, stat, appendFile, open } from "node:fs/promises";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -594,4 +594,75 @@ export async function trainOverview() {
       modelsDir: existsSync(TRAIN_PATHS.modelsDir),
     },
   };
+}
+
+
+// ── 原版 WebUI（GPT-SoVITS / Gradio 9874）──────────────────────────────
+let webuiChild: ReturnType<typeof spawn> | null = null;
+
+function pidOnPort(port: number): Promise<number[]> {
+  return new Promise((resolve) => {
+    execFile("netstat", ["-ano", "-p", "TCP"], { windowsHide: true, maxBuffer: 8 * 1024 * 1024 }, (err, stdout) => {
+      if (err || !stdout) return resolve([]);
+      const pids: number[] = [];
+      for (const line of String(stdout).split(/\r?\n/)) {
+        const m = line.trim().match(/^TCP\s+\S+:(\d+)\s+\S+\s+LISTENING\s+(\d+)$/i);
+        if (!m || Number(m[1]) !== port) continue;
+        const pid = Number(m[2]);
+        if (pid > 0 && pids.indexOf(pid) < 0) pids.push(pid);
+      }
+      resolve(pids);
+    });
+  });
+}
+
+function webuiEnv(): Record<string, string> {
+  const e: Record<string, string | undefined> = { ...process.env, GRADIO_ANALYTICS_ENABLED: "False", PYTHONIOENCODING: "utf-8" };
+  for (const k of ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"]) delete e[k];
+  e.NO_PROXY = "localhost,127.0.0.1,::1";
+  e.no_proxy = e.NO_PROXY;
+  return e as Record<string, string>;
+}
+
+/** 起原版 WebUI（detached：宿主重启/重载后它还在）。已起或正在起就如实说。 */
+export async function webuiStart() {
+  if (await tcpOpen(WEBUI_PORT)) return { ok: true, already: true };
+  if (webuiChild && (webuiChild as any).exitCode === null && pidAlive((webuiChild as any).pid)) {
+    return { ok: true, starting: true, pid: (webuiChild as any).pid };
+  }
+  const script = join(TRAIN_PATHS.repoRoot, "webui.py");
+  if (!existsSync(TRAIN_PATHS.python)) return { ok: false, error: "找不到 python：" + TRAIN_PATHS.python };
+  if (!existsSync(script)) return { ok: false, error: "找不到 webui.py：" + script };
+  await mkdir(LOG_DIR, { recursive: true });
+  const logFile = join(LOG_DIR, "webui.log");
+  try { await appendFile(logFile, "\n=== " + new Date().toLocaleString("zh-CN", { hour12: false }) + " 启动原版 WebUI ===\n", "utf8"); } catch {}
+  let fd: number | null = null;
+  try { fd = openSync(logFile, "a"); } catch {}
+  const child = spawn(TRAIN_PATHS.python, ["webui.py"], {
+    cwd: TRAIN_PATHS.repoRoot,
+    env: webuiEnv(),
+    detached: true,
+    windowsHide: true,
+    stdio: ["ignore", fd === null ? "ignore" : fd, fd === null ? "ignore" : fd],
+  });
+  if (fd !== null) { try { closeSync(fd); } catch {} }
+  webuiChild = child;
+  child.on("error", () => {});
+  child.unref();
+  return { ok: true, started: true, pid: child.pid ?? null, logFile };
+}
+
+/** 停原版 WebUI：按 9874 端口找进程，连进程树一起收。 */
+export async function webuiStop() {
+  let pids = await pidOnPort(WEBUI_PORT);
+  const own = (webuiChild as any)?.pid;
+  if (!pids.length && own && pidAlive(own)) pids = [own];
+  if (!pids.length) { webuiChild = null; return { ok: true, stopped: 0, pids: [] as number[] }; }
+  for (const pid of pids) {
+    await new Promise<void>((resolveKill) => {
+      execFile("taskkill", ["/PID", String(pid), "/T", "/F"], { windowsHide: true }, () => resolveKill());
+    });
+  }
+  webuiChild = null;
+  return { ok: true, stopped: pids.length, pids };
 }

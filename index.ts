@@ -18,7 +18,7 @@ import { readBody, renderPage, sanitize, mdToHtml } from "./ui.ts";
 import { probeVoices } from "./voices.ts";
 import { forSpeech, splitForSpeech, fixWavHeader, joinUrl, KEEP_DEFAULT } from "./speech.ts";
 import { checkDeploy, deployStatus, hashLocal, rootFromExe, startInstall, ENGINE_ASSET } from "./deploy.ts";
-import { trainPrecheck, trainStart, trainStop, trainOverview } from "./train.ts";
+import { trainPrecheck, trainStart, trainStop, trainOverview, webuiStart, webuiStop } from "./train.ts";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 
@@ -2156,6 +2156,24 @@ export async function apply(ctx: Context) {
     try {
       const body: any = await readBody(req);
       const r = await trainStop(String(body?.id ?? ""));
+      return replyJson(res, r.ok ? 200 : 400, r);
+    } catch (error: any) {
+      return replyJson(res, 500, { ok: false, error: error?.message ?? String(error) });
+    }
+  });
+
+  ctx.web.api("/plugins/voice-gsv/train/webui/start", async (_req: any, res: any) => {
+    try {
+      const r = await webuiStart();
+      return replyJson(res, r.ok ? 200 : 400, r);
+    } catch (error: any) {
+      return replyJson(res, 500, { ok: false, error: error?.message ?? String(error) });
+    }
+  });
+
+  ctx.web.api("/plugins/voice-gsv/train/webui/stop", async (_req: any, res: any) => {
+    try {
+      const r = await webuiStop();
       return replyJson(res, r.ok ? 200 : 400, r);
     } catch (error: any) {
       return replyJson(res, 500, { ok: false, error: error?.message ?? String(error) });
