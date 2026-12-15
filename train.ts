@@ -713,7 +713,12 @@ export async function webuiStart() {
   try { await appendFile(logFile, "\n=== " + new Date().toLocaleString("zh-CN", { hour12: false }) + " 启动原版 WebUI ===\n", "utf8"); } catch {}
   let fd: number | null = null;
   try { fd = openSync(logFile, "a"); } catch {}
-  const child = spawn(TRAIN_PATHS.python, ["webui.py"], {
+  // python.exe 是控制台程序：从宿主（带 console 的父进程）spawn 时，Windows 会给它新建一个
+  // 控制台窗口——Windows Terminal 会接管成新标签页，盖子就露出来了。pythonw.exe 是 GUI 子系统，
+  // 不会开控制台；stdout/stderr 已经重定向到日志文件，不影响输出。找不到 pythonw 再退回 python.exe。
+  const pyw = TRAIN_PATHS.python.replace(/python\.exe$/i, "pythonw.exe");
+  const webuiExe = existsSync(pyw) ? pyw : TRAIN_PATHS.python;
+  const child = spawn(webuiExe, ["webui.py"], {
     cwd: TRAIN_PATHS.repoRoot,
     env: webuiEnv(),
     detached: true,
