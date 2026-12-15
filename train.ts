@@ -1,0 +1,574 @@
+/**
+ * 音色训练：数据集检查 → LoRA 训练 → 合并 → 导出 GGUF → 注册音色。
+ *
+ * 不重写预处理：直接用 GPT-SoVITS 已经准备好的 logs/<数据集>
+ * （2-name2text.txt / 3-bert / 4-cnhubert / 6-name2semantic.tsv 齐了才算）。
+ * 插件只借它的训练脚本和 gsv.cpp 的导出器，一条龙跑到底；
+ * 每一步的原始输出都落到 data/train/logs/<id>.log，页面读尾部显示。
+ */
+import { spawn, execFile } from "node:child_process";
+import { existsSync, readFileSync } from "node:fs";
+import { mkdir, readdir, readFile, writeFile, rename, stat, appendFile, open } from "node:fs/promises";
+import { join, dirname } from "node:path";
+import { fileURLToPath } from "node:url";
+import { freemem, totalmem } from "node:os";
+
+const HERE = dirname(fileURLToPath(import.meta.url));
+const DATA = join(HERE, "data", "train");
+const JOBS_FILE = join(DATA, "jobs.json");
+const LOG_DIR = join(DATA, "logs");
+const CONFIG_DIR = join(DATA, "configs");
+const MERGE_PY = join(DATA, "merge_lora.py");
+
+export const TRAIN_PATHS = {
+  python: "K:\\GPT-SoVITS\\venv\\Scripts\\python.exe",
+  trainScript: "K:\\GPT-SoVITS\\repo\\GPT_SoVITS\\s2_train_v3_lora.py",
+  repoGsv: "K:\\GPT-SoVITS\\repo\\GPT_SoVITS",
+  repoRoot: "K:\\GPT-SoVITS\\repo",
+  logsDir: "K:\\GPT-SoVITS\\repo\\GPT_SoVITS\\logs",
+  weightsRoot: "K:\\GPT-SoVITS\\repo\\GPT_SoVITS",
+  mergedDir: "K:\\GPT-SoVITS\\merged_trained",
+  exportPy: "K:\\gsv.cpp\\tools\\export_gguf\\export.py",
+  modelsDir: "K:\\gsv.cpp\\GSV\\runtime\\models",
+  voicesDir: "K:\\gsv.cpp\\GSV\\runtime\\models\\voices",
+  pretrained: "K:\\GPT-SoVITS\\repo\\GPT_SoVITS\\pretrained_models\\gsv-v5-pretrained\\s2Gv5turbo.pth",
+};
+
+const DATASET_NAME = /^[A-Za-z0-9_\-\u4e00-\u9fa5]{1,32}$/;
+const VOICE_NAME = /^[A-Za-z0-9_-]{1,24}$/;
+
+export interface TrainJob {
+  id: string;
+  voice: string;
+  dataset: string;
+  state: "running" | "done" | "failed" | "stopped" | "orphan";
+  phase: string;
+  pid: number | null;
+  owner: number;
+  startedAt: number;
+  endedAt: number | null;
+  epochs: number;
+  loraRank: number;
+  batchSize: number;
+  logFile: string;
+  weightsDir: string;
+  configFile: string;
+  trainedPth: string;
+  mergedPth: string;
+  condGguf: string;
+  ditGguf: string;
+  manifestFile: string;
+  error: string;
+  stopped?: boolean;
+}
+
+let jobs: TrainJob[] | null = null;
+let saving: Promise<unknown> = Promise.resolve();
+const active = new Map<string, ReturnType<typeof spawn>>();
+
+function pidAlive(pid: number | null | undefined): boolean {
+  if (!pid || !Number.isFinite(pid)) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function writeJson(path: string, value: any) {
+  await mkdir(dirname(path), { recursive: true });
+  const tmp = `${path}.tmp-${process.pid}-${Date.now()}`;
+  await writeFile(tmp, JSON.stringify(value, null, 2), "utf8");
+  await rename(tmp, path);
+}
+
+async function loadJobs(): Promise<TrainJob[]> {
+  if (jobs) return jobs;
+  try {
+    const raw = await readFile(JOBS_FILE, "utf8");
+    const list = JSON.parse(raw);
+    jobs = Array.isArray(list) ? (list as TrainJob[]) : [];
+  } catch {
+    jobs = [];
+  }
+  return jobs!;
+}
+
+function saveJobs(): Promise<unknown> {
+  const snapshot = async () => writeJson(JOBS_FILE, jobs ?? []).catch(() => undefined);
+  saving = saving.then(snapshot, snapshot);
+  return saving;
+}
+
+async function tailLog(file: string, lines = 24): Promise<string> {
+  try {
+    const info = await stat(file);
+    const start = Math.max(0, info.size - 24576);
+    const fh = await open(file, "r");
+    try {
+      const buf = Buffer.alloc(Math.min(24576, info.size - start));
+      await fh.read(buf, 0, buf.length, start);
+      const arr = buf.toString("utf8").split(/\r?\n/).filter((one) => one.length > 0);
+      return arr.slice(-lines).join("\n");
+    } finally {
+      await fh.close();
+    }
+  } catch {
+    return "";
+  }
+}
+
+export async function listDatasets(): Promise<string[]> {
+  try {
+    const entries = await readdir(TRAIN_PATHS.logsDir, { withFileTypes: true });
+    return entries
+      .filter((one) => one.isDirectory())
+      .map((one) => one.name)
+      .sort();
+  } catch {
+    return [];
+  }
+}
+
+async function countLines(file: string): Promise<number> {
+  try {
+    const raw = await readFile(file, "utf8");
+    return raw.split(/\r?\n/).filter((one) => one.trim().length > 0).length;
+  } catch {
+    return 0;
+  }
+}
+
+async function countEntries(dir: string): Promise<number> {
+  try {
+    return (await readdir(dir)).length;
+  } catch {
+    return 0;
+  }
+}
+
+export async function trainPrecheck(dataset: string) {
+  const name = String(dataset ?? "").trim();
+  const checks: { key: string; label: string; ok: boolean; detail: string }[] = [];
+  const add = (key: string, label: string, ok: boolean, detail: string) => checks.push({ key, label, ok, detail });
+  if (!DATASET_NAME.test(name)) {
+    return { ok: false, error: "数据集名字不合法（字母、数字、下划线、短横、中文，1–32 位）。", checks, clips: 0 };
+  }
+  const dir = join(TRAIN_PATHS.logsDir, name);
+  add("dir", "数据集目录", existsSync(dir), dir);
+  const textFile = existsSync(join(dir, "2-name2text.txt"))
+    ? join(dir, "2-name2text.txt")
+    : existsSync(join(dir, "2-name2text-0.txt"))
+      ? join(dir, "2-name2text-0.txt")
+      : "";
+  const clips = textFile ? await countLines(textFile) : 0;
+  add("text", "标注文件 2-name2text.txt", Boolean(textFile) && clips > 0, textFile ? `${clips} 条` : "缺");
+  const bert = await countEntries(join(dir, "3-bert"));
+  add("bert", "特征 3-bert", bert > 0, `${bert} 个文件`);
+  const cn = await countEntries(join(dir, "4-cnhubert"));
+  add("cnhubert", "特征 4-cnhubert", cn > 0, `${cn} 个文件`);
+  const sem = existsSync(join(dir, "6-name2semantic.tsv"))
+    ? join(dir, "6-name2semantic.tsv")
+    : existsSync(join(dir, "6-name2semantic-0.tsv"))
+      ? join(dir, "6-name2semantic-0.tsv")
+      : "";
+  add("semantic", "语义 6-name2semantic.tsv", Boolean(sem), sem ? `存在` : "缺");
+  add("config", "数据集 config.json", existsSync(join(dir, "config.json")), join(dir, "config.json"));
+  add("python", "python 解释器", existsSync(TRAIN_PATHS.python), TRAIN_PATHS.python);
+  add("script", "训练脚本 s2_train_v3_lora.py", existsSync(TRAIN_PATHS.trainScript), TRAIN_PATHS.trainScript);
+  add("pretrained", "底模 s2Gv5turbo.pth", existsSync(TRAIN_PATHS.pretrained), TRAIN_PATHS.pretrained);
+  add("export", "GGUF 导出器 export.py", existsSync(TRAIN_PATHS.exportPy), TRAIN_PATHS.exportPy);
+  add("models", "引擎模型目录", existsSync(TRAIN_PATHS.modelsDir), TRAIN_PATHS.modelsDir);
+  const freeMb = Math.round(freemem() / 1048576);
+  const totalMb = Math.round(totalmem() / 1048576);
+  add("memory", "空闲内存", freeMb >= 1500, `${freeMb} MB 空闲 / ${totalMb} MB（训练至少留 1.5 GB 以上，建议 3 GB）`);
+  return { ok: checks.every((one) => one.ok), dataset: name, dir, checks, clips, freeMb, totalMb, error: "" };
+}
+
+const MERGE_SOURCE = `import sys, io, os, argparse
+import torch
+
+# 训练产出的 v5turbo 权重带 2 字节版本头（b"08"）不是标准 zip，直接 torch.load 读不了。
+# 另外 pickle 里有 utils 模块的类，GPT_SoVITS 目录要在 sys.path 里。
+for _p in ("K:/GPT-SoVITS/repo/GPT_SoVITS",):
+    if os.path.isdir(_p) and _p not in sys.path:
+        sys.path.insert(0, _p)
+
+VERSION_HEADS = {b"00", b"01", b"02", b"03", b"04", b"05", b"06", b"07", b"08"}
+
+
+def _load(path):
+    # torch.load 只认文件开头 4 字节 PK\x03\x04；带版本头的文件把前两字节换回 PK 再读。
+    with open(path, "rb") as f:
+        data = f.read()
+    if data[:2] in VERSION_HEADS:
+        data = b"PK" + data[2:]
+    return torch.load(io.BytesIO(data), map_location="cpu", weights_only=False)
+
+
+def merge(base_path, ckpt_path, out_path):
+    base = _load(base_path)
+    base = base.get("weight", base) if isinstance(base, dict) else base
+    ck = _load(ckpt_path)
+    w = ck.get("weight", ck) if isinstance(ck, dict) else ck
+    r = int((ck.get("lora_rank") if isinstance(ck, dict) else 0) or 32)
+    out = {k: v.clone() for k, v in base.items()}
+    direct = [k for k in w if "lora" not in k.lower()]
+    for k in direct:
+        if k in out:
+            out[k] = w[k].float()
+    pairs = {}
+    for k, v in w.items():
+        if ".lora_A.default.weight" in k:
+            pairs.setdefault(k.split(".lora_A.default.weight")[0], {})["A"] = v
+        elif ".lora_B.default.weight" in k:
+            pairs.setdefault(k.split(".lora_B.default.weight")[0], {})["B"] = v
+    applied = 0
+    missing = []
+    for stem, ab in pairs.items():
+        if "A" not in ab or "B" not in ab:
+            missing.append(stem + " (incomplete)")
+            continue
+        target = stem.replace("base_model.model.", "") + ".weight"
+        if target not in out:
+            missing.append(target)
+            continue
+        A = ab["A"].float()
+        B = ab["B"].float()
+        out[target] = (out[target].float() + (B @ A) * (1.0 / r)).half()
+        applied += 1
+    torch.save({"weight": out}, out_path)
+    print("merged r=", r, "direct=", len(direct), "applied=", applied, "missing=", len(missing), "keys=", len(out), flush=True)
+    if missing:
+        print("missing sample:", missing[:5], flush=True)
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--base", required=True)
+    ap.add_argument("--ckpt", required=True)
+    ap.add_argument("--out", required=True)
+    a = ap.parse_args()
+    merge(a.base, a.ckpt, a.out)
+`;
+
+async function ensureMergeScript() {
+  await mkdir(DATA, { recursive: true });
+  if (!existsSync(MERGE_PY)) await writeFile(MERGE_PY, MERGE_SOURCE, "utf8");
+}
+
+function intIn(value: any, lo: number, hi: number, fallback: number): number {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return fallback;
+  const i = Math.trunc(n);
+  return Math.min(hi, Math.max(lo, i));
+}
+
+function slash(p: string): string {
+  return p.replace(/\\/g, "/");
+}
+
+/** 可用「提交内存」（物理 + 页面文件）。训练上一次吃到 8.3 GB 就被 Windows 连宿主一起掐了，所以要按这个判。 */
+export async function commitMemory(): Promise<{ freeMb: number; totalMb: number; source: string }> {
+  const out = await new Promise<string>((resolve) => {
+    execFile(
+      "powershell.exe",
+      ["-NoProfile", "-NonInteractive", "-Command", "$o=Get-CimInstance Win32_OperatingSystem; '{0} {1}' -f [int]($o.FreeVirtualMemory/1024), [int]($o.TotalVirtualMemorySize/1024)"],
+      { windowsHide: true, timeout: 8000 },
+      (error, stdout) => resolve(error ? "" : String(stdout || "")),
+    );
+  });
+  const m = /(\d+)\s+(\d+)/.exec(out.trim());
+  if (m) {
+    const freeMb = Number(m[1]);
+    const totalMb = Number(m[2]);
+    if (freeMb > 0 && totalMb >= freeMb) return { freeMb, totalMb, source: "commit" };
+  }
+  const free = Math.round(freemem() / 1048576);
+  const total = Math.round(totalmem() / 1048576);
+  return { freeMb: free, totalMb: total, source: "physical" };
+}
+
+/** 训练前至少要空出这么多提交内存（MB）。 */
+export const TRAIN_MIN_FREE_MB = 10240;
+
+export async function trainStart(options: any) {
+  const dataset = String(options?.dataset ?? "").trim();
+  const voice = String(options?.voice ?? "").trim();
+  if (!DATASET_NAME.test(dataset)) return { ok: false, error: "数据集名字不合法。" };
+  if (!VOICE_NAME.test(voice)) return { ok: false, error: "新音色名只能是 1–24 位字母、数字、下划线或短横。" };
+  await loadJobs();
+  if (jobs!.some((one) => one.state === "running" || one.state === "orphan"))
+    return { ok: false, error: "已经有一条训练在跑，等它结束或先停掉。" };
+  if (existsSync(join(TRAIN_PATHS.voicesDir, voice, "manifest.json")))
+    return { ok: false, error: `引擎里已经有音色「${voice}」了，换个名字。` };
+  const pre = await trainPrecheck(dataset);
+  if (!pre.ok) {
+    const bad = pre.checks.filter((one) => !one.ok).map((one) => one.label).join("、");
+    return { ok: false, error: "数据集检查没过：" + (bad || "未知") };
+  }
+  const mem = await commitMemory();
+  if (mem.freeMb < TRAIN_MIN_FREE_MB) {
+    return {
+      ok: false,
+      memory: mem,
+      error:
+        `内存不够，先别开训练。现在可用内存只有 ${mem.freeMb} MB（共 ${mem.totalMb} MB），训练一次就要吃 8 GB 以上，上次跑到一半被 Windows 连宿主一起掐了。` +
+        "先关掉 Marvis（约 5–6 GB）、到「引擎」页停掉嗓子引擎（约 2 GB）和别的吃内存的程序，再回来开。",
+    };
+  }
+  const epochs = intIn(options?.epochs, 1, 100, 4);
+  const loraRank = intIn(options?.lora_rank, 4, 128, 32);
+  const batchSize = intIn(options?.batch_size, 1, 8, 2);
+  const saveEvery = intIn(options?.save_every_epoch, 1, 10, 1);
+  let learningRate = Number(options?.learning_rate);
+  if (!Number.isFinite(learningRate) || learningRate <= 0 || learningRate > 0.01) learningRate = 0.0001;
+
+  const datasetDir = join(TRAIN_PATHS.logsDir, dataset);
+  let tpl: any;
+  try {
+    tpl = JSON.parse(readFileSync(join(datasetDir, "config.json"), "utf8"));
+  } catch (error: any) {
+    return { ok: false, error: "读数据集 config.json 失败：" + String(error?.message ?? error) };
+  }
+  if (!tpl || typeof tpl !== "object") return { ok: false, error: "数据集 config.json 不是对象。" };
+  const id = "tr_" + Date.now().toString(36) + "_" + Math.floor(Math.random() * 900 + 100).toString(36);
+  const logFile = join(LOG_DIR, id + ".log");
+  const weightsDir = join(TRAIN_PATHS.weightsRoot, "SoVITS_weights_train_" + voice);
+  const configFile = join(CONFIG_DIR, id + ".json");
+
+  tpl.train = tpl.train ?? {};
+  tpl.data = tpl.data ?? {};
+  tpl.train.epochs = epochs;
+  tpl.train.lora_rank = loraRank;
+  tpl.train.batch_size = batchSize;
+  tpl.train.learning_rate = learningRate;
+  tpl.train.save_every_epoch = saveEvery;
+  tpl.train.pretrained_s2G = slash(TRAIN_PATHS.pretrained);
+  tpl.train.if_save_every_weights = true;
+  tpl.train.if_save_latest = 1;
+  tpl.train.grad_ckpt = true;
+  tpl.train.fp16_run = true;
+  tpl.data.exp_dir = slash(datasetDir);
+  tpl.s2_ckpt_dir = slash(datasetDir);
+  tpl.save_weight_dir = slash(weightsDir);
+  tpl.name = voice + "_v5";
+  tpl.model = tpl.model ?? {};
+  tpl.model.version = tpl.model.version || "v5turbo";
+  tpl.version = tpl.version || "v5turbo";
+
+  await writeJson(configFile, tpl);
+  await mkdir(weightsDir, { recursive: true });
+  await mkdir(LOG_DIR, { recursive: true });
+  await appendFile(
+    logFile,
+    `[${new Date().toLocaleString("zh-CN", { hour12: false })}] 开始：数据集 ${dataset} → 音色 ${voice} · epochs ${epochs} · lora_rank ${loraRank} · batch ${batchSize}\n`,
+    "utf8",
+  );
+
+  const job: TrainJob = {
+    id,
+    voice,
+    dataset,
+    state: "running",
+    phase: "准备",
+    pid: null,
+    owner: process.pid,
+    startedAt: Date.now(),
+    endedAt: null,
+    epochs,
+    loraRank,
+    batchSize,
+    logFile,
+    weightsDir,
+    configFile,
+    trainedPth: "",
+    mergedPth: "",
+    condGguf: "",
+    ditGguf: "",
+    manifestFile: "",
+    error: "",
+  };
+  jobs!.unshift(job);
+  await saveJobs();
+  void pipeline(job);
+  return { ok: true, job };
+}
+
+async function appendLog(file: string, text: string) {
+  try {
+    await appendFile(file, text, "utf8");
+  } catch {
+    /* 日志写不进去不影响主流程 */
+  }
+}
+
+function runStep(job: TrainJob, phase: string, args: string[], cwd: string): Promise<number> {
+  return new Promise((resolveStep) => {
+    job.phase = phase;
+    void saveJobs();
+    const child = spawn(TRAIN_PATHS.python, args, {
+      cwd,
+      windowsHide: true,
+      env: {
+        ...process.env,
+        PYTHONUTF8: "1",
+        PYTHONIOENCODING: "utf-8",
+        PYTHONPATH: TRAIN_PATHS.repoRoot + (process.env.PYTHONPATH ? ";" + process.env.PYTHONPATH : ""),
+      },
+    });
+    job.pid = child.pid ?? null;
+    if (child.pid) active.set(job.id, child);
+    void saveJobs();
+    void appendLog(job.logFile, `\n[${new Date().toLocaleString("zh-CN", { hour12: false })}] ▶ ${phase}\n`);
+    child.stdout?.on("data", (chunk: any) => void appendLog(job.logFile, String(chunk)));
+    child.stderr?.on("data", (chunk: any) => void appendLog(job.logFile, String(chunk)));
+    child.on("error", (error: any) => void appendLog(job.logFile, "[spawn error] " + String(error?.message ?? error) + "\n"));
+    child.on("close", (code: number | null) => {
+      active.delete(job.id);
+      job.pid = null;
+      void appendLog(job.logFile, `[退出] ${phase} 退出码 ${code}\n`);
+      resolveStep(typeof code === "number" ? code : -1);
+    });
+  });
+}
+
+async function latestTrained(weightsDir: string): Promise<string> {
+  try {
+    const names = (await readdir(weightsDir)).filter((one) => one.toLowerCase().endsWith(".pth"));
+    if (!names.length) return "";
+    const withTime = await Promise.all(
+      names.map(async (one) => {
+        try {
+          return { name: one, mtime: (await stat(join(weightsDir, one))).mtimeMs };
+        } catch {
+          return { name: one, mtime: 0 };
+        }
+      }),
+    );
+    withTime.sort((a, b) => b.mtime - a.mtime);
+    return join(weightsDir, withTime[0].name);
+  } catch {
+    return "";
+  }
+}
+
+function finish(job: TrainJob, state: TrainJob["state"], error: string) {
+  job.state = state;
+  job.error = error;
+  job.endedAt = Date.now();
+  job.pid = null;
+  void saveJobs();
+}
+
+async function pipeline(job: TrainJob) {
+  try {
+    // 1. 训练
+    let code = await runStep(job, "训练（LoRA）", [TRAIN_PATHS.trainScript, "-c", job.configFile], TRAIN_PATHS.repoRoot);
+    if (job.stopped) return finish(job, "stopped", "已手动停止");
+    if (code !== 0) throw new Error(`训练脚本退出码 ${code}，看日志最后几行`);
+
+    const pth = await latestTrained(job.weightsDir);
+    if (!pth) throw new Error("训练结束但没找到权重文件：" + job.weightsDir);
+    job.trainedPth = pth;
+    await saveJobs();
+
+    // 2. 合并 LoRA 到基模
+    await ensureMergeScript();
+    await mkdir(TRAIN_PATHS.mergedDir, { recursive: true });
+    const merged = join(TRAIN_PATHS.mergedDir, `merged_${job.voice}.pth`);
+    code = await runStep(job, "合并 LoRA", [MERGE_PY, "--base", TRAIN_PATHS.pretrained, "--ckpt", pth, "--out", merged], DATA);
+    if (job.stopped) return finish(job, "stopped", "已手动停止");
+    if (code !== 0) throw new Error(`合并脚本退出码 ${code}`);
+    job.mergedPth = merged;
+    await saveJobs();
+
+    // 3. 导出 cond / dit 两个 GGUF
+    const condOut = join(TRAIN_PATHS.modelsDir, `gsv-${job.voice}-cond-f32.gguf`);
+    const ditOut = join(TRAIN_PATHS.modelsDir, `gsv-${job.voice}-dit-f16.gguf`);
+    code = await runStep(job, "导出 cond GGUF", [TRAIN_PATHS.exportPy, "--kind", "cond", "--ckpt", merged, "--out", condOut, "--self-test"], DATA);
+    if (job.stopped) return finish(job, "stopped", "已手动停止");
+    if (code !== 0) throw new Error(`导出 cond 失败（退出码 ${code}）`);
+    job.condGguf = condOut;
+    await saveJobs();
+
+    code = await runStep(job, "导出 dit GGUF", [TRAIN_PATHS.exportPy, "--kind", "dit", "--ckpt", merged, "--out", ditOut, "--self-test"], DATA);
+    if (job.stopped) return finish(job, "stopped", "已手动停止");
+    if (code !== 0) throw new Error(`导出 dit 失败（退出码 ${code}）`);
+    job.ditGguf = ditOut;
+    await saveJobs();
+
+    // 4. 注册音色：写 voices/<名字>/manifest.json（引用和 kanturbo 同一套共享 GGUF）
+    const voiceDir = join(TRAIN_PATHS.voicesDir, job.voice);
+    await mkdir(voiceDir, { recursive: true });
+    const manifest = {
+      name: job.voice,
+      version: "v5turbo",
+      ar: "../../gsv-ar-q8.gguf",
+      cond: `../../gsv-${job.voice}-cond-f32.gguf`,
+      dit: `../../gsv-${job.voice}-dit-f16.gguf`,
+      refcode: "../../gsv-refcode.gguf",
+      bert: "../../gsv-bert-f16.gguf",
+      hubert: "../../gsv-hubert-f16.gguf",
+      vocoder: "../../gsv-vocoder-f32.gguf",
+    };
+    const manifestFile = join(voiceDir, "manifest.json");
+    await writeJson(manifestFile, manifest);
+    job.manifestFile = manifestFile;
+
+    await appendLog(job.logFile, `\n[${new Date().toLocaleString("zh-CN", { hour12: false })}] ✔ 音色 ${job.voice} 注册好了（重启引擎或重新加载模型后 /models 能看到）\n`);
+    finish(job, "done", "");
+  } catch (error: any) {
+    finish(job, "failed", String(error?.message ?? error));
+  }
+}
+
+export async function trainStop(jobId: string) {
+  await loadJobs();
+  const job = jobs!.find((one) => one.id === jobId);
+  if (!job) return { ok: false, error: "找不到这条任务。" };
+  if (job.state !== "running") return { ok: false, error: "这条不在跑。" };
+  job.stopped = true;
+  const pid = job.pid;
+  if (pid) {
+    await new Promise<void>((resolveKill) => {
+      execFile("taskkill", ["/PID", String(pid), "/T", "/F"], { windowsHide: true }, () => resolveKill());
+    });
+  }
+  if (job.state === "running") finish(job, "stopped", "已手动停止（可能刚好停在两步之间）");
+  return { ok: true };
+}
+
+export async function trainOverview() {
+  await loadJobs();
+  let dirty = false;
+  for (const job of jobs!) {
+    if (job.state !== "running") continue;
+    if (job.owner !== process.pid) {
+      const alive = pidAlive(job.pid);
+      job.state = alive ? "orphan" : "failed";
+      job.error = alive ? "插件重载过：训练进程还在跑，但这边接不上后续步骤了。" : "插件重载过，这条训练断了。";
+      dirty = true;
+    }
+  }
+  if (dirty) await saveJobs();
+  const view: any[] = [];
+  for (const job of jobs!.slice(0, 6)) {
+    view.push({ ...job, logTail: await tailLog(job.logFile, 24) });
+  }
+  const mem = await commitMemory();
+  return {
+    ok: true,
+    jobs: view,
+    datasets: await listDatasets(),
+    memory: { freeMb: mem.freeMb, totalMb: mem.totalMb, source: mem.source, needMb: TRAIN_MIN_FREE_MB },
+    paths: {
+      python: existsSync(TRAIN_PATHS.python),
+      trainScript: existsSync(TRAIN_PATHS.trainScript),
+      pretrained: existsSync(TRAIN_PATHS.pretrained),
+      exportPy: existsSync(TRAIN_PATHS.exportPy),
+      modelsDir: existsSync(TRAIN_PATHS.modelsDir),
+    },
+  };
+}

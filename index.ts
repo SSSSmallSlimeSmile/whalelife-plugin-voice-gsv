@@ -18,6 +18,7 @@ import { readBody, renderPage, sanitize, mdToHtml } from "./ui.ts";
 import { probeVoices } from "./voices.ts";
 import { forSpeech, splitForSpeech, fixWavHeader, joinUrl, KEEP_DEFAULT } from "./speech.ts";
 import { checkDeploy, deployStatus, hashLocal, rootFromExe, startInstall, ENGINE_ASSET } from "./deploy.ts";
+import { trainPrecheck, trainStart, trainStop, trainOverview } from "./train.ts";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 
@@ -2120,6 +2121,44 @@ export async function apply(ctx: Context) {
     } catch (error: any) {
       const msg = error?.name === "AbortError" ? "引擎 6 秒没回话，可能没起或者卡住了。" : error?.message ?? String(error);
       return replyJson(res, 200, { ok: false, error: msg });
+    }
+  });
+
+  // ── 音色训练：数据集检查 / 开训（训练→合并→导出→注册一条龙）/ 停止 / 状态 ──
+  ctx.web.api("/plugins/voice-gsv/train/overview", async (_req: any, res: any) => {
+    try {
+      return replyJson(res, 200, await trainOverview());
+    } catch (error: any) {
+      return replyJson(res, 500, { ok: false, error: error?.message ?? String(error) });
+    }
+  });
+
+  ctx.web.api("/plugins/voice-gsv/train/precheck", async (req: any, res: any) => {
+    try {
+      const body: any = await readBody(req);
+      return replyJson(res, 200, await trainPrecheck(String(body?.dataset ?? "")));
+    } catch (error: any) {
+      return replyJson(res, 500, { ok: false, error: error?.message ?? String(error) });
+    }
+  });
+
+  ctx.web.api("/plugins/voice-gsv/train/start", async (req: any, res: any) => {
+    try {
+      const body: any = await readBody(req);
+      const r = await trainStart(body ?? {});
+      return replyJson(res, r.ok ? 200 : 400, r);
+    } catch (error: any) {
+      return replyJson(res, 500, { ok: false, error: error?.message ?? String(error) });
+    }
+  });
+
+  ctx.web.api("/plugins/voice-gsv/train/stop", async (req: any, res: any) => {
+    try {
+      const body: any = await readBody(req);
+      const r = await trainStop(String(body?.id ?? ""));
+      return replyJson(res, r.ok ? 200 : 400, r);
+    } catch (error: any) {
+      return replyJson(res, 500, { ok: false, error: error?.message ?? String(error) });
     }
   });
 

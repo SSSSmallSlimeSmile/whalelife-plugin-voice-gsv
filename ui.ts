@@ -386,6 +386,7 @@ export function renderPage(cfg: any, status: any = {}, ttsList: any[] = [], abou
     <button class="pg-tab on" type="button" data-pg="pg-say">念出来</button>
     <button class="pg-tab" type="button" data-pg="pg-voice">音色</button>
     <button class="pg-tab" type="button" data-pg="pg-tune">调音台</button>
+    <button class="pg-tab" type="button" data-pg="pg-train">训练</button>
     <button class="pg-tab" type="button" data-pg="pg-engine">引擎</button>
 <button class="pg-tab" type="button" data-pg="pg-deploy">部署</button>
     <button class="pg-tab" type="button" data-pg="pg-cloud">云端</button>
@@ -501,6 +502,37 @@ export function renderPage(cfg: any, status: any = {}, ttsList: any[] = [], abou
 <div class="pg-result" id="tune_out" hidden></div>
 <audio id="tune_audio" controls style="width:100%;margin-top:12px" preload="none"></audio>
 <div class="pg-item" style="margin-top:12px"><div class="pg-row"><p class="pg-sub">最近合成的（点一条重放）</p><div id="tune_hist"></div></div></div>
+</section>
+
+<section class="pg-pg" id="pg-train" hidden>
+<p class="pg-tip">用自己的数据训一个新音色。预处理（切分、转写、特征）不在这里做——先在 GPT-SoVITS 的 WebUI 里跑完，产物落在 <code>logs/&lt;数据集名&gt;</code>，这里接着训。<br>一条龙：<b>训练 LoRA → 合并 → 导出 GGUF → 注册音色</b>；跑完重启引擎（或让它重读模型）后，<code>/models</code> 里能看到新音色。训练很吃内存，16 GB 机器跑之前先停掉引擎和别的吃内存的程序。</p>
+
+<div class="pg-pair">
+  <div class="pg-item"><div class="pg-row"><label class="pg-label" for="tr_dataset">数据集</label><select id="tr_dataset"><option value="">（点「刷新」读取）</option></select><p class="pg-hint">GPT-SoVITS 的 logs 目录下的子目录名（已有预处理产物的那个）。</p></div></div>
+  <div class="pg-item"><div class="pg-row"><label class="pg-label" for="tr_voice">新音色名</label><input type="text" id="tr_voice" placeholder="字母数字下划线短横，例如 kan5e3" maxlength="24"><p class="pg-hint">文件、manifest 用它命名；和引擎里已有的音色重名会被拒绝。</p></div></div>
+</div>
+
+<div class="pg-pair">
+  <div class="pg-item"><div class="pg-row"><label class="pg-label" for="tr_epochs">训练轮数 epochs</label><input type="number" id="tr_epochs" step="1" min="1" max="100" value="4"><p class="pg-hint">furina 之前用 4 轮。越大越慢，也更容易过拟合。</p></div></div>
+  <div class="pg-item"><div class="pg-row"><label class="pg-label" for="tr_rank">LoRA 秩 lora_rank</label><input type="number" id="tr_rank" step="1" min="4" max="128" value="32"><p class="pg-hint">之前用过 32 和 64。</p></div></div>
+</div>
+
+<div class="pg-pair">
+  <div class="pg-item"><div class="pg-row"><label class="pg-label" for="tr_batch">batch size</label><input type="number" id="tr_batch" step="1" min="1" max="8" value="2"><p class="pg-hint">16 GB 内存别调大，2 就行。</p></div></div>
+  <div class="pg-item"><div class="pg-row"><label class="pg-label" for="tr_lr">学习率</label><input type="text" id="tr_lr" value="0.0001"><p class="pg-hint">默认 0.0001（1e-4）。</p></div></div>
+</div>
+
+<div class="pg-btns">
+  <button class="btn" type="button" id="tr_refresh">刷新</button>
+  <button class="btn" type="button" id="tr_check">检查数据集</button>
+  <button class="btn primary" type="button" id="tr_start">开始训练</button>
+  <button class="btn" type="button" id="tr_stop">停止</button>
+</div>
+<div class="pg-result" id="tr_out" hidden></div>
+<div class="pg-hint" id="tr_checks" style="margin:8px 0 0"></div>
+
+<div class="pg-item" style="margin-top:12px"><div class="pg-row"><p class="pg-sub">训练任务</p><div id="tr_jobs"></div></div></div>
+<div class="pg-item"><div class="pg-row"><p class="pg-sub">日志（最近 24 行）</p><pre id="tr_log" style="white-space:pre-wrap;word-break:break-all;max-height:300px;overflow:auto;font-size:12px;margin:0;padding:8px;border-radius:8px;background:rgba(127,127,127,.10)"></pre></div></div>
 </section>
 
 <section class="pg-pg" id="pg-engine" hidden>
@@ -1153,6 +1185,81 @@ function pageShow(id) {
   Array.prototype.forEach.call(document.querySelectorAll(".pg-pg"), function (sec) { sec.hidden = sec.id !== id; });
 }
 PGTABS.forEach(function (btn) { btn.onclick = function () { pageShow(btn.dataset.pg); }; });
+var TR_TIMER = null;
+var TR_JOBS = [];
+function trShow(kind, text) {
+  var box = $("tr_out");
+  box.hidden = false;
+  box.className = "pg-result " + kind;
+  box.textContent = text;
+}
+async function trRefresh(silent) {
+  try {
+    var r = await post("/plugins/voice-gsv/train/overview", {});
+    var sel = $("tr_dataset");
+    var cur = sel.value;
+    var list = Array.isArray(r.datasets) ? r.datasets : [];
+    sel.innerHTML = list.length ? list.map(function (n) { return '<option value="' + esc(n) + '">' + esc(n) + "</option>"; }).join("") : '<option value="">（logs 目录下没有数据集）</option>';
+    if (cur && list.indexOf(cur) >= 0) sel.value = cur;
+    TR_JOBS = Array.isArray(r.jobs) ? r.jobs : [];
+    var box = $("tr_jobs");
+    box.innerHTML = TR_JOBS.length ? TR_JOBS.map(function (j) {
+      var when = new Date(j.startedAt).toLocaleString("zh-CN", { hour12: false });
+      return '<div class="pg-hint" style="margin:2px 0">' + esc(j.id) + " · " + esc(j.voice) + " · " + esc(j.state) + (j.phase ? " · " + esc(j.phase) : "") + " · " + when + (j.error ? " · " + esc(j.error) : "") + "</div>";
+    }).join("") : '<div class="pg-hint">还没有训练记录。</div>';
+    var latest = TR_JOBS[0];
+    $("tr_log").textContent = latest && latest.logTail ? latest.logTail : "（没有日志）";
+    if (!silent) {
+      var need = (r.memory && r.memory.needMb) || 10240; trShow(r.memory && r.memory.freeMb < need ? "wait" : "ok", "可用内存 " + r.memory.freeMb + " MB / " + r.memory.totalMb + " MB" + (r.memory.freeMb < need ? "（不够 " + need + " MB，开训练前先关 Marvis 和引擎）" : "（够开训练）") + "；在线任务 " + TR_JOBS.filter(function (j) { return j.state === "running"; }).length + " 条。");
+    }
+    var running = TR_JOBS.some(function (j) { return j.state === "running"; });
+    if (running && !TR_TIMER) TR_TIMER = setInterval(function () { trRefresh(true); }, 3000);
+    if (!running && TR_TIMER) { clearInterval(TR_TIMER); TR_TIMER = null; }
+  } catch (e) {
+    trShow("err", "读训练状态失败：" + (e && e.message ? e.message : e));
+  }
+}
+async function trCheck() {
+  var ds = $("tr_dataset").value;
+  if (!ds) { trShow("err", "先选数据集。"); return; }
+  trShow("wait", "检查中…");
+  try {
+    var r = await post("/plugins/voice-gsv/train/precheck", { dataset: ds });
+    var lines = (r.checks || []).map(function (c) { return (c.ok ? "✔ " : "✘ ") + c.label + " — " + c.detail; });
+    $("tr_checks").innerHTML = lines.map(esc).join("<br>");
+    trShow(r.ok ? "ok" : "err", r.ok ? ("检查通过：" + r.clips + " 条样本。") : ("检查没过：" + (r.error || "见下面清单")));
+  } catch (e) {
+    trShow("err", "检查失败：" + (e && e.message ? e.message : e));
+  }
+}
+async function trStartRun() {
+  var body = { dataset: $("tr_dataset").value, voice: $("tr_voice").value.trim(), epochs: $("tr_epochs").value, lora_rank: $("tr_rank").value, batch_size: $("tr_batch").value, learning_rate: $("tr_lr").value };
+  if (!body.voice) { trShow("err", "填个新音色名。"); return; }
+  trShow("wait", "在起训练…");
+  try {
+    var r = await post("/plugins/voice-gsv/train/start", body);
+    trShow("ok", "开始了：" + r.job.id + "。训练完自己合并、导出、注册（可能几十分钟）。");
+    trRefresh(true);
+  } catch (e) {
+    trShow("err", "起不来：" + (e && e.message ? e.message : e));
+  }
+}
+async function trStopRun() {
+  var running = TR_JOBS.filter(function (j) { return j.state === "running"; })[0];
+  if (!running) { trShow("err", "没有在跑的。"); return; }
+  try {
+    await post("/plugins/voice-gsv/train/stop", { id: running.id });
+    trShow("ok", "已发停止：" + running.id);
+    trRefresh(true);
+  } catch (e) {
+    trShow("err", "停不下来：" + (e && e.message ? e.message : e));
+  }
+}
+$("tr_refresh").onclick = function () { trRefresh(false); };
+$("tr_check").onclick = trCheck;
+$("tr_start").onclick = trStartRun;
+$("tr_stop").onclick = trStopRun;
+trRefresh(true);
 refresh();
 </script>
 </body></html>`;
