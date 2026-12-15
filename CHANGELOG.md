@@ -1,5 +1,9 @@
 # 变更日志
 
+## 0.7.3
+
+- 合成兜底：合完量最后 20ms 的 RMS，超过 0.012（疑似尾音被裁）就换随机 seed 重合成，最多两次，取收尾最干净那份。`speak` 工具、长文分段、调音台、QQ 群语音四条合成路都接上了
+
 ## 0.7.2
 
 - 原版 WebUI 改用 `pythonw.exe` 启动，不再弹出控制台窗口（Windows Terminal 标签页）；找不到 pythonw 时才退回 python.exe。日志仍写 `data/train/logs/webui.log`。
