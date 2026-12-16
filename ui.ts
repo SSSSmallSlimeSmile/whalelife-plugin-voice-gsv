@@ -497,11 +497,11 @@ export function renderPage(cfg: any, status: any = {}, ttsList: any[] = [], abou
 </div>
 
 <div class="pg-pair">
-  <div class="pg-item"><div class="pg-row"><label class="pg-label" for="new_voice">音色名</label><input type="text" id="new_voice" placeholder="比如 furina"></div></div>
+  <div class="pg-item"><div class="pg-row"><label class="pg-label" for="new_voice">音色名</label><input type="text" id="new_voice" placeholder="比如 小满"></div></div>
   <div class="pg-item"><div class="pg-row"><label class="pg-label" for="new_ref">参考音频</label><input type="text" id="new_ref" placeholder="D:\\voice\\refs\\voice.wav"></div></div>
 </div>
 
-<div class="pg-item"><div class="pg-row"><label class="pg-label" for="new_tone">语气（可选）</label><input type="text" id="new_tone" placeholder="比如 温柔 / 慵懒 / 清冷" maxlength="16"><p class="pg-hint">同一个声音可以有多种语气：每种语气配自己那段带那种口气的参考音，名字和语气一起构成一个音色条目。留空就是没有语气的底色。念的时候 voice 写「名字@语气」来挑，比如 furina@温柔。</p></div></div>
+<div class="pg-item"><div class="pg-row"><label class="pg-label" for="new_tone">语气（可选）</label><input type="text" id="new_tone" placeholder="比如 温柔 / 慵懒 / 清冷" maxlength="16"><p class="pg-hint">同一个声音可以有多种语气：每种语气配自己那段带那种口气的参考音，名字和语气一起构成一个音色条目。留空就是没有语气的底色。念的时候 voice 写「名字@语气」来挑，比如 小满@温柔。</p></div></div>
 
 <div class="pg-pair">
   <div class="pg-item"><div class="pg-row"><label class="pg-label" for="new_text">这段音频说的是什么</label><input type="text" id="new_text"><p class="pg-hint">要跟音频逐字对应，写错音色会飘。</p></div></div>
@@ -525,7 +525,7 @@ export function renderPage(cfg: any, status: any = {}, ttsList: any[] = [], abou
     <option value="manual"${toneModeNow === "manual" ? " selected" : ""}>手动 · 调用方写「名字@语气」自己选（默认）</option>
     <option value="model"${toneModeNow === "model" ? " selected" : ""}>自动 · 让对话模型按要念的文字挑一个语气</option>
   </select>
-  <p class="pg-hint">优先级：<b>调用方明确写「名字@语气」＞ 选 auto 时的对话模型挑 ＞ auto 随机；选「本色 · 不带语气」就一律本色</b>。<br>「手动」：写 <code>furina@撒娇</code> 就用撒娇；写 <code>@auto</code> 从该音色已有语气里随机抽一条；只写音色名就是本色（不随机、不调模型）。<br>「自动」：只有选了 auto 才交给下面的对话模型挑；模型答「无」= 本色，挑不出或调用失败就随机抽一条。选本色仍然一律本色。</p>
+  <p class="pg-hint">优先级：<b>调用方明确写「名字@语气」＞ 选 auto 时的对话模型挑 ＞ auto 随机；选「本色 · 不带语气」就一律本色</b>。<br>「手动」：写 <code>小满@撒娇</code> 就用撒娇；写 <code>@auto</code> 从该音色已有语气里随机抽一条；只写音色名就是本色（不随机、不调模型）。<br>「自动」：只有选了 auto 才交给下面的对话模型挑；模型答「无」= 本色，挑不出或调用失败就随机抽一条。选本色仍然一律本色。</p>
 </div></div>
 
 <div class="pg-item"><div class="pg-row">
@@ -543,7 +543,7 @@ export function renderPage(cfg: any, status: any = {}, ttsList: any[] = [], abou
 <div class="pg-item"><div class="pg-row">
   <p class="pg-sub">各音色已存的语气</p>
   <div class="pg-hint">${toneSummary}</div>
-  <p class="pg-hint">要加新语气：到「音色」页填「音色名 + 语气 + 参考音频」存成音色。念的时候也可以手动指定：<code>furina@撒娇</code>。</p>
+  <p class="pg-hint">要加新语气：到「音色」页填「音色名 + 语气 + 参考音频」存成音色。念的时候也可以手动指定：<code>小满@撒娇</code>。</p>
 </div></div>
 </section>
 
@@ -613,7 +613,7 @@ export function renderPage(cfg: any, status: any = {}, ttsList: any[] = [], abou
 </div>
 
 <div class="pg-pair">
-  <div class="pg-item"><div class="pg-row"><label class="pg-label" for="tr_epochs">训练轮数 epochs</label><input type="number" id="tr_epochs" step="1" min="1" max="100" value="4"><p class="pg-hint">furina 之前用 4 轮。越大越慢，也更容易过拟合。</p></div></div>
+  <div class="pg-item"><div class="pg-row"><label class="pg-label" for="tr_epochs">训练轮数 epochs</label><input type="number" id="tr_epochs" step="1" min="1" max="100" value="4"><p class="pg-hint">一般 4 轮够用。越大越慢，也更容易过拟合。</p></div></div>
   <div class="pg-item"><div class="pg-row"><label class="pg-label" for="tr_rank">LoRA 秩 lora_rank</label><input type="number" id="tr_rank" step="1" min="4" max="128" value="32"><p class="pg-hint">之前用过 32 和 64。</p></div></div>
 </div>
 
