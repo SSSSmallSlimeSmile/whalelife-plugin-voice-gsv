@@ -710,14 +710,85 @@ function webuiEnv(): Record<string, string> {
   return e as Record<string, string>;
 }
 
-/** 起成功后记下「端口上那个监听进程」的 pid 和创建时间（venv 的 python 会再拉一个子进程，端口上的不是 child.pid）。 */
-async function rememberWebuiOwner(fallbackPid?: number) {
+/** pid → 父 pid 全表，用来确认「端口上的监听者是不是这次启动的进程或它的子进程」。 */
+function processParents(): Promise<Map<number, number>> {
+  return new Promise((resolve) => {
+    const cmd = '[Console]::OutputEncoding=[Text.Encoding]::UTF8; Get-CimInstance Win32_Process | ForEach-Object { "$($_.ProcessId) $($_.ParentProcessId)" }';
+    execFile("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", cmd], { windowsHide: true, timeout: 10_000, maxBuffer: 4 * 1024 * 1024 }, (err, stdout) => {
+      const map = new Map<number, number>();
+      if (!err && stdout) {
+        for (const line of String(stdout).split(/\r?\n/)) {
+          const m = line.trim().match(/^(\d+)\s+(\d+)$/);
+          if (m) map.set(Number(m[1]), Number(m[2]));
+        }
+      }
+      resolve(map);
+    });
+  });
+}
+
+/** candidate 是不是 ancestor 的子孙（沿父 pid 往上追）。 */
+function isDescendant(map: Map<number, number>, candidate: number, ancestor: number): boolean {
+  let cur = candidate;
+  for (let i = 0; i < 16 && cur > 0; i++) {
+    if (cur === ancestor) return true;
+    const p = map.get(cur) ?? 0;
+    if (!p || p === cur) return false;
+    cur = p;
+  }
+  return false;
+}
+
+/** 起成功后记下「本实例起的那个监听进程」的 pid 和创建时间。
+ *  venv 的 python 会再拉一个子进程，端口上的不是 child.pid —— 所以先确认端口上的 pid
+ *  是 child 自己或它的子进程；不是（别的实例抢先绑了端口）就不记，留给 webuiStop 拒。 */
+async function rememberWebuiOwner(childPid?: number): Promise<{ ok: boolean; kind: "ok" | "noport" | "notmine" | "error"; pid?: number; why?: string }> {
   try {
-    const onPort = (await pidOnPort(WEBUI_PORT))[0] ?? fallbackPid ?? 0;
-    if (!onPort) return;
+    const onPort = (await pidOnPort(WEBUI_PORT))[0] ?? 0;
+    if (!onPort) return { ok: false, kind: "noport", why: "端口上没找到监听进程" };
+    let mine = false;
+    if (childPid && onPort === childPid) mine = true;
+    else if (childPid) mine = isDescendant(await processParents(), onPort, childPid);
+    if (!mine) {
+      return { ok: false, kind: "notmine", why: "端口 " + WEBUI_PORT + " 上的监听进程 PID " + onPort + " 不是这次启动的进程（PID " + (childPid || "?") + "）或它的子进程——可能是另一个实例起的" };
+    }
     const info = await processInfo(onPort);
-    await writeWebuiOwner(onPort, info?.created || Date.now());
-  } catch { /* 记不下就认不稳，不影响已起来了 */ }
+    if (!info?.created) return { ok: false, kind: "error", why: "查不到监听进程 PID " + onPort + " 的创建时间" };
+    await writeWebuiOwner(onPort, info.created);
+    return { ok: true, kind: "ok", pid: onPort };
+  } catch (error: any) {
+    return { ok: false, kind: "error", why: String(error?.message ?? error) };
+  }
+}
+
+/** 6 秒里没通就返回了：后台再等最多两分钟，端口一起来就确认监听者是不是这次起的（是就记 owner）。 */
+function watchWebuiOwnerAfterStart(child: any) {
+  const childPid = Number(child?.pid) || 0;
+  const started = Date.now();
+  const tick = async () => {
+    if (Date.now() - started > 120_000) return;
+    if (child?.exitCode !== null && child?.exitCode !== undefined) return;
+    if (await tcpOpen(WEBUI_PORT, "127.0.0.1", 300)) {
+      const own = await rememberWebuiOwner(childPid);
+      if (!own.ok && own.kind === "notmine") await notMineWebui(child, own.why ?? "");
+      return;
+    }
+    setTimeout(() => { void tick(); }, 3000);
+  };
+  setTimeout(() => { void tick(); }, 3000);
+}
+
+/** 端口通了但不是本实例起的 WebUI：把自己起的那个进程收掉，如实说没生效。 */
+async function notMineWebui(child: any, why: string) {
+  const cpid = Number(child?.pid) || 0;
+  if (cpid > 0 && child?.exitCode === null) {
+    await new Promise<void>((resolve) => {
+      execFile("taskkill", ["/PID", String(cpid), "/T", "/F"], { windowsHide: true }, () => resolve());
+    });
+  }
+  if (webuiChild === child) webuiChild = null;
+  lastWebuiError = "端口 " + WEBUI_PORT + " 上已经是另一个实例的 WebUI：" + why;
+  return { ok: false, error: lastWebuiError, why };
 }
 
 /** 起原版 WebUI（detached：宿主重启/重载后它还在）。已起或正在起就如实说。 */
@@ -772,9 +843,10 @@ export async function webuiStart() {
   const deadline = Date.now() + 6000;
   while (Date.now() < deadline) {
     if (await tcpOpen(WEBUI_PORT, "127.0.0.1", 400)) {
+      const own = await rememberWebuiOwner(child.pid ?? undefined);
+      if (!own.ok && own.kind === "notmine") return notMineWebui(child, own.why ?? "");
       lastWebuiError = "";
-      await rememberWebuiOwner(child.pid ?? undefined);
-      return { ok: true, started: true, ready: true, pid: child.pid ?? null, logFile, gradioPatch, patchNote };
+      return { ok: true, started: true, ready: true, pid: child.pid ?? null, logFile, gradioPatch, patchNote, ownerNote: own.ok ? undefined : own.why };
     }
     if (exitState.value) break;
     await sleep(500);
@@ -785,8 +857,11 @@ export async function webuiStart() {
     lastWebuiError = `WebUI 进程起来就退了${why}。日志：${logFile}${tail ? "\n" + tail : ""}`;
     return { ok: false, error: lastWebuiError, logFile, gradioPatch, patchNote };
   }
-  await rememberWebuiOwner(child.pid ?? undefined);
-  return { ok: true, started: true, pid: child.pid ?? null, logFile, gradioPatch, patchNote };
+  // 6 秒没通只是「还没起来」，不算别人的 —— 只有真的确认端口上是别人起的才拒。
+  const own2 = await rememberWebuiOwner(child.pid ?? undefined);
+  if (!own2.ok && own2.kind === "notmine") return notMineWebui(child, own2.why ?? "");
+  if (!own2.ok) watchWebuiOwnerAfterStart(child);
+  return { ok: true, started: true, pid: child.pid ?? null, logFile, gradioPatch, patchNote, ownerNote: own2.ok ? undefined : own2.why };
 }
 
 /** 停原版 WebUI：只停本实例起的那个 —— 内存里的 child，或 owner 记录里的 pid 且创建时间对得上。
@@ -813,7 +888,7 @@ export async function webuiStop(port: number = WEBUI_PORT) {
       refused.push({ pid, name: `${info.name} ${info.commandLine}`.trim().slice(0, 160) });
       continue;
     }
-    if (!owner?.at || !info.created || Math.abs(info.created - owner.at) > 5000) {
+    if (!owner?.at || !info.created || info.created !== owner.at) {
       refused.push({ pid, name: "创建时间和记录对不上（PID 可能已被复用）" });
       continue;
     }
