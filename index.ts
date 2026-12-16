@@ -2808,6 +2808,23 @@ export async function apply(ctx: Context) {
     }
   });
 
+  // 给别的插件用：按当前 tone_mode 决定这一句用哪个 voice 键（可能带 @语气）。
+  // 和网页念共用上面那套 resolveTone —— 两条路选的语气才一样。manual 模式原样返回，model 模式让对话模型挑。勘 2026-12-16
+  ctx.provide?.("voice.tone", {
+    apiVersion: "1.0.0",
+    pick: async (text: string, voiceName?: string): Promise<string> => {
+      const now = (await reload().catch(() => null)) ?? cfg;
+      const asked = String(voiceName ?? "").trim() || String(now.voice_name ?? "").trim();
+      try {
+        const picked = await resolveTone(now, String(text ?? ""), String(voiceName ?? "").trim() || undefined);
+        return picked ? String(picked) : asked;
+      } catch (error: any) {
+        ctx.logger?.warn?.(`嗓子：给调用方挑语气失败，按要求原样返回（${error?.message ?? error}）`);
+        return asked;
+      }
+    },
+  });
+
   if (initial) ctx.logger?.info?.(
     `嗓子就绪（引擎 ${engineIsLocal() ? "本地 " + cfg.url : "云端 " + cfg.cloud_voice}，自动念 ${cfg.auto_read ? (cfg.auto_scope === "all" ? "全部" : cfg.auto_scope === "lead" ? "只念开头" : "只 F9") : "关"}）`,
   );
