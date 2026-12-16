@@ -1233,9 +1233,10 @@ export async function apply(ctx: Context) {
     return tone ? `${name}@${tone}` : name;
   }
 
-  /** 在音色库里按键找：先精确认键；没带「@」时按名字找（优先没语气的，其次第一条有语气的）。 */
+  /** 在音色库里按键找：先精确认键；没带「@」时按名字找（优先没语气的，其次第一条有语气的）。
+   *  「名字@auto」= 不锁定语气（每次由调用方挑），按名字找、回落本色。 */
   function findVoice(list: any[], want: string): any {
-    const key = String(want || "").trim();
+    const key = String(want || "").trim().replace(/@auto$/i, "");
     if (!key) return undefined;
     const usable = (Array.isArray(list) ? list : []).filter((one) => one && String(one.ref_audio || ""));
     const exact = usable.find((one) => voiceKey(one) === key);
@@ -1939,6 +1940,14 @@ export async function apply(ctx: Context) {
   }
 
   // ── 工具 ──────────────────────────────────────────────
+  // speak 的 voice 描述里把当前可选的「名字@语气」列出来，调用方挑语气时才知道有哪些。
+  let voiceHint = "";
+  try {
+    const hv = (await reload()).voices as any[];
+    const bases = Array.from(new Set(hv.map((x) => String(x?.name || "")).filter(Boolean)));
+    const tones = hv.filter((x) => String(x?.tone || "").trim()).map((x) => `${x.name}@${x.tone}`);
+    voiceHint = `不带语气：${bases.join("、")}${tones.length ? "；带语气：" + tones.join("、") : ""}`;
+  } catch {}
   ctx.tools.register({
     name: "speak",
     description:
@@ -1949,7 +1958,7 @@ export async function apply(ctx: Context) {
         text: { type: "string", description: "要念的话，200 字以内" },
         play: { type: "boolean", description: "是否立即播放，默认 true" },
         speed: { type: "number", description: "语速倍率，默认按配置" },
-        voice: { type: "string", description: "音色名（设置页里那套参考音的名字）。带语气时写「名字@语气」，比如 furina@温柔。不填就用当前音色" },
+        voice: { type: "string", description: `音色名（设置页里那套参考音的名字）。带语气时写「名字@语气」。不填就用当前音色；配置里音色设为 auto 时，每次调用在这里挑语气。当前可选 —— ${voiceHint}` },
       },
       required: ["text"],
     },
