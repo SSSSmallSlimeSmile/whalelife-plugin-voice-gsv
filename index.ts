@@ -8,7 +8,7 @@
 import type { Context } from "../../core/context.ts";
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { mkdir, writeFile, open, readdir, stat, rename, lstat, realpath, unlink } from "node:fs/promises";
 import { createConnection } from "node:net";
 import { request } from "node:http";
@@ -87,25 +87,48 @@ const DEFAULTS = {
 type GsvConfig = typeof DEFAULTS.gsv;
 type Config = Omit<typeof DEFAULTS, "gsv"> & { gsv: GsvConfig };
 
-// 只清插件自己生成的音频。saveWav 的命名是 13 位时间戳 '-' 4 位 base36 随机 + .wav。
-// 光靠文件名长得像不算数——共享目录里用户自己的备份也可能叫 1700000000000-ab12.wav。
-// 归属确认两条，认不出的一律保留：
-//   1) saveWav 写完时记进 data/owned.json 的；
-//   2) 早期版本没登记的：命名严格是「13 位时间戳-4 位小写字母数字」且 mtime 与名字里的时间戳相差 ≤2 分钟
-//      （saveWav 是命名后立刻写盘，旧产物仍按这个兜住）。
+// 只清本实例自己生成、且没被动过的音频。saveWav 的命名是 13 位时间戳 '-' 4 位 base36 随机 + .wav。
+// 归属靠登记表 data/owned.json：saveWav 写完记一条 { name, size, mtime, ino }。清理只动
+// 「登记过」且「现在这份文件和登记时一模一样」的文件 ——
+//   * 没登记的：可能是用户放的，也可能是另一个实例（共用同一个输出目录）生成的 —— 认不出归属就不碰；
+//   * 登记过但对不上的（ino / size / mtime 变了）：同名文件被替换过，不碰。
+// 旧文件（0.7.1 之前登记表里只存了名字的）：mtime 与文件名里那串时间戳对得上才升级成带指纹的条目，否则不认。
 // 用户放进输出目录的参考音、别的 WAV 一律不碰；ref_audio / voices[].ref_audio 即使认得出也排除。
 // 路径或保留策略无效时整轮跳过。
 const OWN_WAV = /^\d{13}-[0-9a-z]{4}\.wav$/i;
 const OWNED_FILE = join(HERE, "data", "owned.json");
-type OwnedMap = Record<string, string[]>;
+type OwnedEntry = { name: string; size: number; mtime: number; ino: number };
+type OwnedMap = Record<string, OwnedEntry[]>;
 let ownedCache: OwnedMap | null = null;
 
 function loadOwned(): OwnedMap {
   if (!ownedCache) {
-    try {
-      const raw = JSON.parse(readFileSync(OWNED_FILE, "utf8"));
-      ownedCache = raw && typeof raw === "object" ? (raw as OwnedMap) : {};
-    } catch { ownedCache = {}; }
+    let raw: any = {};
+    try { raw = JSON.parse(readFileSync(OWNED_FILE, "utf8")); } catch { raw = {}; }
+    const map: OwnedMap = {};
+    if (raw && typeof raw === "object") {
+      for (const [dir, list] of Object.entries<any>(raw)) {
+        if (!Array.isArray(list)) continue;
+        const entries: OwnedEntry[] = [];
+        for (const one of list) {
+          if (one && typeof one === "object" && typeof one.name === "string") {
+            entries.push({ name: String(one.name), size: Number(one.size) || 0, mtime: Number(one.mtime) || 0, ino: Number(one.ino) || 0 });
+          } else if (typeof one === "string") {
+            // 旧格式（只有名字）：mtime 跟文件名里那串时间戳对得上才认作当时写下的原物，顺便补上指纹
+            if (!OWN_WAV.test(one)) continue;
+            try {
+              const st = statSync(join(dir, one));
+              const ts = Number(one.slice(0, 13));
+              if (Number.isFinite(ts) && Math.abs(st.mtimeMs - ts) <= 120_000) {
+                entries.push({ name: one, size: st.size, mtime: Math.round(st.mtimeMs), ino: st.ino });
+              }
+            } catch { /* 文件已经不在了 */ }
+          }
+        }
+        map[dir] = entries;
+      }
+    }
+    ownedCache = map;
   }
   return ownedCache;
 }
@@ -115,28 +138,29 @@ async function saveOwned() {
     await writeFile(OWNED_FILE, JSON.stringify(ownedCache ?? {}));
   } catch { /* 清单写不进去只影响下次归属判断，不影响合成 */ }
 }
-function ownedListFor(dir: string): string[] {
+function ownedEntriesFor(dir: string): OwnedEntry[] {
   const map = loadOwned();
-  const list = map[resolve(dir)];
-  return Array.isArray(list) ? list : [];
+  return Array.isArray(map[resolve(dir)]) ? map[resolve(dir)] : [];
 }
-/** 这个文件能不能确认是嗓子生成的。 */
-function isOwnWav(name: string, mtimeMs: number, listed: Set<string>): boolean {
-  if (listed.has(name)) return true;
-  if (!OWN_WAV.test(name)) return false;
-  const ts = Number(name.slice(0, 13));
-  return Number.isFinite(ts) && Math.abs(mtimeMs - ts) <= 120_000;
+/** 这个文件是不是「本实例登记过、且没被动过」的原物。 */
+function isOwnFile(entry: OwnedEntry, info: { size: number; mtimeMs: number; ino: number }): boolean {
+  return entry.ino === info.ino && entry.size === info.size && entry.mtime === Math.round(info.mtimeMs);
 }
-/** saveWav 写完顺手登记一笔，以后清理才认得出是自家产物。 */
+/** saveWav 写完顺手登记一笔（带文件指纹），以后清理才认得出是自家产物、且没被动过。 */
 export async function noteOwned(dir: string, name: string) {
+  let info: any;
+  try { info = await stat(join(dir, name)); } catch { return; }
   const map = loadOwned();
   const key = resolve(dir);
   const list = Array.isArray(map[key]) ? map[key] : (map[key] = []);
-  if (!list.includes(name)) {
-    list.push(name);
+  const entry: OwnedEntry = { name, size: info.size, mtime: Math.round(info.mtimeMs), ino: info.ino };
+  const at = list.findIndex((one) => one.name === name);
+  if (at >= 0) list[at] = entry;
+  else {
+    list.push(entry);
     if (list.length > 2000) list.splice(0, list.length - 2000);
-    await saveOwned();
   }
+  await saveOwned();
 }
 /** 清掉之后从清单里划掉。 */
 async function forgetOwned(dir: string, names: string[]) {
@@ -146,7 +170,7 @@ async function forgetOwned(dir: string, names: string[]) {
   const list = map[key];
   if (!Array.isArray(list)) return;
   const gone = new Set(names);
-  map[key] = list.filter((one) => !gone.has(one));
+  map[key] = list.filter((one) => !gone.has(one.name));
   await saveOwned();
 }
 
@@ -175,7 +199,7 @@ export async function cleanOutput(settings: Partial<Config>, signal: AbortSignal
   const voiceList: any[] = Array.isArray((settings as any).voices) ? (settings as any).voices : [];
   for (const one of voiceList) keepRef(one?.ref_audio);
   const isKept = (path: string) => keep.some((one) => samePath(one, path));
-  const listed = new Set(ownedListFor(root));
+  const ownedByName = new Map(ownedEntriesFor(root).map((one) => [one.name, one] as const));
   for (const entry of await readdir(root, { withFileTypes: true })) {
     if (signal.aborted) return 0;
     if (!entry.isFile()) continue;
@@ -184,7 +208,8 @@ export async function cleanOutput(settings: Partial<Config>, signal: AbortSignal
     try {
       const info = await lstat(path);
       if (!info.isFile()) continue;
-      if (!isOwnWav(entry.name, info.mtimeMs, listed)) continue; // 认不出归属的：留着
+      const ownedEntry = ownedByName.get(entry.name);
+      if (!ownedEntry || !isOwnFile(ownedEntry, info)) continue; // 没登记 / 登记过但被动过：不碰
       files.push({ path, mtime: info.mtimeMs, ino: info.ino });
     } catch (error: any) {
       warn(`输出文件检查失败：${entry.name}（${error.message}）`);
@@ -217,7 +242,6 @@ export async function cleanOutput(settings: Partial<Config>, signal: AbortSignal
   await forgetOwned(root, removedNames);
   return removed;
 }
-
 const safe = <A, S>(fn: (args: A, session: S) => Promise<unknown> | unknown) =>
   async (args: A, session: S) => {
     try {

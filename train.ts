@@ -8,7 +8,7 @@
  */
 import { spawn, execFile } from "node:child_process";
 import { existsSync, readFileSync, openSync, closeSync } from "node:fs";
-import { mkdir, readdir, readFile, writeFile, rename, stat, appendFile, open } from "node:fs/promises";
+import { mkdir, readdir, readFile, writeFile, rename, stat, appendFile, open, unlink } from "node:fs/promises";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { freemem, totalmem } from "node:os";
@@ -646,6 +646,23 @@ export async function ensureGradioPatch(): Promise<{ ok: boolean; patched: boole
 let webuiChild: ReturnType<typeof spawn> | null = null;
 /** 上次起 WebUI 失败的原因（进程一起来就退等）。overview 带给页面显示。 */
 let lastWebuiError = "";
+/** 本实例起的那个 WebUI 的归属记录 { pid, at }：reload 后内存里的 child 没了，靠它对上「是不是我起的」。 */
+const WEBUI_OWNER_FILE = join(DATA, "webui.owner.json");
+function readWebuiOwner(): { pid: number; at: number } | null {
+  try {
+    const j = JSON.parse(readFileSync(WEBUI_OWNER_FILE, "utf8"));
+    const pid = Number(j?.pid) || 0;
+    return pid > 0 ? { pid, at: Number(j?.at) || 0 } : null;
+  } catch {
+    return null;
+  }
+}
+async function writeWebuiOwner(pid: number, at: number) {
+  try { await mkdir(DATA, { recursive: true }); await writeFile(WEBUI_OWNER_FILE, JSON.stringify({ pid, at }), "utf8"); } catch { /* 记不下就认不稳，不影响起 */ }
+}
+async function clearWebuiOwner() {
+  try { await unlink(WEBUI_OWNER_FILE); } catch { /* 已经没有 */ }
+}
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -668,15 +685,19 @@ function pidOnPort(port: number): Promise<number[]> {
 }
 
 /** 进程名 + 命令行，只给 webuiStop 核对身份用。读不到返回 null。 */
-export function processInfo(pid: number): Promise<{ name: string; commandLine: string } | null> {
+export function processInfo(pid: number): Promise<{ name: string; commandLine: string; created: number } | null> {
   return new Promise((resolve) => {
-    const cmd = `[Console]::OutputEncoding=[Text.Encoding]::UTF8; $p = Get-CimInstance Win32_Process -Filter "ProcessId=${pid}"; if ($p) { Write-Output ($p.Name + [char]9 + $p.CommandLine) }`;
+    const cmd = `[Console]::OutputEncoding=[Text.Encoding]::UTF8; $e=[datetime]::new(1970,1,1,0,0,0,[System.DateTimeKind]::Utc); $p = Get-CimInstance Win32_Process -Filter "ProcessId=${pid}"; if ($p) { $c = [int64](($p.CreationDate.ToUniversalTime() - $e).TotalMilliseconds); Write-Output ($p.Name + [char]9 + $p.CommandLine + [char]9 + $c) }`;
     execFile("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", cmd], { windowsHide: true, timeout: 10_000 }, (err, stdout) => {
       if (err || !stdout) return resolve(null);
       const line = String(stdout).replace(/\r?\n$/, "");
       const cut = line.indexOf("\t");
       if (cut < 0) return resolve(null);
-      resolve({ name: line.slice(0, cut).trim(), commandLine: line.slice(cut + 1).trim() });
+      const rest = line.slice(cut + 1);
+      const cut2 = rest.lastIndexOf("\t");
+      const commandLine = cut2 >= 0 ? rest.slice(0, cut2) : rest;
+      const created = cut2 >= 0 ? Number(rest.slice(cut2 + 1)) || 0 : 0;
+      resolve({ name: line.slice(0, cut).trim(), commandLine: commandLine.trim(), created });
     });
   });
 }
@@ -687,6 +708,16 @@ function webuiEnv(): Record<string, string> {
   e.NO_PROXY = "localhost,127.0.0.1,::1";
   e.no_proxy = e.NO_PROXY;
   return e as Record<string, string>;
+}
+
+/** 起成功后记下「端口上那个监听进程」的 pid 和创建时间（venv 的 python 会再拉一个子进程，端口上的不是 child.pid）。 */
+async function rememberWebuiOwner(fallbackPid?: number) {
+  try {
+    const onPort = (await pidOnPort(WEBUI_PORT))[0] ?? fallbackPid ?? 0;
+    if (!onPort) return;
+    const info = await processInfo(onPort);
+    await writeWebuiOwner(onPort, info?.created || Date.now());
+  } catch { /* 记不下就认不稳，不影响已起来了 */ }
 }
 
 /** 起原版 WebUI（detached：宿主重启/重载后它还在）。已起或正在起就如实说。 */
@@ -742,6 +773,7 @@ export async function webuiStart() {
   while (Date.now() < deadline) {
     if (await tcpOpen(WEBUI_PORT, "127.0.0.1", 400)) {
       lastWebuiError = "";
+      await rememberWebuiOwner(child.pid ?? undefined);
       return { ok: true, started: true, ready: true, pid: child.pid ?? null, logFile, gradioPatch, patchNote };
     }
     if (exitState.value) break;
@@ -753,23 +785,39 @@ export async function webuiStart() {
     lastWebuiError = `WebUI 进程起来就退了${why}。日志：${logFile}${tail ? "\n" + tail : ""}`;
     return { ok: false, error: lastWebuiError, logFile, gradioPatch, patchNote };
   }
+  await rememberWebuiOwner(child.pid ?? undefined);
   return { ok: true, started: true, pid: child.pid ?? null, logFile, gradioPatch, patchNote };
 }
 
-/** 停原版 WebUI：按 9874 端口找进程，连进程树一起收。杀的必须是 python + webui.py，别的程序不误杀。 */
+/** 停原版 WebUI：只停本实例起的那个 —— 内存里的 child，或 owner 记录里的 pid 且创建时间对得上。
+ *  端口上要是别的实例起的 WebUI：不碰，只提示。 */
 export async function webuiStop(port: number = WEBUI_PORT) {
+  const owner = readWebuiOwner();
+  // owner 记的是端口上的监听进程（venv 的 python 会再拉一个子进程，端口上的不是 child.pid）。
+  const ownPid = owner?.pid || 0;
   let pids = await pidOnPort(port);
-  const own = (webuiChild as any)?.pid as number | undefined;
-  if (!pids.length && own && pidAlive(own)) pids = [own];
-  if (!pids.length) { webuiChild = null; return { ok: true, stopped: 0, pids: [] as number[] }; }
+  if (!pids.length && ownPid && pidAlive(ownPid)) pids = [ownPid];
+  if (!pids.length) { webuiChild = null; await clearWebuiOwner(); return { ok: true, stopped: 0, pids: [] as number[] }; }
   const kill: number[] = [];
   const refused: { pid: number; name: string }[] = [];
   for (const pid of pids) {
-    if (own && pid === own) { kill.push(pid); continue; }
+    if (!ownPid || pid !== ownPid) {
+      const info = await processInfo(pid);
+      refused.push({ pid, name: info ? `${info.name} ${info.commandLine}`.trim().slice(0, 160) : "查不到进程信息" });
+      continue;
+    }
+    // pid 和 owner 对上了，还要核一次「进程名 + 创建时间」防 PID 被复用。
     const info = await processInfo(pid);
     if (!info) { refused.push({ pid, name: "查不到进程信息" }); continue; }
-    if (/^python/i.test(info.name) && /webui\.py/i.test(info.commandLine)) kill.push(pid);
-    else refused.push({ pid, name: `${info.name} ${info.commandLine}`.trim().slice(0, 160) });
+    if (!/^python/i.test(info.name) || !/webui\.py/i.test(info.commandLine)) {
+      refused.push({ pid, name: `${info.name} ${info.commandLine}`.trim().slice(0, 160) });
+      continue;
+    }
+    if (!owner?.at || !info.created || Math.abs(info.created - owner.at) > 5000) {
+      refused.push({ pid, name: "创建时间和记录对不上（PID 可能已被复用）" });
+      continue;
+    }
+    kill.push(pid);
   }
   for (const pid of kill) {
     await new Promise<void>((resolveKill) => {
@@ -777,14 +825,14 @@ export async function webuiStop(port: number = WEBUI_PORT) {
     });
   }
   webuiChild = null;
-  if (kill.length) lastWebuiError = "";
+  if (kill.length) { lastWebuiError = ""; await clearWebuiOwner(); }
   if (refused.length) {
     return {
       ok: false,
       stopped: kill.length,
       pids: kill,
       refused,
-      error: `端口 ${port} 上有不是原版 WebUI 的进程，没动：` + refused.map((one) => `PID ${one.pid}（${one.name}）`).join("、"),
+      error: `端口 ${port} 上的进程不是这个实例起的原版 WebUI，没动：` + refused.map((one) => `PID ${one.pid}（${one.name}）`).join("、"),
     };
   }
   return { ok: true, stopped: kill.length, pids: kill };

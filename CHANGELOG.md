@@ -1,5 +1,11 @@
 # 变更日志
 
+## 0.7.5
+
+- 输出清理按「本实例登记过、且没被动过」认归属：`data/owned.json` 改存 `{name,size,mtime,ino}` 指纹；登记过但 ino/size/mtime 变了（同名被替换）不删；没登记的（别的实例共用同一个输出目录生成的、或用户自己放的文件）不删。旧格式（只存名字）只在 mtime 与文件名时间戳对得上时升级成带指纹条目
+- WebUI 只停本实例起的那个：起完记 `data/train/webui.owner.json`（pid + 进程创建时间）；停止时端口上的 pid 必须和 owner 对得上、进程是 python + webui.py、创建时间也对得上，否则只提示不杀（别的实例起的 WebUI 不碰）
+- 修 `processInfo` 在 Windows PowerShell 5.1 下取不到进程创建时间的问题（`[datetime]::UnixEpoch` 只有 .NET Core 有，5.1 里是空值）：之前 owner 的时间退成 Date.now()，停止时对不上，点「停止 WebUI」总被拒
+
 ## 0.7.4
 
 - 尾部收尾改成硬要求：合成后量尾部 250ms（10ms 一帧），必须从最后有声帧一路衰减到零、不回升、末帧 < 0.006。不合格就换 seed 重合成，两次仍不干净则在最后一帧到结尾做半余弦强制淡出，长度不变。四个入口都接上（念一句 / 调音台 / QQ 群语音 / 长文分段）
