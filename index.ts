@@ -1302,7 +1302,7 @@ export async function apply(ctx: Context) {
     for (const one of Array.isArray(list) ? list : []) {
       if (String(one?.name || "").trim() !== base) continue;
       const t = String(one?.tone || "").trim();
-      if (t && seen.indexOf(t) < 0) seen.push(t);
+      if (t && t.toLowerCase() !== "auto" && seen.indexOf(t) < 0) seen.push(t);
     }
     return seen;
   }
@@ -1314,9 +1314,13 @@ export async function apply(ctx: Context) {
     try {
       const choices = (ctx.models?.list?.("chat") ?? []).filter((one: any) => one && one.callable !== false);
       const wanted = String(cfg.tone_model || "").trim();
-      const pick = (wanted
+      const matched = wanted
         ? choices.find((one: any) => one.id === wanted || one.model === wanted || one.name === wanted)
-        : undefined) ?? choices[0];
+        : undefined;
+      if (wanted && !matched) {
+        ctx.logger?.warn?.(`嗓子：设置的挑语气模型「${wanted}」不在可用对话模型里，这一句改用第一个可用的（${choices[0]?.id ?? "无"}）`);
+      }
+      const pick = matched ?? choices[0];
       if (!pick) {
         ctx.logger?.warn?.("嗓子：没有可用的对话模型，这一句按随机语气念");
         return null;

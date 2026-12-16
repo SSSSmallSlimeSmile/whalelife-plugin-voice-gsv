@@ -85,8 +85,8 @@ export function sanitize(input: any): { top: Record<string, unknown>; gsv: Recor
     top.voices = list
       .filter((one: any) => one && typeof one === "object")
       .map((one: any) => ({
-        name: text(one.name).slice(0, 40),
-        tone: text(one.tone).replace(/[@\s]/g, "").slice(0, 16),
+        name: text(one.name).replace(/@/g, "").slice(0, 40),
+        tone: (() => { const t = text(one.tone).replace(/[@\s]/g, "").slice(0, 16); return t.toLowerCase() === "auto" ? "" : t; })(),
         ref_audio: text(one.ref_audio),
         prompt_text: text(one.prompt_text),
         prompt_lang: /^[A-Za-z_]{2,12}$/.test(text(one.prompt_lang)) ? text(one.prompt_lang) : "zh",
@@ -773,7 +773,7 @@ function voiceTones(base) {
   VOICES.forEach(function (v) {
     if (String(v && v.name || "") !== base) return;
     const t = String(v && v.tone || "").trim();
-    if (t && out.indexOf(t) < 0) out.push(t);
+    if (t && t.toLowerCase() !== "auto" && out.indexOf(t) < 0) out.push(t);
   });
   return out;
 }
@@ -1042,7 +1042,8 @@ $("save_voice").onclick = async () => {
   const name = $("new_voice").value.trim();
   const ref = $("new_ref").value.trim();
   if (!name || !ref) return show("err", "音色名和参考音频都得填。");
-  const tone = ($("new_tone").value || "").trim().replace(/[@\s]/g, "");
+  let tone = ($("new_tone").value || "").trim().replace(/[@\s]/g, "");
+  if (tone.toLowerCase() === "auto") tone = "";
   const one = { name: name, tone: tone, ref_audio: ref, prompt_text: $("new_text").value, prompt_lang: "zh" };
   const at = VOICES.map(function (v) { return vKey(v); }).indexOf(vKey(one));
   if (at >= 0) VOICES[at] = one; else VOICES.push(one);
