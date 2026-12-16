@@ -76,6 +76,10 @@ export function sanitize(input: any): { top: Record<string, unknown>; gsv: Recor
     const value = text(src.tone_model);
     if (!value || /^[A-Za-z0-9_.:-]{1,80}$/.test(value)) top.tone_model = value;
   }
+  if ("tone_timeout_ms" in src) {
+    const n = numberOnly(src.tone_timeout_ms);
+    if (Number.isFinite(n) && n > 0) top.tone_timeout_ms = Math.min(30000, Math.max(200, Math.round(n)));
+  }
   if ("voices" in src) {
     const list = Array.isArray(src.voices) ? src.voices : [];
     top.voices = list
@@ -405,6 +409,7 @@ export function renderPage(cfg: any, status: any = {}, ttsList: any[] = [], abou
     .join("");
   const toneModeNow = (c as any).tone_mode === "model" ? "model" : "manual";
   const toneModelNow = String((c as any).tone_model || "").trim();
+  const toneTimeoutNow = (() => { const n = Number((c as any).tone_timeout_ms); return Number.isFinite(n) && n > 0 ? Math.round(n) : 2500; })();
   const chatChoices: any[] = Array.isArray(chatList) ? chatList.filter((one: any) => one && one.callable !== false) : [];
   const toneModelOpts = ['<option value="">（用宿主第一个可用的对话模型）</option>']
     .concat(chatChoices.map((one: any) => {
@@ -527,6 +532,12 @@ export function renderPage(cfg: any, status: any = {}, ttsList: any[] = [], abou
   <label class="pg-label" for="tone_model">挑语气的对话模型</label>
   <select id="tone_model">${toneModelOpts}</select>
   <p class="pg-hint">只在「语气由谁选 = 自动」时用到。默认用宿主第一个可用的对话模型。改动要保存。</p>
+</div></div>
+
+<div class="pg-item"><div class="pg-row">
+  <label class="pg-label" for="tone_timeout_ms">挑语气最多等多久（毫秒）</label>
+  <input type="number" id="tone_timeout_ms" min="200" max="30000" step="100" value="${toneTimeoutNow}">
+  <p class="pg-hint">默认 2500（2.5 秒）。模型在这段时间里没给答复，就当它没给出决定（选 auto 时会落到随机）。</p>
 </div></div>
 
 <div class="pg-item"><div class="pg-row">
@@ -1212,6 +1223,7 @@ async function saveAll() {
       voice_name: $("voice_name").value,
       tone_mode: $("tone_mode").value,
       tone_model: $("tone_model").value,
+      tone_timeout_ms: $("tone_timeout_ms").value,
       voices: VOICES,
       webui_stop_on_exit: $("webui_stop_on_exit").checked,
     voice: $("voice").value,

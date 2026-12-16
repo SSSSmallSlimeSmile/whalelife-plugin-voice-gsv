@@ -42,6 +42,8 @@ const DEFAULTS = {
   tone_mode: "manual",
   /** 挑语气用的对话模型 id；空 = 用宿主第一个可用的对话模型。 */
   tone_model: "",
+  /** 让对话模型挑语气最多等多久（毫秒）；超时就当它没给出决定。 */
+  tone_timeout_ms: 2500,
   sync_default_refer: true,
   voices: [] as { name: string; ref_audio: string; prompt_text?: string; prompt_lang?: string }[],
   sample_steps: 4,
@@ -1288,6 +1290,8 @@ export async function apply(ctx: Context) {
    *  - 该音色一条语气都没存过 → 本色（没得挑）。
    *  2026-12-16：改为「本色就本色，只有 auto 才回退到随机」。 */
   const toneCache = new Map<string, string>();
+  /** 每个音色上一次用的语气：随机时先避开它，别连着几轮同一个调。 */
+  const lastTonePick = new Map<string, string>();
   function splitVoiceWant(name: string): { base: string; tone: string } {
     const s = String(name || "").trim();
     const at = s.indexOf("@");
@@ -1318,7 +1322,11 @@ export async function apply(ctx: Context) {
         return null;
       }
       const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 8000);
+      const rawTimeout = Number(cfg.tone_timeout_ms);
+      const toneTimeout = Number.isFinite(rawTimeout) && rawTimeout > 0
+        ? Math.min(30000, Math.max(200, Math.round(rawTimeout)))
+        : 2500;
+      const timer = setTimeout(() => controller.abort(), toneTimeout);
       let reply: any;
       try {
         reply = await ctx.llm.chat({
@@ -1356,7 +1364,10 @@ export async function apply(ctx: Context) {
     const parts = splitVoiceWant(effective);
     const isAuto = parts.tone.toLowerCase() === "auto";
     // ① 明确写了一个语气（不是 auto）→ 照它来
-    if (parts.tone && !isAuto) return effective || voiceName;
+    if (parts.tone && !isAuto) {
+      if (parts.base) lastTonePick.set(parts.base, parts.tone);
+      return effective || voiceName;
+    }
     if (!parts.base) return voiceName;
     // ② 选的是「本色 · 不带语气」→ 就本色；模型不插手，也不随机
     if (!isAuto) return voiceName;
@@ -1366,11 +1377,16 @@ export async function apply(ctx: Context) {
     // ③ auto + tone_mode = model：先让对话模型挑；挑到就用，模型答「无」= 本色
     if (cfg.tone_mode === "model") {
       const picked = await pickToneByModel(cfg, parts.base, tones, text);
-      if (picked) return `${parts.base}@${picked}`;
+      if (picked) { lastTonePick.set(parts.base, picked); return `${parts.base}@${picked}`; }
       if (picked === "") return voiceName;
     }
-    // ④ 剩下的（manual 的 @auto，或 model 没给出决定）→ 随机抽一条该音色的语气
-    return `${parts.base}@${tones[Math.floor(Math.random() * tones.length)]}`;
+    // ④ 剩下的（manual 的 @auto，或 model 没给出决定）→ 随机抽一条该音色的语气。
+    // 先避开上一次用过的（语气多于一种时），别连着几轮念同一个调。
+    const lastPick = lastTonePick.get(parts.base);
+    const pool = tones.length > 1 && lastPick ? tones.filter((t) => t !== lastPick) : tones;
+    const chosen = pool[Math.floor(Math.random() * pool.length)] || tones[0];
+    lastTonePick.set(parts.base, chosen);
+    return `${parts.base}@${chosen}`;
   }
 
   /**
