@@ -2357,6 +2357,8 @@ export async function apply(ctx: Context) {
       const body = await readBody(req);
       const text = String(body?.text ?? "").trim();
       if (!text) return replyJson(res, 400, { ok: false, error: "没有要念的文字" });
+      // 可选的 voice：调用方指定「名字」或「名字@语气」；空 = 跟配置走（本色）。
+      const voiceWant = String(body?.voice ?? "").trim() || undefined;
       await reload();
       if (busy || queue.length) {
         if (cfg.interrupt_reading) {
@@ -2369,7 +2371,7 @@ export async function apply(ctx: Context) {
           if (busy) {
             // 旧的合成请求还没回来，收手要几百毫秒到几秒。等不到就交给队列，
             // 别让这一句凭空消失——它已经被掐掉一次了，不该再吃掉第二条。
-            enqueuePending(text);
+            enqueuePending(text, undefined, voiceWant);
             return replyJson(res, 200, { ok: true, queued: true, text: "上一段还在收尾，这一句排在它后面接着念。" });
           }
         } else {
@@ -2380,7 +2382,7 @@ export async function apply(ctx: Context) {
       busy = true;
       try {
         ctx.logger?.info?.("念话请求", { status: "start", chars: text.length, preview: text.slice(0, 40) });
-        const r = await speakText(text);
+        const r = await speakText(text, undefined, voiceWant);
         ctx.logger?.info?.("念话请求", { status: "ok", chars: r.chars, segments: r.segments, ms: r.ms });
         return replyJson(res, 200, r);
       } finally {
