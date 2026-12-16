@@ -71,6 +71,11 @@ export function sanitize(input: any): { top: Record<string, unknown>; gsv: Recor
     const value = text(src.voice_name);
     if (!value || /^[^\s]{1,40}$/.test(value)) top.voice_name = value;
   }
+  if ("tone_mode" in src) top.tone_mode = text(src.tone_mode) === "model" ? "model" : "manual";
+  if ("tone_model" in src) {
+    const value = text(src.tone_model);
+    if (!value || /^[A-Za-z0-9_.:-]{1,80}$/.test(value)) top.tone_model = value;
+  }
   if ("voices" in src) {
     const list = Array.isArray(src.voices) ? src.voices : [];
     top.voices = list
@@ -342,7 +347,7 @@ export function mdToHtml(md: string): string {
   return out.join("\n");
 }
 
-export function renderPage(cfg: any, status: any = {}, ttsList: any[] = [], aboutHtml: string = ""): string {
+export function renderPage(cfg: any, status: any = {}, ttsList: any[] = [], aboutHtml: string = "", chatList: any[] = []): string {
   const c = cfg ?? {};
   const g = c.gsv ?? {};
   const esc = (value: any) =>
@@ -387,17 +392,36 @@ export function renderPage(cfg: any, status: any = {}, ttsList: any[] = [], abou
   const voiceBaseOpts = ['<option value="">（不用库，用下面手填的）</option>']
     .concat(vBases.map((b) => `<option value="${esc(b)}"${b === voiceBaseNow ? " selected" : ""}>${esc(b)}</option>`))
     .join("");
-  const voiceToneOpts = ['<option value="">（本色，不带语气）</option>', `<option value="auto"${voiceToneNow === "auto" ? " selected" : ""}>auto（不固定，每次由勘挑）</option>`]
+  const voiceToneOpts = ['<option value="">（本色，不带语气）</option>', `<option value="auto"${voiceToneNow === "auto" ? " selected" : ""}>auto（不固定，每次由调用方挑）</option>`]
     .concat((vTones[voiceBaseNow] || []).map((t) => `<option value="${esc(t)}"${t === voiceToneNow ? " selected" : ""}>${esc(t)}</option>`))
     .join("");
   const tuneBaseOpts = ['<option value="">（当前配置的音色）</option>']
     .concat(vBases.map((b) => `<option value="${esc(b)}">${esc(b)}</option>`))
     .join("");
-  const tuneToneOpts = '<option value="">（本色，不带语气）</option><option value="auto">auto（不固定，每次由勘挑）</option>';
+  const tuneToneOpts = '<option value="">（本色，不带语气）</option><option value="auto">auto（不固定，每次由调用方挑）</option>';
   const tuneLangNow = String(c.text_lang || "auto");
   const tuneLangOpts = ["auto", "zh", "en", "ja", "ko", "yue"]
     .map((v) => `<option value="${v}"${v === tuneLangNow ? " selected" : ""}>${v}</option>`)
     .join("");
+  const toneModeNow = (c as any).tone_mode === "model" ? "model" : "manual";
+  const toneModelNow = String((c as any).tone_model || "").trim();
+  const chatChoices: any[] = Array.isArray(chatList) ? chatList.filter((one: any) => one && one.callable !== false) : [];
+  const toneModelOpts = ['<option value="">（用宿主第一个可用的对话模型）</option>']
+    .concat(chatChoices.map((one: any) => {
+      const id = String(one?.id ?? "");
+      const name = String(one?.name ?? one?.model ?? id);
+      return `<option value="${esc(id)}"${id === toneModelNow ? " selected" : ""}>${esc(name)}（${esc(id)}）</option>`;
+    }))
+    .concat(toneModelNow && !chatChoices.some((one: any) => String(one?.id ?? "") === toneModelNow)
+      ? [`<option value="${esc(toneModelNow)}" selected>${esc(toneModelNow)}（当前不在列表里）</option>`]
+      : [])
+    .join("");
+  const toneSummary = vBases.length
+    ? vBases.map((b) => {
+        const ts = vTones[b] || [];
+        return `<b>${esc(b)}</b>：${ts.length ? ts.map((t) => esc(t)).join("、") : "（只有本色，没存过语气）"}`;
+      }).join("<br>")
+    : "（音色库还是空的）";
   return `<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>嗓子 · 配置</title>
@@ -409,6 +433,7 @@ export function renderPage(cfg: any, status: any = {}, ttsList: any[] = [], abou
   <div class="pg-tabs">
     <button class="pg-tab on" type="button" data-pg="pg-say">念出来</button>
     <button class="pg-tab" type="button" data-pg="pg-voice">音色</button>
+    <button class="pg-tab" type="button" data-pg="pg-tone">情绪</button>
     <button class="pg-tab" type="button" data-pg="pg-tune">调音台</button>
     <button class="pg-tab" type="button" data-pg="pg-train">训练</button>
     <button class="pg-tab" type="button" data-pg="pg-engine">引擎</button>
@@ -484,6 +509,31 @@ export function renderPage(cfg: any, status: any = {}, ttsList: any[] = [], abou
   <div class="pg-item"><div class="pg-row"><label class="pg-label" for="prompt_text">参考音频对应文本</label><input type="text" id="prompt_text" value="${esc(c.prompt_text)}"><p class="pg-hint">要跟上面的音频逐字对应，写错了音色会飘。</p></div></div>
 </div>
 <div class="pg-result" id="ref_report" hidden></div>
+</section>
+
+<section class="pg-pg" id="pg-tone" hidden>
+<p class="pg-tip">嗓子引擎没有「情绪」参数，语气全靠参考音带：库里每个「音色@语气」条目各配一段带那种口气的参考音（在「音色」页存）。这一页决定念的时候由谁来挑语气。</p>
+
+<div class="pg-item"><div class="pg-row">
+  <label class="pg-label" for="tone_mode">语气由谁选</label>
+  <select id="tone_mode">
+    <option value="manual"${toneModeNow === "manual" ? " selected" : ""}>手动 · 调用方写「名字@语气」自己选（默认）</option>
+    <option value="model"${toneModeNow === "model" ? " selected" : ""}>自动 · 让对话模型按要念的文字挑一个语气</option>
+  </select>
+  <p class="pg-hint">「手动」：念的时候写 <code>furina@撒娇</code> 就用撒娇；不写、或写 <code>@auto</code>，就用当前音色的本色。<br>「自动」：没明确指定语气时，交给下面的对话模型，从该音色已有的语气里挑一个；调用方明确写了「名字@语气」的照旧照它来。模型挑不出（这个音色没存过语气 / 调用失败）就退回本色，不会让这一句念不出来。</p>
+</div></div>
+
+<div class="pg-item"><div class="pg-row">
+  <label class="pg-label" for="tone_model">挑语气的对话模型</label>
+  <select id="tone_model">${toneModelOpts}</select>
+  <p class="pg-hint">只在「语气由谁选 = 自动」时用到。默认用宿主第一个可用的对话模型。改动要保存。</p>
+</div></div>
+
+<div class="pg-item"><div class="pg-row">
+  <p class="pg-sub">各音色已存的语气</p>
+  <div class="pg-hint">${toneSummary}</div>
+  <p class="pg-hint">要加新语气：到「音色」页填「音色名 + 语气 + 参考音频」存成音色。念的时候也可以手动指定：<code>furina@撒娇</code>。</p>
+</div></div>
 </section>
 
 <section class="pg-pg" id="pg-tune" hidden>
@@ -724,7 +774,7 @@ function voiceFillTone(f, want) {
   const base = $(f.base).value;
   const tones = voiceTones(base);
   const sel = $(f.tone);
-  sel.innerHTML = '<option value="">（本色，不带语气）</option><option value="auto">auto（不固定，每次由勘挑）</option>' + tones.map(function (t) {
+  sel.innerHTML = '<option value="">（本色，不带语气）</option><option value="auto">auto（不固定，每次由调用方挑）</option>' + tones.map(function (t) {
     return '<option value="' + esc(t) + '">' + esc(t) + "</option>";
   }).join("");
   sel.disabled = !base;
@@ -1160,6 +1210,8 @@ async function saveAll() {
       prompt_text: $("prompt_text").value,
       speed: $("speed").value,
       voice_name: $("voice_name").value,
+      tone_mode: $("tone_mode").value,
+      tone_model: $("tone_model").value,
       voices: VOICES,
       webui_stop_on_exit: $("webui_stop_on_exit").checked,
     voice: $("voice").value,

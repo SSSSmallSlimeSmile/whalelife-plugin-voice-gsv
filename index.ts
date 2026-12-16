@@ -38,6 +38,10 @@ const DEFAULTS = {
   speed: 1.1,
   voice: "",
   voice_name: "",
+  /** 语气由谁选：manual = 调用方写「名字@语气」自己选（默认）；model = 让对话模型按文字挑一个。 */
+  tone_mode: "manual",
+  /** 挑语气用的对话模型 id；空 = 用宿主第一个可用的对话模型。 */
+  tone_model: "",
   sync_default_refer: true,
   voices: [] as { name: string; ref_audio: string; prompt_text?: string; prompt_lang?: string }[],
   sample_steps: 4,
@@ -1273,6 +1277,82 @@ export async function apply(ctx: Context) {
     };
   }
 
+  /** 语气（情绪）选择。
+   *  嗓子引擎没有 emotion 参数，语气全靠参考音带：库里每个「名字@语气」条目各配一段带那种口气的参考音。
+   *  tone_mode = manual（默认）：调用方写「名字@语气」就用那个；不写、或写 @auto，就用本色。
+   *  tone_mode = model ：调用方没明确指定语气时，让一个对话模型按要念的文字从该音色已有语气里挑一个。
+   *  明确写了「名字@语气」的，两种模式都照它来；模型挑不出或调用失败就回退本色，不让这一句念不出来。 */
+  const toneCache = new Map<string, string>();
+  function splitVoiceWant(name: string): { base: string; tone: string } {
+    const s = String(name || "").trim();
+    const at = s.indexOf("@");
+    return at > 0 ? { base: s.slice(0, at), tone: s.slice(at + 1) } : { base: s, tone: "" };
+  }
+  function tonesOfBase(list: any[], base: string): string[] {
+    const seen: string[] = [];
+    for (const one of Array.isArray(list) ? list : []) {
+      if (String(one?.name || "").trim() !== base) continue;
+      const t = String(one?.tone || "").trim();
+      if (t && seen.indexOf(t) < 0) seen.push(t);
+    }
+    return seen;
+  }
+  async function pickToneByModel(cfg: Config, base: string, tones: string[], text: string): Promise<string> {
+    const sig = [String(cfg.tone_model || ""), base, tones.join(","), text].join("|");
+    const hit = toneCache.get(sig);
+    if (hit !== undefined) return hit;
+    let chosen = "";
+    try {
+      const choices = (ctx.models?.list?.("chat") ?? []).filter((one: any) => one && one.callable !== false);
+      const wanted = String(cfg.tone_model || "").trim();
+      const pick = (wanted
+        ? choices.find((one: any) => one.id === wanted || one.model === wanted || one.name === wanted)
+        : undefined) ?? choices[0];
+      if (!pick) {
+        ctx.logger?.warn?.("嗓子：没有可用的对话模型，这一句按本色念");
+        return "";
+      }
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 8000);
+      let reply: any;
+      try {
+        reply = await ctx.llm.chat({
+          model: pick.id,
+          max_tokens: 256,
+          signal: controller.signal,
+          messages: [
+            { role: "system", content: "你在给一段文字挑朗读语气。可选语气只有这些：" + tones.join("、") + "。只回答其中一个词的原文，不要解释、不要标点。拿不准就回答「无」。" },
+            { role: "user", content: String(text).slice(0, 300) },
+          ],
+        } as any);
+      } finally {
+        clearTimeout(timer);
+      }
+      const raw = String(reply?.text ?? "").trim().replace(/[「」『』"'“”‘’\s。.,，!！?？]/g, "");
+      if (raw && raw !== "无") chosen = tones.find((t) => t === raw) || tones.find((t) => raw.indexOf(t) >= 0) || "";
+    } catch (error: any) {
+      ctx.logger?.warn?.(`嗓子：模型挑语气失败，这一句按本色念（${error?.message ?? error}）`);
+      return "";
+    }
+    if (toneCache.size >= 200) toneCache.clear();
+    toneCache.set(sig, chosen);
+    return chosen;
+  }
+  /** 这一次念，实际用哪个 voice 名（可能带 @语气）。见上面 tone_mode 的说明。 */
+  async function resolveTone(cfg: Config, text: string, voiceName?: string): Promise<string | undefined> {
+    const want = String(voiceName ?? "").trim();
+    const effective = want || String(cfg.voice_name || "").trim();
+    const parts = splitVoiceWant(effective);
+    // 明确写了一个语气（不是 auto）→ 照它来
+    if (parts.tone && parts.tone.toLowerCase() !== "auto") return effective || voiceName;
+    if (!parts.base || cfg.tone_mode !== "model") return voiceName;
+    const list: any[] = Array.isArray(cfg.voices) ? cfg.voices : [];
+    const tones = tonesOfBase(list, parts.base);
+    if (!tones.length) return voiceName;
+    const tone = await pickToneByModel(cfg, parts.base, tones, text);
+    return tone ? `${parts.base}@${tone}` : voiceName;
+  }
+
   /**
    * 配置里点名的音色，库里查不到。
    * 不报错——配置过期不该让整条语音全废——但要说出来，不能悄悄用别的嗓子。
@@ -1805,6 +1885,7 @@ export async function apply(ctx: Context) {
     const check = () => {
       if (wantPlay && mine !== gen) throw new Error(CANCELLED);
     };
+    voiceName = await resolveTone(cfg, text, voiceName);
     const target = engineIsLocal(cfg) ? engineTarget(cfg) : null;
     // 缓存命中：同一句、同一套参数，已有 wav 就直接复用，不调引擎也不拉起它。
     const key = cacheKeyFor(cfg, target?.base, text, speed, voiceName);
@@ -1861,6 +1942,8 @@ export async function apply(ctx: Context) {
       if (mine !== gen) throw new Error(CANCELLED);
     };
     const cfg = await reload();
+    check();
+    voiceName = await resolveTone(cfg, rawText, voiceName);
     check();
     const endpoint = engineIsLocal(cfg) ? localBase(cfg) : undefined;
     if (endpoint !== undefined) {
@@ -1958,7 +2041,7 @@ export async function apply(ctx: Context) {
         text: { type: "string", description: "要念的话，200 字以内" },
         play: { type: "boolean", description: "是否立即播放，默认 true" },
         speed: { type: "number", description: "语速倍率，默认按配置" },
-        voice: { type: "string", description: `音色名（设置页里那套参考音的名字）。带语气时写「名字@语气」。不填就用当前音色；配置里音色设为 auto 时，每次调用在这里挑语气。当前可选 —— ${voiceHint}` },
+        voice: { type: "string", description: `音色名（设置页里那套参考音的名字）。带语气时写「名字@语气」。不填就用当前音色；音色设为 auto 时，每次由调用方挑语气。当前可选 —— ${voiceHint}` },
       },
       required: ["text"],
     },
@@ -2136,6 +2219,12 @@ export async function apply(ctx: Context) {
         ctx.logger?.warn?.(`嗓子设置页：读不到宿主 TTS 模型列表：${String(error?.message ?? error)}`);
         ttsModels = [];
       }
+      let chatModels: any[] = [];
+      try {
+        chatModels = ctx.models.list("chat");
+      } catch (error: any) {
+        ctx.logger?.warn?.(`嗓子设置页：读不到宿主对话模型列表：${String(error?.message ?? error)}`);
+      }
       // 状态栏显示绑定目标，监听地址表单仍保留本机启动配置。
       let aboutHtml = "";
       try {
@@ -2143,7 +2232,7 @@ export async function apply(ctx: Context) {
       } catch (error: any) {
         ctx.logger?.warn?.(`嗓子设置页：读不到 README.md：${String(error?.message ?? error)}`);
       }
-      let html = renderPage(cfg, status, ttsModels, aboutHtml);
+      let html = renderPage(cfg, status, ttsModels, aboutHtml, chatModels);
       if (!state || !state.sidecar) {
         const label = state
           ? `绑定引擎${state.open ? "在运行" : "连不上"}（${state.host}:${state.port}）`
@@ -2308,7 +2397,8 @@ export async function apply(ctx: Context) {
       if (!text) return replyJson(res, 400, { ok: false, error: "没有要合成的文字" });
       if (!engineIsLocal(cfg)) return replyJson(res, 400, { ok: false, error: "调音台只走本地引擎；云端请用「念出来」那页" });
       const target = engineTarget(cfg);
-      const voiceName = String(body?.voice ?? "").trim() || undefined;
+      const typedVoice = String(body?.voice ?? "").trim() || undefined;
+      const voiceName = await resolveTone(cfg, text, typedVoice);
       const picked = resolveVoice(cfg, voiceName);
       if (!picked.ref_audio) throw new Error("没配参考音频，念不了");
       const pickNum = (value: any, min: number, max: number, int = false): number | undefined => {
