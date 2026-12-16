@@ -77,12 +77,13 @@ export function sanitize(input: any): { top: Record<string, unknown>; gsv: Recor
       .filter((one: any) => one && typeof one === "object")
       .map((one: any) => ({
         name: text(one.name).slice(0, 40),
+        tone: text(one.tone).replace(/[@\s]/g, "").slice(0, 16),
         ref_audio: text(one.ref_audio),
         prompt_text: text(one.prompt_text),
         prompt_lang: /^[A-Za-z_]{2,12}$/.test(text(one.prompt_lang)) ? text(one.prompt_lang) : "zh",
       }))
       .filter((one: any) => one.name && one.ref_audio)
-      .slice(0, 20);
+      .slice(0, 40);
   }
   if ("sample_steps" in src) {
     const n = Number(src.sample_steps);
@@ -361,16 +362,26 @@ export function renderPage(cfg: any, status: any = {}, ttsList: any[] = [], abou
   const dis = cloud ? "" : " disabled";
   const voiceList: any[] = Array.isArray((c as any).voices) ? ((c as any).voices as any[]) : [];
   const voiceNow = String((c as any).voice_name || "");
+  const vKeyOf = (one: any) => {
+    const n = String(one?.name ?? "");
+    const t = String(one?.tone ?? "").trim();
+    return t ? `${n}@${t}` : n;
+  };
+  const vLabelOf = (one: any) => {
+    const n = String(one?.name ?? "");
+    const t = String(one?.tone ?? "").trim();
+    return t ? `${n} · ${t}` : n;
+  };
   const voiceOpts = ['<option value="">（不用库，用下面手填的）</option>']
     .concat(
-      voiceList.map(
-        (one: any) =>
-          `<option value="${esc(one?.name ?? "")}"${String(one?.name ?? "") === voiceNow ? " selected" : ""}>${esc(one?.name ?? "")}</option>`,
-      ),
+      voiceList.map((one: any) => {
+        const k = vKeyOf(one);
+        return `<option value="${esc(k)}"${k === voiceNow ? " selected" : ""}>${esc(vLabelOf(one))}</option>`;
+      }),
     )
     .join("");
   const tuneVoiceOpts = ['<option value="">（当前配置的音色）</option>']
-    .concat(voiceList.map((one: any) => `<option value="${esc(one?.name ?? "")}">${esc(one?.name ?? "")}</option>`))
+    .concat(voiceList.map((one: any) => `<option value="${esc(vKeyOf(one))}">${esc(vLabelOf(one))}</option>`))
     .join("");
   const tuneLangNow = String(c.text_lang || "auto");
   const tuneLangOpts = ["auto", "zh", "en", "ja", "ko", "yue"]
@@ -448,6 +459,8 @@ export function renderPage(cfg: any, status: any = {}, ttsList: any[] = [], abou
   <div class="pg-item"><div class="pg-row"><label class="pg-label" for="new_voice">音色名</label><input type="text" id="new_voice" placeholder="比如 furina"></div></div>
   <div class="pg-item"><div class="pg-row"><label class="pg-label" for="new_ref">参考音频</label><input type="text" id="new_ref" placeholder="D:\\voice\\refs\\voice.wav"></div></div>
 </div>
+
+<div class="pg-item"><div class="pg-row"><label class="pg-label" for="new_tone">语气（可选）</label><input type="text" id="new_tone" placeholder="比如 温柔 / 慵懒 / 清冷" maxlength="16"><p class="pg-hint">同一个声音可以有多种语气：每种语气配自己那段带那种口气的参考音，名字和语气一起构成一个音色条目。留空就是没有语气的底色。念的时候 voice 写「名字@语气」来挑，比如 furina@温柔。</p></div></div>
 
 <div class="pg-pair">
   <div class="pg-item"><div class="pg-row"><label class="pg-label" for="new_text">这段音频说的是什么</label><input type="text" id="new_text"><p class="pg-hint">要跟音频逐字对应，写错音色会飘。</p></div></div>
@@ -661,6 +674,8 @@ export function renderPage(cfg: any, status: any = {}, ttsList: any[] = [], abou
 const $ = (id) => document.getElementById(id);
 const NAMES = { stella: "stella　海星，女声", tide: "tide　暗潮，男声" };
 let VOICES = ${JSON.stringify(voiceList)};
+function vKey(v) { const t = String(v && v.tone || "").trim(); return String(v && v.name || "") + (t ? "@" + t : ""); }
+function vLabel(v) { const t = String(v && v.tone || "").trim(); return String(v && v.name || "") + (t ? " · " + t : ""); }
 function esc(one) {
   return String(one == null ? "" : one).replace(/[&<>"]/g, function (ch) {
     return ch === "&" ? "&amp;" : ch === "<" ? "&lt;" : ch === ">" ? "&gt;" : "&quot;";
@@ -676,10 +691,10 @@ function voicePaint() {
   const sel = $("voice_name");
   const now = sel.value;
   sel.innerHTML = '<option value="">（不用库，用下面手填的）</option>' + VOICES.map(function (v) {
-    return '<option value="' + esc(v.name) + '">' + esc(v.name) + "</option>";
+    return '<option value="' + esc(vKey(v)) + '">' + esc(vLabel(v)) + "</option>";
   }).join("");
-  sel.value = VOICES.some(function (v) { return v.name === now; }) ? now : "";
-  $("voice_list").textContent = VOICES.length ? "库里有：" + VOICES.map(function (v) { return v.name; }).join("、") : "库里还是空的。";
+  sel.value = VOICES.some(function (v) { return vKey(v) === now; }) ? now : "";
+  $("voice_list").textContent = VOICES.length ? "库里有：" + VOICES.map(function (v) { return vLabel(v); }).join("、") : "库里还是空的。";
   const box = $("voice_detail");
   if (box) {
     box.innerHTML = "";
@@ -689,7 +704,7 @@ function voicePaint() {
       VOICES.forEach(function (v) {
         const line = document.createElement("div");
         const file = String(v.ref_audio || "").split(/[\\/]/).pop() || "（没填音频）";
-        line.textContent = "· " + (v.name || "（无名）") + " — " + file + " — " + (v.prompt_text ? "「" + v.prompt_text + "」" : "文本空着，音色会飘");
+        line.textContent = "· " + (vLabel(v) || "（无名）") + " — " + file + " — " + (v.prompt_text ? "「" + v.prompt_text + "」" : "文本空着，音色会飘");
         box.appendChild(line);
       });
     }
@@ -697,11 +712,12 @@ function voicePaint() {
 }
 function voiceSync() {
   const name = $("voice_name").value;
-  const hit = VOICES.filter(function (v) { return v.name === name; })[0];
+  const hit = VOICES.filter(function (v) { return vKey(v) === name; })[0];
   if (!hit) return;
   $("ref_audio").value = hit.ref_audio || "";
   $("prompt_text").value = hit.prompt_text || "";
   $("new_voice").value = hit.name || "";
+  $("new_tone").value = hit.tone || "";
   $("new_ref").value = hit.ref_audio || "";
   $("new_text").value = hit.prompt_text || "";
 }
@@ -888,10 +904,10 @@ $("refs").onchange = () => {
   $("new_ref").value = opt.value;
   $("new_voice").value = opt.dataset.base || "";
   const libName = opt.dataset.voice || "";
-  const lib = VOICES.filter(function (v) { return v.name === libName; })[0];
+  const lib = VOICES.filter(function (v) { return vKey(v) === libName; })[0];
   if (lib) {
     $("new_text").value = lib.prompt_text || "";
-    show("ok", "这个文件已经在库里（音色「" + lib.name + "」），对应文本已回填" + (lib.prompt_text ? "" : "——但库里那条也是空的，得补上"));
+    show("ok", "这个文件已经在库里（音色「" + vLabel(lib) + "」），对应文本已回填" + (lib.prompt_text ? "" : "——但库里那条也是空的，得补上"));
   } else {
     var hint = opt.dataset.hint || "";
     var hintNote = opt.dataset.hintnote || "";
@@ -907,11 +923,12 @@ $("save_voice").onclick = async () => {
   const name = $("new_voice").value.trim();
   const ref = $("new_ref").value.trim();
   if (!name || !ref) return show("err", "音色名和参考音频都得填。");
-  const one = { name: name, ref_audio: ref, prompt_text: $("new_text").value, prompt_lang: "zh" };
-  const at = VOICES.map(function (v) { return v.name; }).indexOf(name);
+  const tone = ($("new_tone").value || "").trim().replace(/[@\s]/g, "");
+  const one = { name: name, tone: tone, ref_audio: ref, prompt_text: $("new_text").value, prompt_lang: "zh" };
+  const at = VOICES.map(function (v) { return vKey(v); }).indexOf(vKey(one));
   if (at >= 0) VOICES[at] = one; else VOICES.push(one);
   voicePaint();
-  $("voice_name").value = name;
+  $("voice_name").value = vKey(one);
   voiceSync();
   show("wait", "正在保存音色…");
   await saveAll();

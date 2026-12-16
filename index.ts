@@ -1226,14 +1226,33 @@ export async function apply(ctx: Context) {
     }
   }
 
+  /** 音色条目的键：有语气就是「名字@语气」，没语气就是名字本身。 */
+  function voiceKey(one: any): string {
+    const name = String(one?.name || "").trim();
+    const tone = String(one?.tone || "").trim();
+    return tone ? `${name}@${tone}` : name;
+  }
+
+  /** 在音色库里按键找：先精确认键；没带「@」时按名字找（优先没语气的，其次第一条有语气的）。 */
+  function findVoice(list: any[], want: string): any {
+    const key = String(want || "").trim();
+    if (!key) return undefined;
+    const usable = (Array.isArray(list) ? list : []).filter((one) => one && String(one.ref_audio || ""));
+    const exact = usable.find((one) => voiceKey(one) === key);
+    if (exact) return exact;
+    if (key.indexOf("@") >= 0) return undefined;
+    const same = usable.filter((one) => String(one.name || "").trim() === key);
+    return same.find((one) => !String(one.tone || "").trim()) || same[0];
+  }
+
   /** 按名字取一套参考音；没配名字或名字对不上，就退回顶层那对 ref_audio / prompt_text。 */
   function resolveVoice(source: any, want?: string) {
     const list: any[] = Array.isArray(source?.voices) ? source.voices : [];
     const name = String(want ?? source?.voice_name ?? "").trim();
-    const hit = name ? list.find((one) => one && String(one.name || "") === name) : undefined;
+    const hit = name ? findVoice(list, name) : undefined;
     if (hit && String(hit.ref_audio || "")) {
       return {
-        name: String(hit.name || ""),
+        name: voiceKey(hit),
         ref_audio: String(hit.ref_audio),
         prompt_text: String(hit.prompt_text ?? ""),
         prompt_lang: String(hit.prompt_lang || source?.prompt_lang || "zh"),
@@ -1242,7 +1261,7 @@ export async function apply(ctx: Context) {
     // 显式点名某个音色但库里没有 → 报错，别静默用别的嗓子
     const asked = String(want ?? "").trim();
     if (asked) {
-      const names = list.map((one) => String(one?.name || "")).filter(Boolean);
+      const names = list.map((one) => voiceKey(one)).filter(Boolean);
       throw new Error(`没有这个音色：${asked}。现有音色：${names.length ? names.join("、") : "（空）"}`);
     }
     return {
@@ -1261,9 +1280,9 @@ export async function apply(ctx: Context) {
     const name = String(source?.voice_name || "").trim();
     if (!name) return "";
     const list: any[] = Array.isArray(source?.voices) ? source.voices : [];
-    const hit = list.find((one) => one && String(one.name || "") === name && String(one.ref_audio || ""));
+    const hit = findVoice(list, name);
     if (hit) return "";
-    const names = list.map((one) => String(one?.name || "")).filter(Boolean);
+    const names = list.map((one) => voiceKey(one)).filter(Boolean);
     return `配置里的音色「${name}」不在库里，现在用的是顶层那对参考音。库里有：${names.length ? names.join("、") : "（空）"}。`;
   }
 
@@ -1930,7 +1949,7 @@ export async function apply(ctx: Context) {
         text: { type: "string", description: "要念的话，200 字以内" },
         play: { type: "boolean", description: "是否立即播放，默认 true" },
         speed: { type: "number", description: "语速倍率，默认按配置" },
-        voice: { type: "string", description: "音色名（设置页里那套参考音的名字）。不填就用当前音色" },
+        voice: { type: "string", description: "音色名（设置页里那套参考音的名字）。带语气时写「名字@语气」，比如 furina@温柔。不填就用当前音色" },
       },
       required: ["text"],
     },
@@ -2415,7 +2434,7 @@ export async function apply(ctx: Context) {
             path,
             bytes: info.size,
             registered: Boolean(hit),
-            voice: hit ? String(hit.name || "") : "",
+            voice: hit ? voiceKey(hit) : "",
             hint: typeof hint.text === "string" ? hint.text : "",
             hint_note: typeof hint.note === "string" ? hint.note : "",
           });
@@ -2425,7 +2444,7 @@ export async function apply(ctx: Context) {
         ok: true,
         dirs: dirs.filter((one, at) => dirs.indexOf(one) === at),
         items,
-        voices: known.map((one) => ({ name: one?.name ?? "", ref_audio: one?.ref_audio ?? "", prompt_text: one?.prompt_text ?? "", prompt_lang: one?.prompt_lang ?? "" })),
+        voices: known.map((one) => ({ name: one?.name ?? "", tone: one?.tone ?? "", ref_audio: one?.ref_audio ?? "", prompt_text: one?.prompt_text ?? "", prompt_lang: one?.prompt_lang ?? "" })),
         current: String(cfg.voice_name || ""),
       });
     } catch (error: any) {
