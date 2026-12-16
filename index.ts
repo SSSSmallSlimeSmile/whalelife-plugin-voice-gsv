@@ -1279,9 +1279,12 @@ export async function apply(ctx: Context) {
 
   /** 语气（情绪）选择。
    *  嗓子引擎没有 emotion 参数，语气全靠参考音带：库里每个「名字@语气」条目各配一段带那种口气的参考音。
-   *  tone_mode = manual（默认）：调用方写「名字@语气」就用那个；不写、或写 @auto，就用本色。
-   *  tone_mode = model ：调用方没明确指定语气时，让一个对话模型按要念的文字从该音色已有语气里挑一个。
-   *  明确写了「名字@语气」的，两种模式都照它来；模型挑不出或调用失败就回退本色，不让这一句念不出来。 */
+   *  优先级：① 调用方明确写的「名字@语气」 > ② tone_mode=model 让对话模型按要念的文字挑 > ③ auto 随机（该音色已有语气里均匀抽一条）。
+   *  - ① 明确「名字@语气」：两种模式都照它来。
+   *  - ② model：模型挑到就用；模型答「无」= 本色；没模型 / 调用失败 = 落到 ③ 随机。
+   *  - ③ manual 模式下的 @auto 直接随机；没写 @ 的「名字」仍是本色。
+   *  - 该音色一条语气都没存过 → 本色（没得挑）。
+   *  2026-12-16：auto 从「不锁定」改成随机兜底。 */
   const toneCache = new Map<string, string>();
   function splitVoiceWant(name: string): { base: string; tone: string } {
     const s = String(name || "").trim();
@@ -1297,11 +1300,11 @@ export async function apply(ctx: Context) {
     }
     return seen;
   }
-  async function pickToneByModel(cfg: Config, base: string, tones: string[], text: string): Promise<string> {
+  /** 让对话模型挑语气。返回：语气词（挑到了）/ ""（模型说「无」，想用本色）/ null（没给出决定：没模型、失败、回复空）。 */
+  async function pickToneByModel(cfg: Config, base: string, tones: string[], text: string): Promise<string | null> {
     const sig = [String(cfg.tone_model || ""), base, tones.join(","), text].join("|");
     const hit = toneCache.get(sig);
     if (hit !== undefined) return hit;
-    let chosen = "";
     try {
       const choices = (ctx.models?.list?.("chat") ?? []).filter((one: any) => one && one.callable !== false);
       const wanted = String(cfg.tone_model || "").trim();
@@ -1309,8 +1312,8 @@ export async function apply(ctx: Context) {
         ? choices.find((one: any) => one.id === wanted || one.model === wanted || one.name === wanted)
         : undefined) ?? choices[0];
       if (!pick) {
-        ctx.logger?.warn?.("嗓子：没有可用的对话模型，这一句按本色念");
-        return "";
+        ctx.logger?.warn?.("嗓子：没有可用的对话模型，这一句按随机语气念");
+        return null;
       }
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), 8000);
@@ -1329,28 +1332,42 @@ export async function apply(ctx: Context) {
         clearTimeout(timer);
       }
       const raw = String(reply?.text ?? "").trim().replace(/[「」『』"'“”‘’\s。.,，!！?？]/g, "");
-      if (raw && raw !== "无") chosen = tones.find((t) => t === raw) || tones.find((t) => raw.indexOf(t) >= 0) || "";
+      if (!raw) return null;
+      if (raw === "无") {
+        if (toneCache.size >= 200) toneCache.clear();
+        toneCache.set(sig, "");
+        return "";
+      }
+      const chosen = tones.find((t) => t === raw) || tones.find((t) => raw.indexOf(t) >= 0) || "";
+      if (toneCache.size >= 200) toneCache.clear();
+      toneCache.set(sig, chosen);
+      return chosen;
     } catch (error: any) {
-      ctx.logger?.warn?.(`嗓子：模型挑语气失败，这一句按本色念（${error?.message ?? error}）`);
-      return "";
+      ctx.logger?.warn?.(`嗓子：模型挑语气失败，这一句按随机语气念（${error?.message ?? error}）`);
+      return null;
     }
-    if (toneCache.size >= 200) toneCache.clear();
-    toneCache.set(sig, chosen);
-    return chosen;
   }
   /** 这一次念，实际用哪个 voice 名（可能带 @语气）。见上面 tone_mode 的说明。 */
   async function resolveTone(cfg: Config, text: string, voiceName?: string): Promise<string | undefined> {
     const want = String(voiceName ?? "").trim();
     const effective = want || String(cfg.voice_name || "").trim();
     const parts = splitVoiceWant(effective);
-    // 明确写了一个语气（不是 auto）→ 照它来
-    if (parts.tone && parts.tone.toLowerCase() !== "auto") return effective || voiceName;
-    if (!parts.base || cfg.tone_mode !== "model") return voiceName;
+    const isAuto = parts.tone.toLowerCase() === "auto";
+    // ① 明确写了一个语气（不是 auto）→ 照它来
+    if (parts.tone && !isAuto) return effective || voiceName;
+    if (!parts.base) return voiceName;
     const list: any[] = Array.isArray(cfg.voices) ? cfg.voices : [];
     const tones = tonesOfBase(list, parts.base);
     if (!tones.length) return voiceName;
-    const tone = await pickToneByModel(cfg, parts.base, tones, text);
-    return tone ? `${parts.base}@${tone}` : voiceName;
+    // ② tone_mode = model：让对话模型挑；挑到就用，模型答「无」= 本色
+    if (cfg.tone_mode === "model") {
+      const picked = await pickToneByModel(cfg, parts.base, tones, text);
+      if (picked) return `${parts.base}@${picked}`;
+      if (picked === "") return voiceName;
+    }
+    // ③ 落到这里（manual 的 @auto，或 model 却没给出决定）→ 随机抽一条该音色的语气
+    if (isAuto) return `${parts.base}@${tones[Math.floor(Math.random() * tones.length)]}`;
+    return voiceName;
   }
 
   /**

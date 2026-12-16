@@ -392,13 +392,13 @@ export function renderPage(cfg: any, status: any = {}, ttsList: any[] = [], abou
   const voiceBaseOpts = ['<option value="">（不用库，用下面手填的）</option>']
     .concat(vBases.map((b) => `<option value="${esc(b)}"${b === voiceBaseNow ? " selected" : ""}>${esc(b)}</option>`))
     .join("");
-  const voiceToneOpts = ['<option value="">（本色，不带语气）</option>', `<option value="auto"${voiceToneNow === "auto" ? " selected" : ""}>auto（不固定，每次由调用方挑）</option>`]
+  const voiceToneOpts = ['<option value="">（本色，不带语气）</option>', `<option value="auto"${voiceToneNow === "auto" ? " selected" : ""}>auto（自动：模型挑，挑不出随机）</option>`]
     .concat((vTones[voiceBaseNow] || []).map((t) => `<option value="${esc(t)}"${t === voiceToneNow ? " selected" : ""}>${esc(t)}</option>`))
     .join("");
   const tuneBaseOpts = ['<option value="">（当前配置的音色）</option>']
     .concat(vBases.map((b) => `<option value="${esc(b)}">${esc(b)}</option>`))
     .join("");
-  const tuneToneOpts = '<option value="">（本色，不带语气）</option><option value="auto">auto（不固定，每次由调用方挑）</option>';
+  const tuneToneOpts = '<option value="">（本色，不带语气）</option><option value="auto">auto（自动：模型挑，挑不出随机）</option>';
   const tuneLangNow = String(c.text_lang || "auto");
   const tuneLangOpts = ["auto", "zh", "en", "ja", "ko", "yue"]
     .map((v) => `<option value="${v}"${v === tuneLangNow ? " selected" : ""}>${v}</option>`)
@@ -520,7 +520,7 @@ export function renderPage(cfg: any, status: any = {}, ttsList: any[] = [], abou
     <option value="manual"${toneModeNow === "manual" ? " selected" : ""}>手动 · 调用方写「名字@语气」自己选（默认）</option>
     <option value="model"${toneModeNow === "model" ? " selected" : ""}>自动 · 让对话模型按要念的文字挑一个语气</option>
   </select>
-  <p class="pg-hint">「手动」：念的时候写 <code>furina@撒娇</code> 就用撒娇；不写、或写 <code>@auto</code>，就用当前音色的本色。<br>「自动」：没明确指定语气时，交给下面的对话模型，从该音色已有的语气里挑一个；调用方明确写了「名字@语气」的照旧照它来。模型挑不出（这个音色没存过语气 / 调用失败）就退回本色，不会让这一句念不出来。</p>
+  <p class="pg-hint">优先级：<b>调用方明确写「名字@语气」＞ 下面这个对话模型挑 ＞ auto 随机</b>。<br>「手动」：念的时候写 <code>furina@撒娇</code> 就用撒娇；写 <code>@auto</code> 从该音色已有语气里随机抽一条；只写音色名就本色。<br>「自动」：没明确指定语气时先交给下面的对话模型；模型答「无」= 本色，调用失败或没模型就落到随机。调用方明确写了「名字@语气」的照它来。</p>
 </div></div>
 
 <div class="pg-item"><div class="pg-row">
@@ -774,7 +774,7 @@ function voiceFillTone(f, want) {
   const base = $(f.base).value;
   const tones = voiceTones(base);
   const sel = $(f.tone);
-  sel.innerHTML = '<option value="">（本色，不带语气）</option><option value="auto">auto（不固定，每次由调用方挑）</option>' + tones.map(function (t) {
+  sel.innerHTML = '<option value="">（本色，不带语气）</option><option value="auto">auto（自动：模型挑，挑不出随机）</option>' + tones.map(function (t) {
     return '<option value="' + esc(t) + '">' + esc(t) + "</option>";
   }).join("");
   sel.disabled = !base;
