@@ -520,7 +520,7 @@ export function renderPage(cfg: any, status: any = {}, ttsList: any[] = [], abou
     <option value="manual"${toneModeNow === "manual" ? " selected" : ""}>手动 · 调用方写「名字@语气」自己选（默认）</option>
     <option value="model"${toneModeNow === "model" ? " selected" : ""}>自动 · 让对话模型按要念的文字挑一个语气</option>
   </select>
-  <p class="pg-hint">优先级：<b>调用方明确写「名字@语气」＞ 下面这个对话模型挑 ＞ auto 随机</b>。<br>「手动」：念的时候写 <code>furina@撒娇</code> 就用撒娇；写 <code>@auto</code> 从该音色已有语气里随机抽一条；只写音色名就本色。<br>「自动」：没明确指定语气时先交给下面的对话模型；模型答「无」= 本色，调用失败或没模型就落到随机。调用方明确写了「名字@语气」的照它来。</p>
+  <p class="pg-hint">优先级：<b>调用方明确写「名字@语气」＞ 选 auto 时的对话模型挑 ＞ auto 随机；选「本色 · 不带语气」就一律本色</b>。<br>「手动」：写 <code>furina@撒娇</code> 就用撒娇；写 <code>@auto</code> 从该音色已有语气里随机抽一条；只写音色名就是本色（不随机、不调模型）。<br>「自动」：只有选了 auto 才交给下面的对话模型挑；模型答「无」= 本色，挑不出或调用失败就随机抽一条。选本色仍然一律本色。</p>
 </div></div>
 
 <div class="pg-item"><div class="pg-row">

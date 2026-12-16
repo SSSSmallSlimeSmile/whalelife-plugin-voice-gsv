@@ -1279,12 +1279,14 @@ export async function apply(ctx: Context) {
 
   /** 语气（情绪）选择。
    *  嗓子引擎没有 emotion 参数，语气全靠参考音带：库里每个「名字@语气」条目各配一段带那种口气的参考音。
-   *  优先级：① 调用方明确写的「名字@语气」 > ② tone_mode=model 让对话模型按要念的文字挑 > ③ auto 随机（该音色已有语气里均匀抽一条）。
+   *  优先级：① 调用方明确写「名字@语气」；② 选了 auto：tone_mode=model 先让对话模型挑；③ auto 挑不出 / 失败 → 随机抽一条；
+   *        ④ 选的是「本色 · 不带语气」→ 一律本色，模型和随机都不插手。
    *  - ① 明确「名字@语气」：两种模式都照它来。
-   *  - ② model：模型挑到就用；模型答「无」= 本色；没模型 / 调用失败 = 落到 ③ 随机。
-   *  - ③ manual 模式下的 @auto 直接随机；没写 @ 的「名字」仍是本色。
+   *  - 本色「名字」（不带 @）：就本色，不调模型、不随机。
+   *  - auto + model：模型挑到就用；模型答「无」= 本色；没模型 / 调用失败 = 随机。
+   *  - auto + manual：直接随机抽一条该音色已有语气。
    *  - 该音色一条语气都没存过 → 本色（没得挑）。
-   *  2026-12-16：auto 从「不锁定」改成随机兜底。 */
+   *  2026-12-16：改为「本色就本色，只有 auto 才回退到随机」。 */
   const toneCache = new Map<string, string>();
   function splitVoiceWant(name: string): { base: string; tone: string } {
     const s = String(name || "").trim();
@@ -1356,18 +1358,19 @@ export async function apply(ctx: Context) {
     // ① 明确写了一个语气（不是 auto）→ 照它来
     if (parts.tone && !isAuto) return effective || voiceName;
     if (!parts.base) return voiceName;
+    // ② 选的是「本色 · 不带语气」→ 就本色；模型不插手，也不随机
+    if (!isAuto) return voiceName;
     const list: any[] = Array.isArray(cfg.voices) ? cfg.voices : [];
     const tones = tonesOfBase(list, parts.base);
     if (!tones.length) return voiceName;
-    // ② tone_mode = model：让对话模型挑；挑到就用，模型答「无」= 本色
+    // ③ auto + tone_mode = model：先让对话模型挑；挑到就用，模型答「无」= 本色
     if (cfg.tone_mode === "model") {
       const picked = await pickToneByModel(cfg, parts.base, tones, text);
       if (picked) return `${parts.base}@${picked}`;
       if (picked === "") return voiceName;
     }
-    // ③ 落到这里（manual 的 @auto，或 model 却没给出决定）→ 随机抽一条该音色的语气
-    if (isAuto) return `${parts.base}@${tones[Math.floor(Math.random() * tones.length)]}`;
-    return voiceName;
+    // ④ 剩下的（manual 的 @auto，或 model 没给出决定）→ 随机抽一条该音色的语气
+    return `${parts.base}@${tones[Math.floor(Math.random() * tones.length)]}`;
   }
 
   /**
