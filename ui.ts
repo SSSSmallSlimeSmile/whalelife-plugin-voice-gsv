@@ -219,6 +219,11 @@ const STYLE = `
 .pg-sub{margin:0 0 14px;font-size:13px;font-weight:700;color:#6e7481;letter-spacing:.06em}
 .pg-btns{display:flex;gap:12px;flex-wrap:wrap;margin:0 0 10px}
 .pg-hint .btn{margin-left:8px;padding:3px 10px;font-size:12px}
+.pg-voice-list{display:flex;flex-direction:column;gap:6px}
+.pg-voice-row{text-align:left;padding:8px 12px;font-size:13.5px;line-height:1.5;border-radius:8px;border:1px solid rgba(127,127,127,.28);background:transparent;color:inherit;cursor:pointer;font-family:inherit}
+.pg-voice-row:hover{background:rgba(127,127,127,.10)}
+.pg-voice-row.on{border-color:#7c5cff;background:rgba(124,92,255,.12);color:#6d4aff;font-weight:700}
+.btn:disabled{opacity:.45;cursor:not-allowed}
 .pg-tabs{display:flex;gap:4px;flex-wrap:wrap;margin-right:auto}
 .pg-tab{padding:7px 13px;font-size:14px;line-height:1.2;border-radius:8px;border:1px solid transparent;background:transparent;color:inherit;cursor:pointer;font-family:inherit;opacity:.7}
 .pg-tab:hover{opacity:1;background:rgba(127,127,127,.10)}
@@ -438,7 +443,7 @@ export function renderPage(cfg: any, status: any = {}, ttsList: any[] = [], abou
   <div class="pg-tabs">
     <button class="pg-tab on" type="button" data-pg="pg-say">念出来</button>
     <button class="pg-tab" type="button" data-pg="pg-voice">音色</button>
-    <button class="pg-tab" type="button" data-pg="pg-tone">情绪</button>
+    <button class="pg-tab" type="button" data-pg="pg-tone">语气</button>
     <button class="pg-tab" type="button" data-pg="pg-tune">调音台</button>
     <button class="pg-tab" type="button" data-pg="pg-train">训练</button>
     <button class="pg-tab" type="button" data-pg="pg-engine">引擎</button>
@@ -489,35 +494,45 @@ export function renderPage(cfg: any, status: any = {}, ttsList: any[] = [], abou
 </section>
 
 <section class="pg-pg" id="pg-voice" hidden>
-<p class="pg-tip">库里的一套音色 = 一段参考音频 + 它在说什么。引擎对着这两样学音色，所以那行文本要跟音频逐字对应，写错音色会飘。</p>
+<p class="pg-tip">一只嗓子 = 一段参考音频 + 它在说什么。引擎对着这两样学声音，所以那行文本要跟音频逐字对应，写错声音会飘。</p>
 
+<p class="pg-sub">念话时用哪套</p>
 <div class="pg-pair">
-  <div class="pg-item"><div class="pg-row"><label class="pg-label" for="voice_base">当前音色</label><select id="voice_base">${voiceBaseOpts}</select><select id="voice_tone">${voiceToneOpts}</select><input type="hidden" id="voice_name" value="${esc(voiceNow)}"><p class="pg-hint">先选音色，再选情绪：同一个声音可以挂多种语气，每种语气各配一段带那种口气的参考音。情绪那栏里没有想要的，说明还没给这个音色存过那种语气。选「不用库」就用下面手填的那对。改动要保存。</p></div></div>
-  <div class="pg-item"><div class="pg-row"><label class="pg-label" for="refs" id="refs_label">参考音目录里的文件</label><select id="refs"><option value="">（点「读目录」）</option></select><p class="pg-hint">从启动参数 --allow-path 的目录里读。挑一个会填进下面表单。</p></div></div>
+  <div class="pg-item"><div class="pg-row"><label class="pg-label" for="voice_base">用哪只嗓子</label><select id="voice_base">${voiceBaseOpts}</select><select id="voice_tone">${voiceToneOpts}</select><input type="hidden" id="voice_name" value="${esc(voiceNow)}"><p class="pg-hint">先选音色，再选语气：同一个声音可以挂多种语气，每种语气各配一段带那种口气的参考音。语气那栏里没有想要的，说明还没给这个音色存过。选「不用库」就用本页最底下折起来的「手填」。改动要保存。</p><div class="pg-btns" style="margin:8px 0 0"><button class="btn" type="button" id="check_ref">检查这套参考音</button></div><div class="pg-result" id="ref_report" hidden></div></div></div>
+</div>
+
+<p class="pg-sub">音色库 <span id="voice_count"></span></p>
+<div class="pg-pair">
+  <div class="pg-item"><div class="pg-row"><label class="pg-label">库里的嗓子</label><div id="voice_list"></div><div class="pg-hint" id="voice_detail" style="margin-top:6px"></div><div class="pg-btns" style="margin:10px 0 0"><button class="btn" type="button" id="del_voice">删掉选中的</button></div></div></div>
+</div>
+
+<p class="pg-sub">加一条新音色</p>
+<div class="pg-pair">
+  <div class="pg-item"><div class="pg-row"><label class="pg-label" for="refs" id="refs_label">参考音目录里的文件</label><select id="refs"><option value="">（点「读目录」）</option></select><div class="pg-btns" style="margin:8px 0 0"><button class="btn" type="button" id="reload_refs">读目录</button></div><p class="pg-hint">从启动参数 --allow-path 的目录里读。挑一个会填进下面的表单。</p></div></div>
+  <div class="pg-item"><div class="pg-row"><label class="pg-label" for="new_ref">参考音频</label><input type="text" id="new_ref" placeholder="填那段 wav 的完整路径"></div></div>
 </div>
 
 <div class="pg-pair">
   <div class="pg-item"><div class="pg-row"><label class="pg-label" for="new_voice">音色名</label><input type="text" id="new_voice" placeholder="比如 小满"></div></div>
-  <div class="pg-item"><div class="pg-row"><label class="pg-label" for="new_ref">参考音频</label><input type="text" id="new_ref" placeholder="D:\\voice\\refs\\voice.wav"></div></div>
+  <div class="pg-item"><div class="pg-row"><label class="pg-label" for="new_tone">语气（可选）</label><input type="text" id="new_tone" placeholder="比如 温柔 / 慵懒 / 清冷" maxlength="16"><p class="pg-hint">同一个声音可以有多种语气：每种语气配自己那段带那种口气的参考音，名字和语气一起构成一个音色条目。留空就是没有语气的底色。念的时候 voice 写「名字@语气」来挑，比如 小满@温柔。</p></div></div>
 </div>
-
-<div class="pg-item"><div class="pg-row"><label class="pg-label" for="new_tone">语气（可选）</label><input type="text" id="new_tone" placeholder="比如 温柔 / 慵懒 / 清冷" maxlength="16"><p class="pg-hint">同一个声音可以有多种语气：每种语气配自己那段带那种口气的参考音，名字和语气一起构成一个音色条目。留空就是没有语气的底色。念的时候 voice 写「名字@语气」来挑，比如 小满@温柔。</p></div></div>
 
 <div class="pg-pair">
   <div class="pg-item"><div class="pg-row"><label class="pg-label" for="new_text">这段音频说的是什么</label><input type="text" id="new_text"><p class="pg-hint">要跟音频逐字对应，写错音色会飘。</p></div></div>
-  <div class="pg-item"><div class="pg-row"><label class="pg-label">操作</label><div class="pg-btns" style="margin:0"><button class="btn" type="button" id="reload_refs">读目录</button><button class="btn" type="button" id="save_voice">存成音色</button><button class="btn" type="button" id="check_ref">检查参考音</button><button class="btn" type="button" id="del_voice">删掉选中的</button></div><p class="pg-hint" id="voice_list">—</p><div class="pg-hint" id="voice_detail" style="margin-top:6px"></div></div></div>
+  <div class="pg-item"><div class="pg-row"><label class="pg-label">&nbsp;</label><div class="pg-btns" style="margin:0"><button class="btn primary" type="button" id="save_voice">存成音色</button></div></div></div>
 </div>
 
-<p class="pg-sub">手填 · 不用音色库时用这对</p>
-<div class="pg-pair">
+<details id="hand_fill" class="pg-item">
+<summary class="pg-sub" style="cursor:pointer">手填 · 不用音色库时用这对</summary>
+<div class="pg-pair" style="margin-top:14px">
   <div class="pg-item"><div class="pg-row"><label class="pg-label" for="ref_audio">参考音频</label><input type="text" id="ref_audio" value="${esc(c.ref_audio)}"><p class="pg-hint">念的时候照着这个音色。留空则不念。目录要在启动参数 --allow-path 里。</p></div></div>
   <div class="pg-item"><div class="pg-row"><label class="pg-label" for="prompt_text">参考音频对应文本</label><input type="text" id="prompt_text" value="${esc(c.prompt_text)}"><p class="pg-hint">要跟上面的音频逐字对应，写错了音色会飘。</p></div></div>
 </div>
-<div class="pg-result" id="ref_report" hidden></div>
+</details>
 </section>
 
 <section class="pg-pg" id="pg-tone" hidden>
-<p class="pg-tip">嗓子引擎没有「情绪」参数，语气全靠参考音带：库里每个「音色@语气」条目各配一段带那种口气的参考音（在「音色」页存）。这一页决定念的时候由谁来挑语气。</p>
+<p class="pg-tip">嗓子引擎没有语气参数，语气全靠参考音带：库里每个「音色@语气」条目各配一段带那种口气的参考音（在「音色」页存）。这一页决定念的时候由谁来挑语气。</p>
 
 <div class="pg-item"><div class="pg-row">
   <label class="pg-label" for="tone_mode">语气由谁选</label>
@@ -805,25 +820,49 @@ function voiceFill(f, key) {
 }
 function voicePick(f, isBase) {
   voiceFillTone(f, isBase ? "" : $(f.tone).value);
-  if (f.sync) voiceSync();
+  if (f.sync) {
+    voiceSync();
+    const hf = $("hand_fill");
+    if (hf && isBase) hf.open = !$(f.base).value;
+  }
+}
+let voiceSel = "";
+function voiceSelHit() {
+  return VOICES.filter(function (v) { return vKey(v) === voiceSel; })[0] || null;
 }
 function voicePaint() {
   VOICE_FIELDS.forEach(function (f) { voiceFill(f, $(f.hidden).value); });
-  $("voice_list").textContent = VOICES.length ? "库里有：" + VOICES.map(function (v) { return vLabel(v); }).join("、") : "库里还是空的。";
-  const box = $("voice_detail");
-  if (box) {
-    box.innerHTML = "";
+  const list = $("voice_list");
+  const cnt = $("voice_count");
+  if (cnt) cnt.textContent = VOICES.length ? "（" + VOICES.length + " 条）" : "（空）";
+  if (list) {
+    list.innerHTML = "";
     if (!VOICES.length) {
-      box.textContent = "库里还没有音色。挑一个参考音、填上它说的是什么，点「存成音色」。";
+      list.className = "pg-hint";
+      list.textContent = "库里还没有音色。到下面「加一条新音色」存一条。";
     } else {
+      list.className = "pg-voice-list";
       VOICES.forEach(function (v) {
-        const line = document.createElement("div");
+        const key = vKey(v);
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "pg-voice-row" + (key === voiceSel ? " on" : "");
         const file = String(v.ref_audio || "").split(/[\\/]/).pop() || "（没填音频）";
-        line.textContent = "· " + (vLabel(v) || "（无名）") + " — " + file + " — " + (v.prompt_text ? "「" + v.prompt_text + "」" : "文本空着，音色会飘");
-        box.appendChild(line);
+        btn.textContent = (vLabel(v) || "（无名）") + " · " + file;
+        btn.onclick = function () { voiceSel = key; voicePaint(); };
+        list.appendChild(btn);
       });
     }
   }
+  const box = $("voice_detail");
+  if (box) {
+    const hit = voiceSelHit();
+    if (!VOICES.length) box.textContent = "库里还没有音色。";
+    else if (!hit) box.textContent = "点上面一条看详情；要删，先点选它再点「删掉选中的」。";
+    else box.textContent = "「" + (vLabel(hit) || "（无名）") + "」 — " + (hit.ref_audio || "（没填音频）") + " — " + (hit.prompt_text ? "「" + hit.prompt_text + "」" : "文本空着，声音会飘");
+  }
+  const del = $("del_voice");
+  if (del) del.disabled = !voiceSelHit();
 }
 function voiceSync() {
   const raw = $("voice_name").value;
@@ -832,10 +871,6 @@ function voiceSync() {
   if (!hit) return;
   $("ref_audio").value = hit.ref_audio || "";
   $("prompt_text").value = hit.prompt_text || "";
-  $("new_voice").value = hit.name || "";
-  $("new_tone").value = hit.tone || "";
-  $("new_ref").value = hit.ref_audio || "";
-  $("new_text").value = hit.prompt_text || "";
 }
 async function loadRefs() {
   show("wait", "正在读参考音目录…");
@@ -1048,6 +1083,7 @@ $("save_voice").onclick = async () => {
   const at = VOICES.map(function (v) { return vKey(v); }).indexOf(vKey(one));
   if (at >= 0) VOICES[at] = one; else VOICES.push(one);
   $("voice_name").value = vKey(one);
+  voiceSel = vKey(one);
   voicePaint();
   voiceSync();
   show("wait", "正在保存音色…");
@@ -1168,15 +1204,17 @@ $("dep_local").onclick = async function () {
 
 
 $("del_voice").onclick = async () => {
-  const name = $("voice_name").value;
-  if (!name) return show("err", "先在上面选一个音色。");
+  const name = voiceSel;
+  if (!name) return show("err", "先在「音色库」里点选一条。");
   if (!confirm("从库里删掉「" + name + "」？（不动那个 wav 文件）")) return;
   VOICES = VOICES.filter(function (v) { return vKey(v) !== name; });
+  voiceSel = "";
   voicePaint();
   show("wait", "正在保存…");
   await saveAll();
 };
 voicePaint();
+{ const hf = $("hand_fill"); if (hf) hf.open = !$("voice_base").value; }
 loadRefs();
 $("loadvoices").onclick = async () => {
   const select = $("cloud_voice");
