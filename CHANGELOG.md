@@ -1,5 +1,11 @@
 # 变更日志
 
+## 0.7.11
+
+- Linux 适配：端口查 PID 改走 `ss -ltnp`、进程名/路径/启动时间读 `/proc`（Windows 仍是 netstat/powershell）、停服务核对 `/proc/<pid>/exe` 的 realpath 后 `SIGTERM`、播放按 `paplay` → `aplay` → `ffplay` → `mpv` 挑第一个、打开目录用 `xdg-open`
+- Linux 上文本前端自动发现：从引擎程序往上找 `tools/text_sidecar.py` 与 `.venv-sidecar/bin/python`（没有就 `python3`）；模型目录从 `--models` 推 `frontend` 那四个环境变量（原来只认 `<runtime>/models/frontend`）
+- Linux 上停服务名字比对放宽（venv 的 python 在 /proc 里是 python3.12），仍以 realpath 核对可执行文件
+
 ## 0.7.10
 
 - 「音色」页重排成四块，名实对齐：「念话时用哪套」（音色 + 语气两个下拉、检查这套参考音）→「音色库」（可点选的列表，点一条看它的音频与对应文本，选中后才亮起「删掉选中的」）→「加一条新音色」（参考音目录 + 填表 + 存成音色）→「手填」（折起来，选「不用库」时自动展开）

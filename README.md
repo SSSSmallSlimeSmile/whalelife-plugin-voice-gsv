@@ -4,7 +4,18 @@
 
 > 前提：需要一份 gsv.cpp 的 Windows 完整包（约 3 GB，内含模型、文本前端和内嵌 Python），以及你自己的一段参考音。
 
-> **平台**：目前只发了 Windows 版。插件本身是纯 Node，在 Linux 上能加载；但引擎是 gsv.cpp 的 `gsv_server.exe`，Linux 上要自己编译 gsv.cpp 的对应版本（引擎 + 文本前端）并在设置页把引擎路径指过去，这条路没验过，也还没发 Linux 发行条目。
+> **平台**：Windows 和 Linux（x86_64）同一份插件。Linux 上端口查 `ss -ltnp`、进程查 `/proc`、播放按 paplay / aplay / ffplay / mpv 挑第一个能起的。引擎和模型要自己备（见下面「Linux 怎么装」），已在 WSL2 Ubuntu 24.04 实测：引擎加载、文本前端、单句合成、启停都通。
+
+## Linux 怎么装
+
+插件包跟 Windows 是同一份，缺的是引擎与模型：
+
+1. **引擎**：[gsv.cpp 发布页](https://github.com/KakaruHayate/gsv.cpp/releases) 下 `gsv.cpp-Linux-x64-vulkan.zip`（v0.1.3，约 46 MB，里面是 `gsv_server` 和 `libggml*.so`），解到 `~/gsv/runtime/gsv/`。
+2. **文本前端**：`python3 -m venv ~/gsv-venv`，`pip install -r frontend/requirements-zh.txt`（要英/日/韩再装 `requirements-multi.txt` 里那几个，至少 `fast-langdetect`、`split-lang`、`wordsegment`）；脚本用 gsv.cpp 源码里的 `tools/text_sidecar.py`。
+3. **模型**：Hugging Face `KakaruHayate/GSV.CPP` 那套 GGUF（约 3.4 GB，`models/` 连同 `models/frontend/` 的 g2pw、bert_tokenizer、nltk_data、fast_langdetect），跟 Windows 是同一套文件。
+4. **设置页**：引擎程序指 `gsv_server`；启动参数 `--models <模型目录> --device vulkan`（没显卡就用 `cpu`）` --host 127.0.0.1 --port 9880 --sidecar 127.0.0.1:9882 --allow-path <参考音目录>`；「文本前端」两格填 venv 的 python 和 `text_sidecar.py`。
+
+「部署」页和「训练」页是 Windows 专用的（PowerShell / GPT-SoVITS 路径），Linux 上跳过它们，照上面手填即可。
 
 ## 装之前
 

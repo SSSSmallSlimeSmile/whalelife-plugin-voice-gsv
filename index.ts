@@ -8,8 +8,8 @@
 import type { Context } from "../../core/context.ts";
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
-import { existsSync, readFileSync, statSync } from "node:fs";
-import { mkdir, writeFile, open, readdir, stat, rename, lstat, realpath, unlink } from "node:fs/promises";
+import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { mkdir, writeFile, open, readdir, readFile, readlink, stat, rename, lstat, realpath, unlink } from "node:fs/promises";
 import { createConnection } from "node:net";
 import { request } from "node:http";
 import { join, dirname, basename, resolve } from "node:path";
@@ -21,6 +21,8 @@ import { checkDeploy, deployStatus, hashLocal, rootFromExe, startInstall, ENGINE
 import { trainPrecheck, trainStart, trainStop, trainOverview, webuiStart, webuiStop } from "./train.ts";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
+/** 平台开关：这块代码在 Windows 上靠 powershell/taskkill，别的平台走 /proc + ss。 */
+const IS_WIN = process.platform === "win32";
 
 /** 宿主「使用配置」里嗓子自己那条 tts 模型的 id；engine 选它 = 走本地引擎。 */
 const SELF_TTS_ID = "voice-gsv";
@@ -276,7 +278,42 @@ function replyJson(res: any, code: number, body: any) {
 /** 正在播的那个 powershell 子进程。PlaySync 会一直阻塞到播完，所以掐它就是掐声音。 */
 let CURRENT_PLAY: ChildProcess | null = null;
 
+/** Linux 上的播放器候选：按顺序试，第一个能起的就用。 */
+const LINUX_PLAYERS: Array<[string, (file: string) => string[]]> = [
+  ["paplay", (file) => [file]],
+  ["aplay", (file) => ["-q", file]],
+  ["ffplay", (file) => ["-nodisp", "-autoexit", "-loglevel", "error", file]],
+  ["mpv", (file) => ["--no-video", "--really-quiet", file]],
+];
+
 function playFile(file: string): Promise<void> {
+  if (!IS_WIN) {
+    return new Promise((resolve, reject) => {
+      const tryAt = (i: number): void => {
+        if (i >= LINUX_PLAYERS.length) {
+          reject(new Error("播放失败：没找到能用的播放器（试过 paplay / aplay / ffplay / mpv）"));
+          return;
+        }
+        const [bin, argv] = LINUX_PLAYERS[i];
+        const child = spawn(bin, argv(file), { stdio: "ignore" });
+        let settled = false;
+        child.once("error", () => {
+          if (settled) return;
+          settled = true;
+          tryAt(i + 1);
+        });
+        child.once("exit", (code: number | null, signal: string | null) => {
+          if (settled) return;
+          settled = true;
+          if (CURRENT_PLAY === child) CURRENT_PLAY = null;
+          if (code === 0 || signal) resolve();
+          else reject(new Error(`播放失败：${bin} 退出码 ${code}`));
+        });
+        CURRENT_PLAY = child;
+      };
+      tryAt(0);
+    });
+  }
   return new Promise((resolve, reject) => {
     const child = execFile(
       "powershell.exe",
@@ -317,6 +354,10 @@ async function stopPlayback(): Promise<boolean> {
   try { child.kill(); } catch {}
   if (await waitExit(child, 200)) return true;
   if (!child.pid) return false;
+  if (!IS_WIN) {
+    try { child.kill("SIGKILL"); } catch {}
+    return true;
+  }
   // 兜底：连子树一起。实测只调 child.kill() 有时那句 PlaySync 还活着，新的一句上来会两句叠着响。
   await new Promise<void>((resolve) => {
     execFile(
@@ -347,6 +388,25 @@ function portOpen(port: number, host = "127.0.0.1", timeoutMs = 800): Promise<bo
 /** 按端口找 PID。netstat 是系统自带的，不依赖 PowerShell 编码。 */
 function pidByPort(port: number, timeout = 15_000): Promise<number[]> {
   return new Promise((resolve, reject) => {
+    if (!IS_WIN) {
+      execFile("ss", ["-ltnp"], { timeout }, (err, stdout) => {
+        if (err || !stdout.trim()) return reject(new Error(`无法确认端口 ${port} 的监听进程：${err?.message ?? "ss 没有输出"}`));
+        const pids = new Set<number>();
+        for (const line of stdout.split(/\r?\n/)) {
+          const cols = line.trim().split(/\s+/);
+          if (cols.length < 5 || cols[0] !== "LISTEN") continue;
+          const local = cols[3] ?? "";
+          const at = local.lastIndexOf(":");
+          if (at < 0 || Number(local.slice(at + 1)) !== port) continue;
+          for (const m of line.matchAll(/pid=(\d+)/g)) {
+            const pid = Number(m[1]);
+            if (Number.isInteger(pid) && pid > 0) pids.add(pid);
+          }
+        }
+        resolve([...pids]);
+      });
+      return;
+    }
     execFile("netstat.exe", ["-ano", "-p", "TCP"], { windowsHide: true, timeout }, (err, stdout) => {
       if (err || !stdout.trim()) return reject(new Error(`无法确认端口 ${port} 的监听进程：${err?.message ?? "netstat 没有输出"}`));
       const pids = new Set<number>();
@@ -378,13 +438,23 @@ function sidecarPlan(cfg: GsvConfig) {
   let script = String(cfg.sidecar_script ?? "").trim();
   if (!exe || !script) {
     let dir = cfg.exe ? dirname(cfg.exe) : "";
-    for (let i = 0; i < 4 && dir; i += 1) {
-      const py = join(dir, "python", "python.exe");
-      const sc = join(dir, "frontend", "text_sidecar.py");
-      if (existsSync(py) && existsSync(sc)) {
-        if (!exe) exe = py;
-        if (!script) script = sc;
-        break;
+    for (let i = 0; i < 5 && dir; i += 1) {
+      if (IS_WIN) {
+        const py = join(dir, "python", "python.exe");
+        const sc = join(dir, "frontend", "text_sidecar.py");
+        if (existsSync(py) && existsSync(sc)) {
+          if (!exe) exe = py;
+          if (!script) script = sc;
+          break;
+        }
+      } else {
+        const sc = [join(dir, "tools", "text_sidecar.py"), join(dir, "frontend", "text_sidecar.py")].find((p) => existsSync(p)) ?? "";
+        if (sc) {
+          const py = [join(dir, ".venv-sidecar", "bin", "python"), join(dir, "venv", "bin", "python")].find((p) => existsSync(p)) ?? "python3";
+          if (!exe) exe = py;
+          if (!script) script = sc;
+          break;
+        }
       }
       const up = dirname(dir);
       if (up === dir) break;
@@ -396,11 +466,22 @@ function sidecarPlan(cfg: GsvConfig) {
 
 /** text_sidecar 那四个目录变量。引擎包自带那份模型就在 <runtime>/models/frontend 下。
  *  规则两条：调用方显式设过的一律不动；目录（或里面那个标志文件）不在就不设。 */
-function frontendEnv(script: string): Record<string, string> {
+function modelsDirOfArgs(cfg: GsvConfig): string {
+  const a = Array.isArray(cfg.args) ? cfg.args : [];
+  for (let i = 0; i < a.length - 1; i += 1) if (a[i] === "--models" && a[i + 1]) return String(a[i + 1]);
+  return "";
+}
+
+function frontendEnv(script: string, modelsDir = ""): Record<string, string> {
   const out: Record<string, string> = {};
   if (!script) return out;
   const runtime = dirname(dirname(script));           // <runtime>/frontend/text_sidecar.py → <runtime>
-  const root = join(runtime, "models", "frontend");
+  let root = join(runtime, "models", "frontend");
+  if (!existsSync(root) && modelsDir) {
+    // Linux 源码布局：script 在 <repo>/tools 下，模型在 --models 指的运行时目录里
+    const alt = join(modelsDir, "frontend");
+    if (existsSync(alt)) root = alt;
+  }
   const put = (key: string, path: string, marker?: string) => {
     if (process.env[key]) return;
     if (!existsSync(marker ? join(path, marker) : path)) return;
@@ -459,7 +540,7 @@ async function sidecarStart(cfg: GsvConfig, logger: { info: (m: string) => void;
     await writeFile(cfg.log, `[${new Date().toISOString()}] ===== text_sidecar start =====\n`, { flag: "a" }).catch(() => {});
     handle = await open(cfg.log, "a").catch(() => null);
   }
-  const env = frontendEnv(plan.script);
+  const env = frontendEnv(plan.script, modelsDirOfArgs(cfg));
   const child = spawn(plan.exe, [plan.script, "--port", String(plan.port)], {
     cwd: dirname(plan.script),
     windowsHide: true,
@@ -528,6 +609,10 @@ async function gsvStart(cfg: GsvConfig, logger: { info: (m: string) => void; war
 /** 进程映像名。tasklist 读不到（已经退了、权限不够）就回空串。 */
 function imageName(pid: number): Promise<string> {
   return new Promise((resolve) => {
+    if (!IS_WIN) {
+      readlink(`/proc/${pid}/exe`).then((s) => resolve(basename(s))).catch(() => resolve(""));
+      return;
+    }
     execFile("tasklist.exe", ["/FI", `PID eq ${pid}`, "/FO", "CSV", "/NH"], { windowsHide: true, timeout: 10_000 }, (err, stdout) => {
       if (err || !stdout) return resolve("");
       const line = stdout.split(/\r?\n/).map((one) => one.trim()).find(Boolean) ?? "";
@@ -540,6 +625,10 @@ function imageName(pid: number): Promise<string> {
 /** 进程的可执行文件全路径。读不到（已经退了、权限不够）回空串。 */
 function imagePath(pid: number): Promise<string> {
   return new Promise((resolve) => {
+    if (!IS_WIN) {
+      readlink(`/proc/${pid}/exe`).then((s) => resolve(s.trim())).catch(() => resolve(""));
+      return;
+    }
     const cmd = `(Get-Process -Id ${pid} -ErrorAction Stop).Path`;
     execFile("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", cmd], { windowsHide: true, timeout: 15_000 }, (err, stdout) => {
       if (err || !stdout) return resolve("");
@@ -554,6 +643,16 @@ type StartRecord = { pid: number; port: number; exe: string; at: string; started
 let recordError = "";
 function processStarted(pid: number): Promise<string> {
   return new Promise((resolve) => {
+    if (!IS_WIN) {
+      readFile(`/proc/${pid}/stat`, "utf8")
+        .then((s) => {
+          const rest = s.slice(s.lastIndexOf(")") + 2).split(" ");
+          const started = rest[19] ?? "";
+          resolve(/^\d+$/.test(started) ? started : "");
+        })
+        .catch(() => resolve(""));
+      return;
+    }
     execFile("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command",
       `(Get-Process -Id ${pid} -ErrorAction Stop).StartTime.ToUniversalTime().Ticks.ToString()`],
       { windowsHide: true, timeout: 10_000 }, (err, stdout) => resolve(!err && /^\d+$/.test(stdout.trim()) ? stdout.trim() : ""));
@@ -615,6 +714,10 @@ async function forgetStart(pids: number[]) {
 }
 
 function samePath(a: string, b: string) {
+  if (!IS_WIN) {
+    try { return Boolean(a) && Boolean(b) && realpathSync(a) === realpathSync(b); }
+    catch { return Boolean(a) && Boolean(b) && resolve(a) === resolve(b); }
+  }
   const n = (one: string) => one.trim().replace(/^"|"$/g, "").replace(/\//g, "\\").toLowerCase();
   return Boolean(a) && Boolean(b) && n(a) === n(b);
 }
@@ -622,6 +725,10 @@ function samePath(a: string, b: string) {
 /** 读某个 PID 的可执行文件全路径。读不到返回空串。 */
 function processPath(pid: number): Promise<string> {
   return new Promise((resolve) => {
+    if (!IS_WIN) {
+      readlink(`/proc/${pid}/exe`).then((s) => resolve(s.trim())).catch(() => resolve(""));
+      return;
+    }
     execFile("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command",
       `(Get-Process -Id ${pid} -ErrorAction Stop).Path`],
       { windowsHide: true, timeout: 10_000 }, (err, stdout) => resolve(!err && stdout ? stdout.trim().replace(/^"|"$/g, "") : ""));
@@ -664,7 +771,9 @@ async function killPort(port: number, match: ((name: string) => boolean) | null,
   const pids = await pidByPort(port);
   const refused: { pid: number; name: string; port: number }[] = [];
   const targets: number[] = [];
-  const wantName = expectedPath ? basename(expectedPath).toLowerCase() : "";
+  // Linux 上 /proc/<pid>/exe 是真实二进制名（venv 的 python 会显示 python3.12），
+  // 名字对不上没关系——下面还有 realpath 核对 expectedPath；Windows 那边没有这层才靠名字。
+  const wantName = IS_WIN && expectedPath ? basename(expectedPath).toLowerCase() : "";
   for (const pid of pids) {
     const name = await imageName(pid);
     if (!name) {
@@ -691,6 +800,10 @@ async function killPort(port: number, match: ((name: string) => boolean) | null,
       "; $handle=$target.Handle; if ($target.StartTime.ToUniversalTime().Ticks.ToString() -ne " + quote(record.started) +
       " -or $target.Path -ine " + quote(expectedPath) + ") { throw '进程身份不匹配' }; $target.Kill()";
     const killed = await new Promise<boolean>((resolve) => {
+      if (!IS_WIN) {
+        try { process.kill(pid, "SIGTERM"); resolve(true); } catch { resolve(false); }
+        return;
+      }
       execFile("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", cmd],
         { windowsHide: true, timeout: 5_000 }, (err) => resolve(!err));
     });
@@ -2609,7 +2722,7 @@ export async function apply(ctx: Context) {
       const dir = which === "root" ? modelsDir : which === "refs" ? (allowDirs()[0] || "") : join(modelsDir, "voices");
       if (!dir) return replyJson(res, 400, { ok: false, error: "没有可打开的目录：启动参数里没有 --allow-path。" });
       if (!existsSync(dir)) return replyJson(res, 404, { ok: false, error: "目录不存在：" + dir });
-      spawn("explorer.exe", [dir], { detached: true, stdio: "ignore" }).unref();
+      spawn(IS_WIN ? "explorer.exe" : "xdg-open", [dir], { detached: true, stdio: "ignore" }).unref();
       return replyJson(res, 200, { ok: true, dir });
     } catch (error: any) {
       return replyJson(res, 500, { ok: false, error: error?.message ?? String(error) });
