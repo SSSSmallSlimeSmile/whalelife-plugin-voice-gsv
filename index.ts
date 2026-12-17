@@ -40,8 +40,6 @@ const DEFAULTS = {
   speed: 1.1,
   voice: "",
   voice_name: "",
-  /** 情绪由谁选：manual = 调用方写「名字@情绪」自己选（默认）；model = 让对话模型按文字挑一个。 */
-  tone_mode: "manual",
   /** 挑情绪用的对话模型 id；空 = 用宿主第一个可用的对话模型。 */
   tone_model: "",
   /** 让对话模型挑情绪最多等多久（毫秒）；超时就当它没给出决定。 */
@@ -1389,9 +1387,9 @@ export async function apply(ctx: Context) {
   }
 
   /** 在音色库里按键找：先精确认键；没带「@」时按名字找（优先没情绪的，其次第一条有情绪的）。
-   *  「名字@auto」= 不锁定情绪（每次由调用方挑），按名字找、回落本色。 */
+   *  「名字@auto」/「名字@random」= 不锁定具体情绪，按名字找、回落本色。 */
   function findVoice(list: any[], want: string): any {
-    const key = String(want || "").trim().replace(/@auto$/i, "");
+    const key = String(want || "").trim().replace(/@(auto|random)$/i, "");
     if (!key) return undefined;
     const usable = (Array.isArray(list) ? list : []).filter((one) => one && String(one.ref_audio || ""));
     const exact = usable.find((one) => voiceKey(one) === key);
@@ -1430,16 +1428,14 @@ export async function apply(ctx: Context) {
     };
   }
 
-  /** 情绪（情绪）选择。
+  /** 情绪选择：档位直接写在 voice_name / 调用方传的 voice 里，没有单独的情绪模式开关。
    *  嗓子引擎没有 emotion 参数，情绪全靠参考音带：库里每个「名字@情绪」条目各配一段带那种口气的参考音。
-   *  优先级：① 调用方明确写「名字@情绪」；② 选了 auto：tone_mode=model 先让对话模型挑；③ auto 挑不出 / 失败 → 随机抽一条；
-   *        ④ 选的是「本色 · 不带情绪」→ 一律本色，模型和随机都不插手。
-   *  - ① 明确「名字@情绪」：两种模式都照它来。
-   *  - 本色「名字」（不带 @）：就本色，不调模型、不随机。
-   *  - auto + model：模型挑到就用；模型答「无」= 本色；没模型 / 调用失败 = 随机。
-   *  - auto + manual：直接随机抽一条该音色已有情绪。
-   *  - 该音色一条情绪都没存过 → 本色（没得挑）。
-   *  2026-12-16：改为「本色就本色，只有 auto 才回退到随机」。 */
+   *  规则（手动永远优先）：
+   *  - ① 明确写「名字@情绪」→ 照它来。
+   *  - ② 「名字@auto」→ 对话模型按文字挑；挑不到 / 答「无」/ 失败 → 本色。
+   *  - ③ 「名字@random」→ 从该音色已有情绪里随机抽一条（避开上一次用过的）。
+   *  - ④ 只写「名字」（不带 @）→ 本色。
+   *  - 该音色一条情绪都没存过 → 本色。 */
   const toneCache = new Map<string, string>();
   /** 每个音色上一次用的情绪：随机时先避开它，别连着几轮同一个调。 */
   const lastTonePick = new Map<string, string>();
@@ -1453,7 +1449,7 @@ export async function apply(ctx: Context) {
     for (const one of Array.isArray(list) ? list : []) {
       if (String(one?.name || "").trim() !== base) continue;
       const t = String(one?.tone || "").trim();
-      if (t && t.toLowerCase() !== "auto" && seen.indexOf(t) < 0) seen.push(t);
+      if (t && t.toLowerCase() !== "auto" && t.toLowerCase() !== "random" && seen.indexOf(t) < 0) seen.push(t);
     }
     return seen;
   }
@@ -1490,7 +1486,7 @@ export async function apply(ctx: Context) {
       }
       const pick = matched ?? choices[0];
       if (!pick) {
-        ctx.logger?.warn?.("嗓子：没有可用的对话模型，这一句按随机情绪念");
+        ctx.logger?.warn?.("嗓子：没有可用的对话模型，这一句按本色念");
         return null;
       }
       const controller = new AbortController();
@@ -1525,7 +1521,7 @@ export async function apply(ctx: Context) {
       toneCache.set(sig, chosen);
       return chosen;
     } catch (error: any) {
-      ctx.logger?.warn?.(`嗓子：模型挑情绪失败，这一句按随机情绪念（${error?.message ?? error}）`);
+      ctx.logger?.warn?.(`嗓子：模型挑情绪失败，这一句按本色念（${error?.message ?? error}）`);
       return null;
     }
   }
@@ -1582,38 +1578,39 @@ export async function apply(ctx: Context) {
       return null;
     }
   }
-  /** 这一次念，实际用哪个 voice 名（可能带 @情绪）。见上面 tone_mode 的说明。 */
+  /** 这一次念，实际用哪个 voice 名（可能带 @情绪）。见上面「情绪选择」的说明。 */
   async function resolveTone(cfg: Config, text: string, voiceName?: string): Promise<string | undefined> {
     const want = String(voiceName ?? "").trim();
     const effective = want || String(cfg.voice_name || "").trim();
     const parts = splitVoiceWant(effective);
-    const isAuto = parts.tone.toLowerCase() === "auto";
-    // ① 明确写了一个情绪（不是 auto）→ 照它来
-    if (parts.tone && !isAuto) {
+    const tone = parts.tone.toLowerCase();
+    // ① 明确写了一个情绪（不是 auto / random）→ 照它来：手动永远优先
+    if (parts.tone && tone !== "auto" && tone !== "random") {
       if (parts.base) lastTonePick.set(parts.base, parts.tone);
       return effective || voiceName;
     }
     if (!parts.base) return voiceName;
-    // ② 选的是「本色 · 不带情绪」→ 就本色；模型不插手，也不随机
-    if (!isAuto) return voiceName;
     const list: any[] = Array.isArray(cfg.voices) ? cfg.voices : [];
     const tones = tonesOfBase(list, parts.base);
-    if (!tones.length) return voiceName;
-    // ③ auto + tone_mode = model：先让对话模型挑；挑到就用，模型答「无」= 本色
-    if (cfg.tone_mode === "model") {
+    if (!tones.length) return parts.base;
+    // ② auto → 对话模型挑；挑到就用，答「无」/ 无模型 / 失败 → 本色
+    if (tone === "auto") {
       const quick = quickTone(text, tones);
       if (quick) { lastTonePick.set(parts.base, quick); return `${parts.base}@${quick}`; }
       const picked = await pickToneByModel(cfg, parts.base, tones, text);
       if (picked) { lastTonePick.set(parts.base, picked); return `${parts.base}@${picked}`; }
-      if (picked === "") return voiceName;
+      return parts.base;
     }
-    // ④ 剩下的（manual 的 @auto，或 model 没给出决定）→ 随机抽一条该音色的情绪。
-    // 先避开上一次用过的（情绪多于一种时），别连着几轮念同一个调。
-    const lastPick = lastTonePick.get(parts.base);
-    const pool = tones.length > 1 && lastPick ? tones.filter((t) => t !== lastPick) : tones;
-    const chosen = pool[Math.floor(Math.random() * pool.length)] || tones[0];
-    lastTonePick.set(parts.base, chosen);
-    return `${parts.base}@${chosen}`;
+    // ③ random → 从该音色已有情绪里随机抽一条（避开上一次用过的）
+    if (tone === "random") {
+      const lastPick = lastTonePick.get(parts.base);
+      const pool = tones.length > 1 && lastPick ? tones.filter((t) => t !== lastPick) : tones;
+      const chosen = pool[Math.floor(Math.random() * pool.length)] || tones[0];
+      lastTonePick.set(parts.base, chosen);
+      return `${parts.base}@${chosen}`;
+    }
+    // ④ 没有 @（本色）→ 本色
+    return parts.base;
   }
 
   // ── 自动造情绪：库里没有的情绪 → 素材库找一条 → 零样本克隆（不用训练）→ 入库 → 试合成 ──
@@ -1714,7 +1711,7 @@ export async function apply(ctx: Context) {
     const tone = String(toneIn || "").trim().replace(/[@\s]/g, "").slice(0, 16);
     const hint = String(hintIn ?? "").trim().slice(0, 200);
     if (!base || !tone) return { ok: false, reason: "缺音色名或情绪名" };
-    if (tone.toLowerCase() === "auto") return { ok: false, reason: "auto 不是情绪名" };
+    if (tone.toLowerCase() === "auto" || tone.toLowerCase() === "random") return { ok: false, reason: `${tone} 不是情绪名` };
     const list: any[] = Array.isArray(now.voices) ? (now.voices as any[]) : [];
     if (list.some((v: any) => String(v?.name ?? "").trim() === base && String(v?.tone ?? "").trim() === tone)) {
       return { ok: true, existed: true, voice: `${base}@${tone}` };
@@ -1802,7 +1799,7 @@ export async function apply(ctx: Context) {
     const at = want.indexOf("@");
     const base = want.slice(0, at).trim();
     const tone = want.slice(at + 1).trim();
-    if (!base || !tone || tone.toLowerCase() === "auto") return wantValue;
+    if (!base || !tone || tone.toLowerCase() === "auto" || tone.toLowerCase() === "random") return wantValue;
     const now = (await reload().catch(() => null)) ?? cfg;
     const list: any[] = Array.isArray(now.voices) ? (now.voices as any[]) : [];
     const hit = list.some((v: any) => String(v?.name ?? "").trim() === base && String(v?.tone ?? "").trim() === tone);
@@ -2460,7 +2457,7 @@ export async function apply(ctx: Context) {
     let partVoices: string[] | null = null;
     const wantVoice = String(voiceName ?? "").trim() || String(cfg.voice_name || "").trim();
     const wantParts = splitVoiceWant(wantVoice);
-    if (wantParts.tone.toLowerCase() === "auto" && cfg.tone_mode === "model" && parts.length > 1) {
+    if (wantParts.tone.toLowerCase() === "auto" && parts.length > 1) {
       const tones = tonesOfBase(Array.isArray(cfg.voices) ? (cfg.voices as any[]) : [], wantParts.base);
       if (tones.length > 1) {
         const each = await pickTonesByModelSegments(cfg, wantParts.base, tones, parts);
@@ -3401,8 +3398,8 @@ export async function apply(ctx: Context) {
     }
   });
 
-  // 给别的插件用：按当前 tone_mode 决定这一句用哪个 voice 键（可能带 @情绪）。
-  // 和网页念共用上面那套 resolveTone —— 两条路选的情绪才一样。manual 模式原样返回，model 模式让对话模型挑。勘 2026-12-16
+  // 给别的插件用：按 voice 键里的档位（情绪 / @auto / @random / 本色）决定这一句用哪个 voice 键（可能带 @情绪）。
+  // 和网页念共用上面那套 resolveTone —— 两条路选的情绪才一样。
   ctx.provide?.("voice.tone", {
     apiVersion: "1.0.0",
     // 库里没有的情绪现找素材造一条（零样本，不用训练）。返回 { ok, voice, existed?, reason? }。勘 2026-12-18
@@ -3425,7 +3422,7 @@ export async function apply(ctx: Context) {
       }
     },
     // 分段挑：给一串 text 段，返回每段该用的 voice 键（可能带 @情绪），长度与 parts 一致。
-    // model 模式 + auto 时只调一次模型（pickTonesByModelSegments）；其它按 resolveTone 逐段来。
+    // 语音键是 auto 时只调一次模型（pickTonesByModelSegments）；其它按 resolveTone 逐段来。
     pickMany: async (parts: string[], voiceName?: string): Promise<string[]> => {
       const list = Array.isArray(parts) ? parts.map((x: any) => String(x ?? "")) : [];
       const now = (await reload().catch(() => null)) ?? cfg;
@@ -3438,9 +3435,7 @@ export async function apply(ctx: Context) {
         const voices = Array.isArray(now.voices) ? (now.voices as any[]) : [];
         const tones = tonesOfBase(voices, vp.base);
         if (!tones.length) return same;
-        // 情绪模式是「手动」时不分段挑：整句交给 pick 那一路（manual + @auto = 整句随机一条）。勘 2026-12-18
-        if (now.tone_mode !== "model") return same;
-        if (now.tone_mode === "model" && list.length > 1) {
+        if (list.length > 1) {
           const each = await pickTonesByModelSegments(now, vp.base, tones, list);
           if (each) return each.map((t) => (t ? `${vp.base}@${t}` : vp.base));
         }

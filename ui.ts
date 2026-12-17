@@ -95,7 +95,6 @@ export function sanitize(input: any): { top: Record<string, unknown>; gsv: Recor
     const value = text(src.voice_name);
     if (!value || /^[^\s]{1,40}$/.test(value)) top.voice_name = value;
   }
-  if ("tone_mode" in src) top.tone_mode = text(src.tone_mode) === "model" ? "model" : "manual";
   if ("tone_model" in src) {
     const value = text(src.tone_model);
     if (!value || /^[A-Za-z0-9_.:-]{1,80}$/.test(value)) top.tone_model = value;
@@ -146,7 +145,7 @@ export function sanitize(input: any): { top: Record<string, unknown>; gsv: Recor
       .filter((one: any) => one && typeof one === "object")
       .map((one: any) => ({
         name: text(one.name).replace(/@/g, "").slice(0, 40),
-        tone: (() => { const t = text(one.tone).replace(/[@\s]/g, "").slice(0, 16); return t.toLowerCase() === "auto" ? "" : t; })(),
+        tone: (() => { const t = text(one.tone).replace(/[@\s]/g, "").slice(0, 16); return t.toLowerCase() === "auto" || t.toLowerCase() === "random" ? "" : t; })(),
         ref_audio: text(one.ref_audio),
         prompt_text: text(one.prompt_text),
         prompt_lang: /^[A-Za-z_]{2,12}$/.test(text(one.prompt_lang)) ? text(one.prompt_lang) : "zh",
@@ -469,18 +468,17 @@ export function renderPage(cfg: any, status: any = {}, ttsList: any[] = [], abou
   const voiceBaseOpts = ['<option value="">（不用库，用下面手填的）</option>']
     .concat(vBases.map((b) => `<option value="${esc(b)}"${b === voiceBaseNow ? " selected" : ""}>${esc(b)}</option>`))
     .join("");
-  const voiceToneOpts = ['<option value="">（本色，不带情绪）</option>', `<option value="auto"${voiceToneNow === "auto" ? " selected" : ""}>auto（自动：模型挑，挑不出随机）</option>`]
+  const voiceToneOpts = ['<option value="">（本色，不带情绪）</option>', `<option value="auto"${voiceToneNow === "auto" ? " selected" : ""}>auto（模型挑，挑不出就本色）</option>`, `<option value="random"${voiceToneNow === "random" ? " selected" : ""}>random（随机抽一条）</option>`]
     .concat((vTones[voiceBaseNow] || []).map((t) => `<option value="${esc(t)}"${t === voiceToneNow ? " selected" : ""}>${esc(t)}</option>`))
     .join("");
   const tuneBaseOpts = ['<option value="">（当前配置的音色）</option>']
     .concat(vBases.map((b) => `<option value="${esc(b)}">${esc(b)}</option>`))
     .join("");
-  const tuneToneOpts = '<option value="">（本色，不带情绪）</option><option value="auto">auto（自动：模型挑，挑不出随机）</option>';
+  const tuneToneOpts = '<option value="">（本色，不带情绪）</option><option value="auto">auto（模型挑，挑不出就本色）</option><option value="random">random（随机抽一条）</option>';
   const tuneLangNow = String(c.text_lang || "auto");
   const tuneLangOpts = ["auto", "zh", "en", "ja", "ko", "yue"]
     .map((v) => `<option value="${v}"${v === tuneLangNow ? " selected" : ""}>${v}</option>`)
     .join("");
-  const toneModeNow = (c as any).tone_mode === "model" ? "model" : "manual";
   const toneModelNow = String((c as any).tone_model || "").trim();
   const toneTimeoutNow = (() => { const n = Number((c as any).tone_timeout_ms); return Number.isFinite(n) && n > 0 ? Math.round(n) : 8000; })();
   const shortRetryNow = (() => { const n = Number((c as any).short_retry); return Number.isFinite(n) && n >= 0 ? Math.min(4, Math.round(n)) : 0; })();
@@ -605,27 +603,22 @@ export function renderPage(cfg: any, status: any = {}, ttsList: any[] = [], abou
 </section>
 
 <section class="pg-pg" id="pg-tone" hidden>
-<p class="pg-tip">嗓子引擎没有情绪参数，情绪全靠参考音带：库里每个「音色@情绪」条目各配一段带那种口气的参考音（在「音色」页存）。这一页决定念的时候由谁来挑情绪。</p>
+<p class="pg-tip">嗓子引擎没有情绪参数，情绪全靠参考音带：库里每个「音色@情绪」条目各配一段带那种口气的参考音（在「音色」页存）。念的时候用哪一种，由「音色」页选的档位（本色 / auto / random / 具体情绪）决定。</p>
 
 <div class="pg-item"><div class="pg-row">
-  <label class="pg-label" for="tone_mode">情绪由谁选</label>
-  <select id="tone_mode">
-    <option value="manual"${toneModeNow === "manual" ? " selected" : ""}>手动 · 调用方写「名字@情绪」自己选（默认）</option>
-    <option value="model"${toneModeNow === "model" ? " selected" : ""}>自动 · 让对话模型按要念的文字挑一个情绪</option>
-  </select>
-  <p class="pg-hint">优先级：<b>调用方明确写「名字@情绪」＞ 选 auto 时的对话模型挑 ＞ auto 随机；选「本色 · 不带情绪」就一律本色</b>。<br>「手动」：写 <code>小满@撒娇</code> 就用撒娇；写 <code>@auto</code> 从该音色已有情绪里随机抽一条；只写音色名就是本色（不随机、不调模型）。<br>「自动」：只有选了 auto 才交给下面的对话模型挑；模型答「无」= 本色，挑不出或调用失败就随机抽一条。选本色仍然一律本色。</p>
+  <p class="pg-sub">情绪怎么选（规则）</p>
+  <p class="pg-hint"><b>手动永远优先</b>：写 <code>furina@撒娇</code> 就直接用撒娇。<br>「音色」页选的档位决定不写具体情绪时怎么办：<br>· <b>本色</b>（不带 @）：不指定 = 本色，不调模型、不随机<br>· <b>auto</b>：不指定 = 让下面的对话模型按要念的文字挑；挑不出 / 答「无」/ 失败 = 本色<br>· <b>random</b>：不指定 = 从该音色已有情绪里随机抽一条（避开上一次用过的）<br>调用方也可以明确写 <code>furina@auto</code> / <code>furina@random</code>，含义同上。</p>
 </div></div>
-
 <div class="pg-item"><div class="pg-row">
   <label class="pg-label" for="tone_model">挑情绪的对话模型</label>
   <select id="tone_model">${toneModelOpts}</select>
-  <p class="pg-hint">只在「情绪由谁选 = 自动」时用到。默认用宿主第一个可用的对话模型。改动要保存。</p>
+  <p class="pg-hint">只在档位是 auto 时用到。默认用宿主第一个可用的对话模型。改动要保存。</p>
 </div></div>
 
 <div class="pg-item"><div class="pg-row">
   <label class="pg-label" for="tone_timeout_ms">挑情绪最多等多久（毫秒）</label>
   <input type="number" id="tone_timeout_ms" min="200" max="30000" step="100" value="${toneTimeoutNow}">
-  <p class="pg-hint">默认 8000（8 秒）。模型在这段时间里没给答复，就当它没给出决定（选 auto 时会落到随机）。带明显情绪词的句子（哈哈 / 气死 / 呜呜…）不走模型，直接挑对应情绪，不占这段时间。</p>
+  <p class="pg-hint">默认 8000（8 秒）。模型在这段时间里没给答复，就当它没给出决定（按本色念）。带明显情绪词的句子（哈哈 / 气死 / 呜呜…）不走模型，直接挑对应情绪，不占这段时间。</p>
 </div></div>
 
 <div class="pg-item"><div class="pg-row">
@@ -902,12 +895,12 @@ function voiceFillTone(f, want) {
   const base = $(f.base).value;
   const tones = voiceTones(base);
   const sel = $(f.tone);
-  sel.innerHTML = '<option value="">（本色，不带情绪）</option><option value="auto">auto（自动：模型挑，挑不出随机）</option>' + tones.map(function (t) {
+  sel.innerHTML = '<option value="">（本色，不带情绪）</option><option value="auto">auto（模型挑，挑不出就本色）</option><option value="random">random（随机抽一条）</option>' + tones.map(function (t) {
     return '<option value="' + esc(t) + '">' + esc(t) + "</option>";
   }).join("");
   sel.disabled = !base;
   const w = String(want || "");
-  sel.value = w === "auto" || tones.indexOf(w) >= 0 ? w : "";
+  sel.value = w === "auto" || w === "random" || tones.indexOf(w) >= 0 ? w : "";
   $(f.hidden).value = base ? base + (sel.value ? "@" + sel.value : "") : "";
 }
 function voiceFill(f, key) {
@@ -1180,7 +1173,7 @@ $("save_voice").onclick = async () => {
   const ref = $("new_ref").value.trim();
   if (!name || !ref) return show("err", "音色名和参考音频都得填。");
   let tone = ($("new_tone").value || "").trim().replace(/[@\\s]/g, "");
-  if (tone.toLowerCase() === "auto") tone = "";
+  if (tone.toLowerCase() === "auto" || tone.toLowerCase() === "random") tone = "";
   var pm = {};
   String(($("new_params") && $("new_params").value) || "").split(/[,，;；\\s]+/).forEach(function (kv) {
     var m = /^([a-z_]+)=(-?[0-9.]+)$/.exec(String(kv).trim().toLowerCase());
@@ -1341,7 +1334,7 @@ $("rename_voice").onclick = async function () {
   var t = prompt("情绪（留空 = 本色）", hit.tone || "");
   if (t === null) return;
   t = String(t).trim().replace(/[@\s]/g, "");
-  if (t.toLowerCase() === "auto") t = "";
+  if (t.toLowerCase() === "auto" || t.toLowerCase() === "random") t = "";
   hit.name = n;
   hit.tone = t;
   voiceSel = vKey(hit);
@@ -1415,8 +1408,7 @@ async function saveAll() {
       prompt_text: $("prompt_text").value,
       speed: $("speed").value,
       voice_name: $("voice_name").value,
-      tone_mode: $("tone_mode").value,
-      tone_model: $("tone_model").value,
+        tone_model: $("tone_model").value,
       tone_timeout_ms: $("tone_timeout_ms").value,
       short_retry: $("short_retry").value,
       tail_silence_ms: $("tail_silence_ms").value,
