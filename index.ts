@@ -1918,7 +1918,7 @@ export async function apply(ctx: Context) {
       while (at + 8 <= buf.length) {
         const id = buf.toString("ascii", at, at + 4);
         const size = buf.readUInt32LE(at + 4);
-        if (id === "fmt ") fmt = { channels: buf.readUInt16LE(at + 2), rate: buf.readUInt32LE(at + 4), bits: buf.readUInt16LE(at + 14) };
+        if (id === "fmt ") fmt = { channels: buf.readUInt16LE(at + 10), rate: buf.readUInt32LE(at + 12), bits: buf.readUInt16LE(at + 22) };
         else if (id === "data") { dataAt = at + 8; dataSize = Math.min(size, buf.length - at - 8); break; }
         at += 8 + size + (size % 2);
       }
@@ -3207,6 +3207,8 @@ export async function apply(ctx: Context) {
         const voices = Array.isArray(now.voices) ? (now.voices as any[]) : [];
         const tones = tonesOfBase(voices, vp.base);
         if (!tones.length) return same;
+        // 情绪模式是「手动」时不分段挑：整句交给 pick 那一路（manual + @auto = 整句随机一条）。勘 2026-12-18
+        if (now.tone_mode !== "model") return same;
         if (now.tone_mode === "model" && list.length > 1) {
           const each = await pickTonesByModelSegments(now, vp.base, tones, list);
           if (each) return each.map((t) => (t ? `${vp.base}@${t}` : vp.base));
