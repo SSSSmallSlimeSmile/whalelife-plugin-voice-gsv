@@ -1617,8 +1617,10 @@ const PGTABS = Array.prototype.slice.call(document.querySelectorAll(".pg-tab"));
 function pageShow(id) {
   PGTABS.forEach(function (btn) { btn.classList.toggle("on", btn.dataset.pg === id); });
   Array.prototype.forEach.call(document.querySelectorAll(".pg-pg"), function (sec) { sec.hidden = sec.id !== id; });
+  try { localStorage.setItem("vg-last-pg", id); } catch (e) {}
 }
 PGTABS.forEach(function (btn) { btn.onclick = function () { pageShow(btn.dataset.pg); if (btn.dataset.pg === "pg-tone") refreshToneParamsText(); }; });
+try { var _lastPg = localStorage.getItem("vg-last-pg"); if (_lastPg && document.getElementById(_lastPg)) pageShow(_lastPg); } catch (e) {}
 var TR_TIMER = null;
 var TR_JOBS = [];
 function trShow(kind, text) {
