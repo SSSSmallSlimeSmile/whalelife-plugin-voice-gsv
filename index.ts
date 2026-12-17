@@ -2799,7 +2799,8 @@ export async function apply(ctx: Context) {
   });
 
   // 试听参考音：只放行 --allow-path 目录下的 .wav，返回二进制（给页面 <audio> 用）。
-  ctx.web.api("/plugins/voice-gsv/ref-audio", async (req: any, res: any) => {
+  // 试听参考音走 <audio src> 的 GET；ctx.web.api 只注册 POST，所以这条挂在 page（GET）上，不传 entry 就不进导航。勘 2026-12-18
+  ctx.web.page("/plugins/voice-gsv/ref-audio", async (req: any, res: any) => {
     try {
       const u = new URL(String(req?.url ?? ""), "http://x");
       const want = String(u.searchParams.get("path") ?? "").trim();
