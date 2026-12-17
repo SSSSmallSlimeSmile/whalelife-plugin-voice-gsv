@@ -1,9 +1,17 @@
 # 变更日志
 
-## 未发布
+## 0.7.13
 
-- 自动造情绪（`voice.tone.ensure` / `POST /plugins/voice-gsv/tone/ensure`）：库里没有的情绪 → 素材库找参考音（关键词/对话模型挑）→ 入库 → 试合成 → 失败撤回。QQ 群 `[[say@情绪名=一句描述:…]]` 会走这条路。
-- 素材库根目录可配：`tone_source_dir`（默认 `K:\GPT-SoVITS\genshin`）
+- 自动造情绪（`voice.tone.ensure` / `POST /plugins/voice-gsv/tone/ensure`）：库里没有的情绪 → 素材库找参考音（关键词/对话模型挑）→ 入库 → 试合成 → 失败撤回。QQ 群 `[[say@情绪名=一句描述:…]]` 会走这条路
+- 素材库根目录可配：`tone_source_dir`（默认 `K:\GPT-SoVITS\genshin`），「情绪」页有输入框
+- 情绪选择改由「音色」档位决定，去掉 `tone_mode`：明确情绪 > `@auto`（模型挑，挑不出/失败回本色）> `@random`（随机，避开上一次）> 本色；手动永远优先
+- QQ 群一句里换多种情绪：`[[say@傲娇:一句|邪魅:二句|撒娇:三句]]`（最多 4 段，每段「情绪:文字」）
+- 短句多抽次数可配：`short_retry`（默认 0 = 只合一遍）
+- 末尾静音可配：`tail_silence_ms`（默认 300ms）；修掉 fmt 偏移写错导致静音从未补上
+- 试听参考音改挂 GET 路由（`ctx.web.api` 只注册 POST，`<audio>` 不再 404）
+- 「情绪」页的「情绪 → 采样参数预设」块补回 pg-tone 内（原来多了一个 `</section>`）
+- 页面记住上次停留的页签，刷新后不跳回「念出来」
+- 失败路径修补：`tone/ensure` 的音色名 / 情绪名只许中文、字母、数字、`_`、`-`（挡掉 `../` 穿出参考音目录），且音色必须是库里已有的；「现造情绪」整段串行（并发两次不再互相覆盖 voices）；`pickToneSourceByModel` 的 max_tokens 12 → 256（推理模型会把 12 个 token 全花在思考上）；素材库的语言列读进 `prompt_lang`；云端引擎下不现造；`speak` 刚现造出来的情绪会重读配置（第一句不再报「没有这个音色」）
 
 ## 0.7.12
 

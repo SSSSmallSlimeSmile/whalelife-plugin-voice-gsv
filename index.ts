@@ -1656,11 +1656,11 @@ export async function apply(ctx: Context) {
     } catch { return 0; }
   }
   /** 素材库里这条音色的候选行（wav 在、文本 4–30 字）——时长等选出来再量，别在这 1300 条上全读。 */
-  function readToneSource(base: string): { path: string; text: string }[] {
+  function readToneSource(base: string): { path: string; text: string; lang: string }[] {
     const dir = String((cfg as any).tone_source_dir || "K:\\GPT-SoVITS\\genshin");
     const file = join(dir, base, "list.txt");
     if (!existsSync(file)) return [];
-    const out: { path: string; text: string }[] = [];
+    const out: { path: string; text: string; lang: string }[] = [];
     for (const line of readFileSync(file, "utf8").split(/\r?\n/)) {
       const parts = line.split("|");
       if (parts.length < 4) continue;
@@ -1668,7 +1668,9 @@ export async function apply(ctx: Context) {
       const text = parts[parts.length - 1].trim();
       if (!wav || !existsSync(wav)) continue;
       if (text.length < 4 || text.length > 30) continue;
-      out.push({ path: wav, text });
+      const langRaw = String(parts[2] || "").trim().toUpperCase();
+      const lang = langRaw === "EN" ? "en" : langRaw === "JA" || langRaw === "JP" ? "ja" : "zh";
+      out.push({ path: wav, text, lang });
     }
     return out;
   }
@@ -1687,7 +1689,7 @@ export async function apply(ctx: Context) {
       try {
         reply = await ctx.llm.chat({
           model: pick.id,
-          max_tokens: 12,
+          max_tokens: 256,
           signal: controller.signal,
           messages: [
             { role: "system", content: `下面是一个配音素材库里的台词片段，每行前面是编号。要挑一条说话口气最像「${tone}」${hint ? `（${hint}）` : ""}的。只回答编号，不要解释、不要标点；没有合适的就回答 0。` },
@@ -1704,15 +1706,29 @@ export async function apply(ctx: Context) {
       return n - 1;
     } catch { return -1; }
   }
-  /** 库里没有就现造一条：找素材 → 入库 → 试合成。返回 { ok, voice?, existed?, reason? }。 */
-  async function ensureTone(baseIn: string, toneIn: string, hintIn?: string): Promise<any> {
+  /** 「现造情绪」一次只跑一个：读 voices → 写 config → 试合成 整段串行，免得两个一起造时后写的把先写的盖掉。 */
+  let ensureToneChain: Promise<any> = Promise.resolve();
+  function ensureTone(baseIn: string, toneIn: string, hintIn?: string): Promise<any> {
+    const run = ensureToneChain.then(() => ensureToneInner(baseIn, toneIn, hintIn), () => ensureToneInner(baseIn, toneIn, hintIn));
+    ensureToneChain = run.catch(() => null);
+    return run;
+  }
+  async function ensureToneInner(baseIn: string, toneIn: string, hintIn?: string): Promise<any> {
     const now = (await reload().catch(() => null)) ?? cfg;
     const base = String(baseIn || "").trim();
     const tone = String(toneIn || "").trim().replace(/[@\s]/g, "").slice(0, 16);
     const hint = String(hintIn ?? "").trim().slice(0, 200);
     if (!base || !tone) return { ok: false, reason: "缺音色名或情绪名" };
     if (tone.toLowerCase() === "auto" || tone.toLowerCase() === "random") return { ok: false, reason: `${tone} 不是情绪名` };
+    // 两个名字都会被拼进参考音的文件名/目录：只许中文、字母、数字、_、-，挡掉 ../ 之类穿出目录
+    if (!/^[A-Za-z0-9\u4e00-\u9fff_-]{1,16}$/.test(tone) || !/^[A-Za-z0-9\u4e00-\u9fff_-]{1,40}$/.test(base)) {
+      return { ok: false, reason: "音色名或情绪名里有不支持的字符（只许中文、字母、数字、_ 与 -）" };
+    }
     const list: any[] = Array.isArray(now.voices) ? (now.voices as any[]) : [];
+    if (!list.some((v: any) => String(v?.name ?? "").trim() === base)) {
+      return { ok: false, reason: `库里没有音色「${base}」，先在「音色」页给它存一条参考音` };
+    }
+    if (!engineIsLocal(now)) return { ok: false, reason: "当前合成走云端引擎，新情绪的参考音用不上，不现造" };
     if (list.some((v: any) => String(v?.name ?? "").trim() === base && String(v?.tone ?? "").trim() === tone)) {
       return { ok: true, existed: true, voice: `${base}@${tone}` };
     }
@@ -1728,7 +1744,7 @@ export async function apply(ctx: Context) {
     // ① 关键词命中：在命中的前 60 条里量时长，挑最长的那条（参考音长一点更稳）
     const kws = toneKeywords(tone, hint);
     const hits = src.filter((one) => kws.some((k) => one.text.toLowerCase().indexOf(k) >= 0));
-    let chosen: { path: string; text: string; seconds: number } | null = null;
+    let chosen: { path: string; text: string; seconds: number; lang?: string } | null = null;
     let how = "";
     if (hits.length) {
       // 命中的词越多越像；同分取更长的。只碰上一两个虚词（「有点」）的那种不算数，交给模型挑。
@@ -1773,7 +1789,7 @@ export async function apply(ctx: Context) {
     for (let i = 2; existsSync(dest) && i < 30; i += 1) dest = join(destDir, `${base}_tone_${tone}_${i}.wav`);
     await writeFile(dest, readFileSync(chosen.path));
     const raw = await readSettings();
-    const nextVoices = [...(Array.isArray(raw.voices) ? raw.voices : []), { name: base, tone, ref_audio: dest, prompt_text: chosen.text, prompt_lang: "zh" }];
+    const nextVoices = [...(Array.isArray(raw.voices) ? raw.voices : []), { name: base, tone, ref_audio: dest, prompt_text: chosen.text, prompt_lang: String(chosen.lang || "zh") }];
     await ctx.config.save("config.json", { ...raw, voices: nextVoices });
     const again = (await reload().catch(() => null)) ?? now;
 
@@ -1792,23 +1808,23 @@ export async function apply(ctx: Context) {
     }
   }
 
-  /** 调用方写了「名字@情绪」而库里没有 → 先试自动造一条（ensureTone）。造不出来原样返回（后面 resolveVoice 会照常报错）。 */
-  async function ensureVoiceToneIfUnknown(wantValue?: string): Promise<string | undefined> {
+  /** 调用方写了「名字@情绪」而库里没有 → 先试自动造一条（ensureTone）。返 { voice, created }：created 为真说明刚入库，调用方要重读配置。 */
+  async function ensureVoiceToneIfUnknown(wantValue?: string): Promise<{ voice?: string; created: boolean }> {
     const want = String(wantValue ?? "").trim();
-    if (!want || want.indexOf("@") < 0) return wantValue;
+    if (!want || want.indexOf("@") < 0) return { voice: wantValue, created: false };
     const at = want.indexOf("@");
     const base = want.slice(0, at).trim();
     const tone = want.slice(at + 1).trim();
-    if (!base || !tone || tone.toLowerCase() === "auto" || tone.toLowerCase() === "random") return wantValue;
+    if (!base || !tone || tone.toLowerCase() === "auto" || tone.toLowerCase() === "random") return { voice: wantValue, created: false };
     const now = (await reload().catch(() => null)) ?? cfg;
     const list: any[] = Array.isArray(now.voices) ? (now.voices as any[]) : [];
     const hit = list.some((v: any) => String(v?.name ?? "").trim() === base && String(v?.tone ?? "").trim() === tone);
-    if (hit) return wantValue;
+    if (hit) return { voice: wantValue, created: false };
     try {
       const got = await ensureTone(base, tone, "");
-      if (got?.ok) return String(got.voice || `${base}@${tone}`);
+      if (got?.ok) return { voice: String(got.voice || `${base}@${tone}`), created: !got.existed };
     } catch { /* 造不出就照原样，让后面的报错来说 */ }
-    return wantValue;
+    return { voice: wantValue, created: false };
   }
 
   /**
@@ -2571,9 +2587,10 @@ export async function apply(ctx: Context) {
       const wantPlay = args?.play !== false;
       const warn = staleVoice(cfg);
       // 写了库里没有的情绪：先试自动造一条（素材库找参考音 → 入库 → 试合成）。勘 2026-12-18
-      const wantVoice = await ensureVoiceToneIfUnknown(args?.voice);
+      const ensured = await ensureVoiceToneIfUnknown(args?.voice);
+      const wantVoice = ensured.voice;
       // 刚造出来的情绪要重读一次配置，不然下面这把 cfg 还是旧的（没有新条目）
-      if (String(wantVoice ?? "") !== String(args?.voice ?? "")) cfg = await reload();
+      if (ensured.created) cfg = await reload();
       if (!wantPlay) {
         const file = await speakOne(cfg, text, false, args?.speed, wantVoice);
         return `已生成：${text.slice(0, 40)}${text.length > 40 ? "…" : ""}\n把下面这行原样放进回复就能在页面里播放：\n[[voice:${file}]]${warn ? "\n注意：" + warn : ""}`;

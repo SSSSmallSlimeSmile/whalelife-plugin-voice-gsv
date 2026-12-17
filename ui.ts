@@ -111,6 +111,10 @@ export function sanitize(input: any): { top: Record<string, unknown>; gsv: Recor
     const n = numberOnly(src.tail_silence_ms);
     if (Number.isFinite(n) && n >= 0) top.tail_silence_ms = Math.min(2000, Math.max(0, Math.round(n)));
   }
+  if ("tone_source_dir" in src) {
+    const value = text(src.tone_source_dir);
+    if (value.length <= 300 && !/[<>|"]/.test(value)) top.tone_source_dir = value;
+  }
   if ("tune_presets" in src) {
     const list = Array.isArray(src.tune_presets) ? src.tune_presets : [];
     const kept: { name: string; params: Record<string, unknown> }[] = [];
@@ -144,8 +148,8 @@ export function sanitize(input: any): { top: Record<string, unknown>; gsv: Recor
     top.voices = list
       .filter((one: any) => one && typeof one === "object")
       .map((one: any) => ({
-        name: text(one.name).replace(/@/g, "").slice(0, 40),
-        tone: (() => { const t = text(one.tone).replace(/[@\s]/g, "").slice(0, 16); return t.toLowerCase() === "auto" || t.toLowerCase() === "random" ? "" : t; })(),
+        name: text(one.name).replace(/[\\/:*?"<>|@]/g, "").slice(0, 40),
+        tone: (() => { const t = text(one.tone).replace(/[\\/:*?"<>|@\s]/g, "").slice(0, 16); return t.toLowerCase() === "auto" || t.toLowerCase() === "random" ? "" : t; })(),
         ref_audio: text(one.ref_audio),
         prompt_text: text(one.prompt_text),
         prompt_lang: /^[A-Za-z_]{2,12}$/.test(text(one.prompt_lang)) ? text(one.prompt_lang) : "zh",
@@ -483,6 +487,7 @@ export function renderPage(cfg: any, status: any = {}, ttsList: any[] = [], abou
   const toneTimeoutNow = (() => { const n = Number((c as any).tone_timeout_ms); return Number.isFinite(n) && n > 0 ? Math.round(n) : 8000; })();
   const shortRetryNow = (() => { const n = Number((c as any).short_retry); return Number.isFinite(n) && n >= 0 ? Math.min(4, Math.round(n)) : 0; })();
   const tailSilenceNow = (() => { const n = Number((c as any).tail_silence_ms); return Number.isFinite(n) && n >= 0 ? Math.min(2000, Math.round(n)) : 300; })();
+  const toneSourceNow = String((c as any).tone_source_dir || "K:\\GPT-SoVITS\\genshin");
   const chatChoices: any[] = Array.isArray(chatList) ? chatList.filter((one: any) => one && one.callable !== false) : [];
   const toneModelOpts = ['<option value="">（用宿主第一个可用的对话模型）</option>']
     .concat(chatChoices.map((one: any) => {
@@ -631,6 +636,12 @@ export function renderPage(cfg: any, status: any = {}, ttsList: any[] = [], abou
   <label class="pg-label" for="tail_silence_ms">末尾补静音（毫秒）</label>
   <input type="number" id="tail_silence_ms" min="0" max="2000" step="50" value="${tailSilenceNow}">
   <p class="pg-hint">默认 300。合成完在末尾补一段静到零的空白，收尾听上去是说完，不是被切断。填 0 不补。</p>
+</div></div>
+
+<div class="pg-item"><div class="pg-row">
+  <label class="pg-label" for="tone_source_dir">情绪素材库根目录</label>
+  <input type="text" id="tone_source_dir" value="${esc(toneSourceNow)}">
+  <p class="pg-hint">「现造情绪」去这里找参考音：&lt;这个目录&gt;/&lt;音色&gt;/list.txt（每行 wav路径|角色|语言|文本）。默认 K:\GPT-SoVITS\genshin。改成别的目录前先确认里面有 list.txt。</p>
 </div></div>
 
 <div class="pg-item"><div class="pg-row">
@@ -1412,6 +1423,7 @@ async function saveAll() {
       tone_timeout_ms: $("tone_timeout_ms").value,
       short_retry: $("short_retry").value,
       tail_silence_ms: $("tail_silence_ms").value,
+      tone_source_dir: $("tone_source_dir").value,
       voices: VOICES,
       tune_presets: TUNE_PRESETS,
       webui_stop_on_exit: $("webui_stop_on_exit").checked,
