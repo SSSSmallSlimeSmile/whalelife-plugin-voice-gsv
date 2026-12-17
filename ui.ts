@@ -104,6 +104,34 @@ export function sanitize(input: any): { top: Record<string, unknown>; gsv: Recor
     const n = numberOnly(src.tone_timeout_ms);
     if (Number.isFinite(n) && n > 0) top.tone_timeout_ms = Math.min(30000, Math.max(200, Math.round(n)));
   }
+  if ("tune_presets" in src) {
+    const list = Array.isArray(src.tune_presets) ? src.tune_presets : [];
+    const kept: { name: string; params: Record<string, unknown> }[] = [];
+    const numSpec: [string, number, number, boolean][] = [
+      ["speed", 0.5, 2, false], ["sample_steps", 0, 32, true], ["temperature", 0, 2, false],
+      ["top_p", 0, 1, false], ["top_k", 0, 200, true], ["cfg_rate", 0, 3, false],
+      ["repetition_penalty", 0, 5, false], ["seed", -1, 2147483647, true],
+    ];
+    for (const one of list) {
+      if (!one || typeof one !== "object") continue;
+      const pname = text((one as any).name).replace(/[\s@<>]/g, "").slice(0, 24);
+      if (!pname) continue;
+      const rawp = (one as any).params && typeof (one as any).params === "object" ? (one as any).params : {};
+      const params: Record<string, unknown> = {};
+      for (const [k, mn, mx, int] of numSpec) {
+        const v = numberOnly(rawp[k]);
+        if (!Number.isFinite(v)) continue;
+        const c = Math.min(mx, Math.max(mn, v));
+        params[k] = int ? Math.round(c) : Math.round(c * 100) / 100;
+      }
+      if (/^(auto|zh|en|ja|ko|yue)$/.test(text(rawp.text_lang))) params.text_lang = text(rawp.text_lang);
+      if (/^cut[0-5]$/.test(text(rawp.text_split_method))) params.text_split_method = text(rawp.text_split_method);
+      if (/^(off|auto|f4|f8|f16)$/.test(text(rawp.dbcache))) params.dbcache = text(rawp.dbcache);
+      kept.push({ name: pname, params });
+      if (kept.length >= 20) break;
+    }
+    top.tune_presets = kept;
+  }
   if ("voices" in src) {
     const list = Array.isArray(src.voices) ? src.voices : [];
     top.voices = list
@@ -446,7 +474,7 @@ export function renderPage(cfg: any, status: any = {}, ttsList: any[] = [], abou
     .join("");
   const toneModeNow = (c as any).tone_mode === "model" ? "model" : "manual";
   const toneModelNow = String((c as any).tone_model || "").trim();
-  const toneTimeoutNow = (() => { const n = Number((c as any).tone_timeout_ms); return Number.isFinite(n) && n > 0 ? Math.round(n) : 2500; })();
+  const toneTimeoutNow = (() => { const n = Number((c as any).tone_timeout_ms); return Number.isFinite(n) && n > 0 ? Math.round(n) : 8000; })();
   const chatChoices: any[] = Array.isArray(chatList) ? chatList.filter((one: any) => one && one.callable !== false) : [];
   const toneModelOpts = ['<option value="">（用宿主第一个可用的对话模型）</option>']
     .concat(chatChoices.map((one: any) => {
@@ -535,12 +563,13 @@ export function renderPage(cfg: any, status: any = {}, ttsList: any[] = [], abou
 
 <p class="pg-sub">音色库 <span id="voice_count"></span></p>
 <div class="pg-pair">
-  <div class="pg-item"><div class="pg-row"><label class="pg-label">库里的嗓子</label><div id="voice_list"></div><div class="pg-hint" id="voice_detail" style="margin-top:6px"></div><div class="pg-btns" style="margin:10px 0 0"><button class="btn" type="button" id="del_voice">删掉选中的</button></div></div></div>
+  <div class="pg-item"><div class="pg-row"><label class="pg-label">库里的嗓子</label><div id="voice_list"></div><div class="pg-hint" id="voice_detail" style="margin-top:6px"></div><div class="pg-btns" style="margin:10px 0 0"><button class="btn" type="button" id="del_voice">删掉选中的</button><button class="btn" type="button" id="try_voice">试听参考音</button><button class="btn" type="button" id="rename_voice">改名 / 改情绪</button></div><audio id="voice_audio" controls style="width:100%;margin-top:8px" preload="none"></audio></div></div>
 </div>
 
 <p class="pg-sub">加一条新音色</p>
 <div class="pg-pair">
   <div class="pg-item"><div class="pg-row"><label class="pg-label" for="refs" id="refs_label">参考音目录里的文件</label><select id="refs"><option value="">（点「读目录」）</option></select><div class="pg-btns" style="margin:8px 0 0"><button class="btn" type="button" id="reload_refs">读目录</button></div><p class="pg-hint">从启动参数 --allow-path 的目录里读。挑一个会填进下面的表单。</p></div></div>
+  <div class="pg-item"><div class="pg-row"><label class="pg-label" for="ref_file">或者上传一个 wav</label><input type="file" id="ref_file" accept=".wav,audio/wav"><p class="pg-hint">上传到参考音目录（启动参数 --allow-path 的第一个目录），只收 wav、上限 20 MB；同名不覆盖，自动加后缀。传完自动填进下面「参考音频」。</p></div></div>
   <div class="pg-item"><div class="pg-row"><label class="pg-label" for="new_ref">参考音频</label><input type="text" id="new_ref" placeholder="填那段 wav 的完整路径"></div></div>
 </div>
 
@@ -586,7 +615,7 @@ export function renderPage(cfg: any, status: any = {}, ttsList: any[] = [], abou
 <div class="pg-item"><div class="pg-row">
   <label class="pg-label" for="tone_timeout_ms">挑情绪最多等多久（毫秒）</label>
   <input type="number" id="tone_timeout_ms" min="200" max="30000" step="100" value="${toneTimeoutNow}">
-  <p class="pg-hint">默认 2500（2.5 秒）。模型在这段时间里没给答复，就当它没给出决定（选 auto 时会落到随机）。</p>
+  <p class="pg-hint">默认 8000（8 秒）。模型在这段时间里没给答复，就当它没给出决定（选 auto 时会落到随机）。带明显情绪词的句子（哈哈 / 气死 / 呜呜…）不走模型，直接挑对应情绪，不占这段时间。</p>
 </div></div>
 
 <div class="pg-item"><div class="pg-row">
@@ -645,6 +674,15 @@ export function renderPage(cfg: any, status: any = {}, ttsList: any[] = [], abou
 </div>
 <div class="pg-result" id="tune_out" hidden></div>
 <audio id="tune_audio" controls style="width:100%;margin-top:12px" preload="none"></audio>
+<div class="pg-item" style="margin-top:12px"><div class="pg-row"><label class="pg-label" for="tune_preset">参数预设</label>
+  <select id="tune_preset"><option value="">（选一个预设）</option></select>
+  <div class="pg-btns" style="margin:6px 0 0">
+    <button class="btn" type="button" id="tune_preset_load">载入这个预设</button>
+    <button class="btn" type="button" id="tune_preset_save">把上面这组存成预设</button>
+    <button class="btn" type="button" id="tune_preset_del">删掉选中的预设</button>
+  </div>
+  <p class="pg-hint">把上面调好的参数（语速、步数、温度、top_p、top_k、cfg_rate、重复惩罚、种子、语种、分割、cache-dit）起个名字存起来，下次一键载入。随「保存」写进嗓子配置。</p></div></div>
+
 <div class="pg-item" style="margin-top:12px"><div class="pg-row"><p class="pg-sub">最近合成的（点一条重放）</p><div id="tune_hist"></div></div></div>
 </section>
 
@@ -802,7 +840,7 @@ export function renderPage(cfg: any, status: any = {}, ttsList: any[] = [], abou
 <script>
 const $ = (id) => document.getElementById(id);
 const NAMES = { stella: "stella　海星，女声", tide: "tide　暗潮，男声" };
-let VOICES = ${JSON.stringify(voiceList)};
+let VOICES = ${JSON.stringify(voiceList).replace(/</g, "\\u003c")};
 function vKey(v) { const t = String(v && v.tone || "").trim(); return String(v && v.name || "") + (t ? "@" + t : ""); }
 function vLabel(v) { const t = String(v && v.tone || "").trim(); return String(v && v.name || "") + (t ? " · " + t : ""); }
 function pText(p) { return Object.keys(p || {}).map(function (k) { return k + " " + p[k]; }).join(" · "); }
@@ -1262,6 +1300,53 @@ $("del_voice").onclick = async () => {
   show("wait", "正在保存…");
   await saveAll();
 };
+$("try_voice").onclick = function () {
+  var hit = voiceSelHit();
+  if (!hit) return show("err", "先在音色库里点选一条。");
+  var src = String(hit.ref_audio || "").trim();
+  if (!src) return show("err", "这条音色没有参考音路径。");
+  var a = $("voice_audio");
+  a.src = "/plugins/voice-gsv/ref-audio?path=" + encodeURIComponent(src);
+  a.play().catch(function () {});
+  show("ok", "试听参考音：" + src);
+};
+$("rename_voice").onclick = async function () {
+  var hit = voiceSelHit();
+  if (!hit) return show("err", "先在音色库里点选一条。");
+  var n = prompt("新的音色名（最多 40 字，不能带 @）", hit.name || "");
+  if (n === null) return;
+  n = String(n).trim().replace(/@/g, "");
+  if (!n) return show("err", "名字不能空。");
+  var t = prompt("情绪（留空 = 本色）", hit.tone || "");
+  if (t === null) return;
+  t = String(t).trim().replace(/[@\s]/g, "");
+  if (t.toLowerCase() === "auto") t = "";
+  hit.name = n;
+  hit.tone = t;
+  voiceSel = vKey(hit);
+  voicePaint();
+  show("wait", "正在保存…");
+  await saveAll();
+};
+$("ref_file").onchange = function () {
+  var f = this.files && this.files[0];
+  if (!f) return;
+  if (!/\.wav$/i.test(f.name)) { show("err", "只收 .wav 文件。"); this.value = ""; return; }
+  if (f.size > 20 * 1024 * 1024) { show("err", "文件太大（上限 20 MB）。"); this.value = ""; return; }
+  show("wait", "正在上传 " + f.name + "…");
+  var fr = new FileReader();
+  fr.onload = async function () {
+    try {
+      var r = await post("/plugins/voice-gsv/upload-ref", { name: f.name, data: String(fr.result || "") });
+      $("new_ref").value = r.path || "";
+      show("ok", "已上传到参考音目录：" + (r.name || f.name) + "（" + Math.round((r.bytes || 0) / 1024) + " KB）。填好音色名和对应文本，再点「存成音色」。");
+      loadRefs();
+    } catch (e) {
+      show("err", "上传失败：" + (e && e.message ? e.message : e));
+    }
+  };
+  fr.readAsDataURL(f);
+};
 voicePaint();
 { const hf = $("hand_fill"); if (hf) hf.open = !$("voice_base").value; }
 loadRefs();
@@ -1313,6 +1398,7 @@ async function saveAll() {
       tone_model: $("tone_model").value,
       tone_timeout_ms: $("tone_timeout_ms").value,
       voices: VOICES,
+      tune_presets: TUNE_PRESETS,
       webui_stop_on_exit: $("webui_stop_on_exit").checked,
     voice: $("voice").value,
     sample_steps: $("sample_steps").value,
@@ -1420,6 +1506,66 @@ async function tuneRun() {
 }
 $("tune_run").onclick = function () { tuneRun(); };
 $("tune_play").onclick = function () { if ($("tune_audio").src) $("tune_audio").play().catch(function () {}); };
+var TUNE_PRESETS = ${JSON.stringify(Array.isArray((c as any).tune_presets) ? (c as any).tune_presets : []).replace(/</g, "\\u003c")};
+function tunePresetDraw() {
+  var sel = $("tune_preset");
+  if (!sel) return;
+  var keep = sel.value;
+  sel.innerHTML = '<option value="">（选一个预设）</option>' + TUNE_PRESETS.map(function (p, i) {
+    return '<option value="' + i + '">' + esc(p.name) + '</option>';
+  }).join("");
+  if (keep !== "" && TUNE_PRESETS[Number(keep)]) sel.value = keep;
+}
+function tunePresetLoad() {
+  var p = TUNE_PRESETS[Number($("tune_preset").value)];
+  if (!p) return tuneShow("err", "先选一个预设。");
+  var v = p.params || {};
+  var ids = { speed: "tune_speed", sample_steps: "tune_steps", temperature: "tune_temp", top_p: "tune_topp", top_k: "tune_topk", cfg_rate: "tune_cfg", repetition_penalty: "tune_rep", seed: "tune_seed" };
+  Object.keys(ids).forEach(function (k) {
+    if (v[k] !== undefined && v[k] !== null) $(ids[k]).value = v[k];
+    else if (k !== "seed") $(ids[k]).value = "";
+  });
+  if (v.text_lang) $("tune_text_lang").value = v.text_lang;
+  if (v.text_split_method) $("tune_split").value = v.text_split_method;
+  if (v.dbcache !== undefined) $("tune_cache").value = v.dbcache;
+  tuneShow("ok", "已载入预设「" + p.name + "」。");
+}
+$("tune_preset_load").onclick = tunePresetLoad;
+$("tune_preset_save").onclick = async function () {
+  var name = prompt("给这组参数起个名字（最多 24 字）", "");
+  if (name === null) return;
+  name = String(name).trim().replace(/[\s@]/g, "").slice(0, 24);
+  if (!name) return tuneShow("err", "名字不能空。");
+  var ids = { speed: "tune_speed", sample_steps: "tune_steps", temperature: "tune_temp", top_p: "tune_topp", top_k: "tune_topk", cfg_rate: "tune_cfg", repetition_penalty: "tune_rep", seed: "tune_seed" };
+  var v = {};
+  Object.keys(ids).forEach(function (k) {
+    var raw = String($(ids[k]).value || "").trim();
+    if (raw !== "" && isFinite(Number(raw))) v[k] = Number(raw);
+  });
+  if ($("tune_text_lang").value) v.text_lang = $("tune_text_lang").value;
+  if ($("tune_split").value) v.text_split_method = $("tune_split").value;
+  if ($("tune_cache").value) v.dbcache = $("tune_cache").value;
+  var at = -1;
+  TUNE_PRESETS.forEach(function (p, i) { if (p.name === name) at = i; });
+  var one = { name: name, params: v };
+  if (at >= 0) TUNE_PRESETS[at] = one; else TUNE_PRESETS.push(one);
+  tunePresetDraw();
+  show("wait", "正在保存预设…");
+  await saveAll();
+  tuneShow("ok", "预设「" + name + "」已保存。");
+};
+$("tune_preset_del").onclick = async function () {
+  var i = Number($("tune_preset").value);
+  if (!TUNE_PRESETS[i]) return tuneShow("err", "先选一个预设。");
+  var nm = TUNE_PRESETS[i].name;
+  if (!confirm("删掉预设「" + nm + "」？")) return;
+  TUNE_PRESETS.splice(i, 1);
+  tunePresetDraw();
+  show("wait", "正在保存预设…");
+  await saveAll();
+  tuneShow("ok", "已删掉预设「" + nm + "」。");
+};
+tunePresetDraw();
 $("auto_read").onchange = function () { $("auto_scope").disabled = !this.checked; };
 $("save").onclick = () => { saveAll(); };
 function toneParamsText(base) {

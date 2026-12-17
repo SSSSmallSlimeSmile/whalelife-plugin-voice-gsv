@@ -1,5 +1,18 @@
 # 变更日志
 
+## 0.7.12
+
+- 「情绪」页（原「语气」）：页签/提示/报错/README 统一叫「情绪」
+- 情绪 → 采样参数预设：`voices` 每条可带 `params`（speed / sample_steps / temperature / top_p / top_k / cfg_rate / repetition_penalty / seed / text_lang / text_split_method / dbcache）；念到该情绪时自动带上，调用方显式传的语速仍优先；音色页、情绪页两处都能填
+- 一句多情绪（分段）：`auto` + 情绪由模型挑 + 文本切成多段时，模型逐段挑情绪，每段用各自参考音合成
+- 「情绪」页加「情绪由谁选」：手动 / 自动（对话模型挑，`tone_model` 可指定；留空用第一个可用对话模型）
+- 情绪关键词快筛：`tone_mode=model` + `auto` 时，「气死 / 哈哈 / 呜呜 / 糟了」这类明显句直接挑，不调模型
+- `tone_timeout_ms` 默认 8000（原 2500：实测模型挑一次要 2–6 秒，2.5 秒几乎每次超时落随机）
+- 音色管理：上传参考音（`/upload-ref`，wav ≤20 MB，重名自动加后缀）、试听（`/ref-audio` 只放行 allow-path 内的 wav，路径先 resolve）、改名、删除
+- 调音台：参数可存成预设（最多 20 条，同名覆盖；`tune_presets`）
+- 安全修补：`underAllowPath` 先 resolve（堵 `..` 穿出放行目录）；页面嵌入的 JSON 转义 `<`（防名字里的 `</script>` 断脚本）；`upload-ref` 先看 Content-Length 挡超大请求
+- `voice.tone` 服务新增 `pickMany(parts, voiceName)`：分段挑情绪给别的插件用（QQ 群聊已在用）
+
 ## 0.7.11
 
 - Linux 适配：端口查 PID 改走 `ss -ltnp`、进程名/路径/启动时间读 `/proc`（Windows 仍是 netstat/powershell）、停服务核对 `/proc/<pid>/exe` 的 realpath 后 `SIGTERM`、播放按 `paplay` → `aplay` → `ffplay` → `mpv` 挑第一个、打开目录用 `xdg-open`

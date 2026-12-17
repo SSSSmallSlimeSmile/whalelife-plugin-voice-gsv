@@ -45,7 +45,9 @@ const DEFAULTS = {
   /** 挑情绪用的对话模型 id；空 = 用宿主第一个可用的对话模型。 */
   tone_model: "",
   /** 让对话模型挑情绪最多等多久（毫秒）；超时就当它没给出决定。 */
-  tone_timeout_ms: 2500,
+  tone_timeout_ms: 8000,
+  /** 调音台参数预设：一组调好的采样参数存成一个名字。 */
+  tune_presets: [] as { name: string; params: Record<string, unknown> }[],
   sync_default_refer: true,
   voices: [] as { name: string; ref_audio: string; prompt_text?: string; prompt_lang?: string }[],
   sample_steps: 4,
@@ -1444,6 +1446,23 @@ export async function apply(ctx: Context) {
     }
     return seen;
   }
+  /** 明显带情绪的句子不走模型：省时间也省一次调用。只有该音色真有这条情绪时才用。 */
+  const QUICK_TONE: [string, RegExp][] = [
+    ["生气", /气死|气炸|太过分|欺负人|可恶|火大|烦死/],
+    ["委屈", /呜呜|想哭|哭死|好委屈|好惨|别不理我/],
+    ["慌张", /怎么办呀|糟了|完蛋|急死|不好了/],
+    ["兴奋", /太棒了|哇塞|好耶/],
+    ["得意", /厉害吧|猜猜|佩服我吧/],
+    ["轻快", /哈哈|开森|好开心/],
+  ];
+  function quickTone(text: string, tones: string[]): string {
+    const t = String(text || "");
+    if (!t) return "";
+    for (const [tone, re] of QUICK_TONE) {
+      if (re.test(t) && tones.indexOf(tone) >= 0) return tone;
+    }
+    return "";
+  }
   /** 让对话模型挑情绪。返回：情绪词（挑到了）/ ""（模型说「无」，想用本色）/ null（没给出决定：没模型、失败、回复空）。 */
   async function pickToneByModel(cfg: Config, base: string, tones: string[], text: string): Promise<string | null> {
     const sig = [String(cfg.tone_model || ""), base, tones.join(","), text].join("|");
@@ -1467,7 +1486,7 @@ export async function apply(ctx: Context) {
       const rawTimeout = Number(cfg.tone_timeout_ms);
       const toneTimeout = Number.isFinite(rawTimeout) && rawTimeout > 0
         ? Math.min(30000, Math.max(200, Math.round(rawTimeout)))
-        : 2500;
+        : 8000;
       const timer = setTimeout(() => controller.abort(), toneTimeout);
       let reply: any;
       try {
@@ -1571,6 +1590,8 @@ export async function apply(ctx: Context) {
     if (!tones.length) return voiceName;
     // ③ auto + tone_mode = model：先让对话模型挑；挑到就用，模型答「无」= 本色
     if (cfg.tone_mode === "model") {
+      const quick = quickTone(text, tones);
+      if (quick) { lastTonePick.set(parts.base, quick); return `${parts.base}@${quick}`; }
       const picked = await pickToneByModel(cfg, parts.base, tones, text);
       if (picked) { lastTonePick.set(parts.base, picked); return `${parts.base}@${picked}`; }
       if (picked === "") return voiceName;
@@ -1614,9 +1635,10 @@ export async function apply(ctx: Context) {
 
   /** 只做字符串比较，不碰文件系统：跟 gsv_server 自己的 allow-path 判断口径一致（大小写不敏感）。 */
   function underAllowPath(path: string, dirs: string[]): boolean {
-    const target = normPath(path);
+    // 先 resolve 折叠 ".."：normPath 只做字符串比较，用 "..\..\" 能穿出放行目录。勘 2026-12-18
+    const target = normPath(resolve(String(path || "")));
     return dirs.some((dir) => {
-      const base = normPath(dir);
+      const base = normPath(resolve(String(dir || "")));
       if (!base) return false;
       return target === base || target.startsWith(base + "\\");
     });
@@ -2741,6 +2763,58 @@ export async function apply(ctx: Context) {
     }
   });
 
+  // 音色页「上传 wav」：前端把文件读成 base64 发过来，写到第一个 --allow-path 目录（参考音目录）。
+  // 只收 wav、上限 20 MB；同名不覆盖，自动加 -1/-2 后缀。不碰别处的文件。
+  ctx.web.api("/plugins/voice-gsv/upload-ref", async (req: any, res: any) => {
+    try {
+      // 读 body 之前先看 Content-Length：base64 后 20MB 的 wav 大约 27MB，超过 30MB 直接拒，别整包读进内存
+      const declared = Number(req?.headers?.["content-length"] ?? 0);
+      if (Number.isFinite(declared) && declared > 30 * 1024 * 1024) {
+        return replyJson(res, 413, { ok: false, error: "文件太大（上限 20 MB）。" });
+      }
+      const body: any = await readBody(req);
+      const dir = allowDirs()[0] || "";
+      if (!dir) return replyJson(res, 400, { ok: false, error: "启动参数里没有 --allow-path，不能上传到参考音目录。" });
+      const name = String(body?.name ?? "").trim().replace(/[\\/:*?"<>|]/g, "_").slice(-80);
+      if (!/\.wav$/i.test(name)) return replyJson(res, 400, { ok: false, error: "只收 .wav 文件。" });
+      let b64 = String(body?.data ?? "");
+      const at = b64.indexOf("base64,");
+      if (at >= 0) b64 = b64.slice(at + 7);
+      const buf = Buffer.from(b64, "base64");
+      if (buf.length < 44 || buf.toString("ascii", 0, 4) !== "RIFF" || buf.toString("ascii", 8, 12) !== "WAVE") {
+        return replyJson(res, 400, { ok: false, error: "这不是 wav 文件（缺 RIFF/WAVE 头）。" });
+      }
+      if (buf.length > 20 * 1024 * 1024) return replyJson(res, 400, { ok: false, error: "文件太大（上限 20 MB）。" });
+      await mkdir(dir, { recursive: true });
+      const stem = name.replace(/\.wav$/i, "");
+      if (!stem) return replyJson(res, 400, { ok: false, error: "文件名不能只有 .wav。" });
+      let file = join(dir, name);
+      for (let i = 1; existsSync(file) && i < 50; i += 1) file = join(dir, `${stem}-${i}.wav`);
+      if (existsSync(file)) return replyJson(res, 409, { ok: false, error: "同名文件太多了，先清一下目录。" });
+      await writeFile(file, buf);
+      return replyJson(res, 200, { ok: true, path: file, name: basename(file), bytes: buf.length });
+    } catch (error: any) {
+      return replyJson(res, 500, { ok: false, error: error?.message ?? String(error) });
+    }
+  });
+
+  // 试听参考音：只放行 --allow-path 目录下的 .wav，返回二进制（给页面 <audio> 用）。
+  ctx.web.api("/plugins/voice-gsv/ref-audio", async (req: any, res: any) => {
+    try {
+      const u = new URL(String(req?.url ?? ""), "http://x");
+      const want = String(u.searchParams.get("path") ?? "").trim();
+      if (!want) { res.writeHead(400, { "content-type": "text/plain; charset=utf-8" }); res.end("缺 path"); return; }
+      if (!underAllowPath(want, allowDirs())) { res.writeHead(403, { "content-type": "text/plain; charset=utf-8" }); res.end("不在放行目录里"); return; }
+      if (!/\.wav$/i.test(want) || !existsSync(want)) { res.writeHead(404, { "content-type": "text/plain; charset=utf-8" }); res.end("找不到"); return; }
+      const buf = readFileSync(want);
+      res.writeHead(200, { "content-type": "audio/wav", "content-length": buf.length, "cache-control": "no-store" });
+      res.end(buf);
+    } catch (error: any) {
+      res.writeHead(500, { "content-type": "text/plain; charset=utf-8" });
+      res.end(String(error?.message ?? error));
+    }
+  });
+
   ctx.web.api("/plugins/voice-gsv/voices", async (_req: any, res: any) => {
     try {
       const found = await probeVoices(cloudTarget(await reload()));
@@ -3075,6 +3149,35 @@ export async function apply(ctx: Context) {
       } catch (error: any) {
         ctx.logger?.warn?.(`嗓子：给调用方挑情绪失败，按要求原样返回（${error?.message ?? error}）`);
         return asked;
+      }
+    },
+    // 分段挑：给一串 text 段，返回每段该用的 voice 键（可能带 @情绪），长度与 parts 一致。
+    // model 模式 + auto 时只调一次模型（pickTonesByModelSegments）；其它按 resolveTone 逐段来。
+    pickMany: async (parts: string[], voiceName?: string): Promise<string[]> => {
+      const list = Array.isArray(parts) ? parts.map((x: any) => String(x ?? "")) : [];
+      const now = (await reload().catch(() => null)) ?? cfg;
+      const want = String(voiceName ?? "").trim() || String(now.voice_name ?? "").trim();
+      const vp = splitVoiceWant(want);
+      const asked = want;
+      const same = list.map(() => asked);
+      try {
+        if (!vp.base || vp.tone.toLowerCase() !== "auto") return same;
+        const voices = Array.isArray(now.voices) ? (now.voices as any[]) : [];
+        const tones = tonesOfBase(voices, vp.base);
+        if (!tones.length) return same;
+        if (now.tone_mode === "model" && list.length > 1) {
+          const each = await pickTonesByModelSegments(now, vp.base, tones, list);
+          if (each) return each.map((t) => (t ? `${vp.base}@${t}` : vp.base));
+        }
+        const out: string[] = [];
+        for (const part of list) {
+          const picked = await resolveTone(now, part, want);
+          out.push(picked ? String(picked) : asked);
+        }
+        return out;
+      } catch (error: any) {
+        ctx.logger?.warn?.(`嗓子：分段挑情绪失败，按原样返回（${error?.message ?? error}）`);
+        return same;
       }
     },
   });
