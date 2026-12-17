@@ -8,7 +8,7 @@
 import type { Context } from "../../core/context.ts";
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
-import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { existsSync, openSync, readSync, closeSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { mkdir, writeFile, open, readdir, readFile, readlink, stat, rename, lstat, realpath, unlink } from "node:fs/promises";
 import { createConnection } from "node:net";
 import { request } from "node:http";
@@ -48,6 +48,8 @@ const DEFAULTS = {
   tone_timeout_ms: 8000,
   /** 短句额外重抽几次取最长（0 = 只合一遍，默认）。尾部加静音已经兜住截断，想更保险再往上调。 */
   short_retry: 0,
+  /** 情绪素材库根目录（按音色分目录，每份一个 list.txt：wav路径|角色|语言|文本）。自动造情绪时从这里挑参考音。 */
+  tone_source_dir: "K:\\GPT-SoVITS\\genshin",
   /** 合成完在末尾补多少毫秒静音（0 = 不补）。给收尾留呼吸，免得听着像被截。 */
   tail_silence_ms: 300,
   /** 调音台参数预设：一组调好的采样参数存成一个名字。 */
@@ -1614,6 +1616,185 @@ export async function apply(ctx: Context) {
     return `${parts.base}@${chosen}`;
   }
 
+  // ── 自动造情绪：库里没有的情绪 → 素材库找一条 → 零样本克隆（不用训练）→ 入库 → 试合成 ──
+  // 素材库：<tone_source_dir>/<音色>/list.txt，每行 wav路径|角色|语言|文本。勘 2026-12-18
+  const toneEnsureTried = new Map<string, { at: number; reason: string }>();
+  const TONE_ENSURE_COOL_MS = 6 * 3600 * 1000;
+  /** 检索词：整个词 + 中文两字片段（英文词至少 3 个字母）。 */
+  function toneKeywords(tone: string, hint: string): string[] {
+    const out: string[] = [];
+    const push = (w: string) => { const s = String(w || "").trim(); if (s.length >= 2 && out.indexOf(s) < 0) out.push(s); };
+    for (const word of `${tone} ${hint}`.split(/[^A-Za-z0-9\u4e00-\u9fff]+/)) {
+      if (!word) continue;
+      if (/^[A-Za-z0-9]+$/.test(word)) { if (word.length >= 3) push(word.toLowerCase()); continue; }
+      if (word.length <= 4) push(word);
+      for (let i = 0; i + 2 <= word.length; i += 1) push(word.slice(i, i + 2));
+    }
+    return out;
+  }
+  /** 只读 wav 头算时长（读 64KB 解析 fmt/data 块）。比 inspectWav 快得多——素材库有 1300 多条，整份全量读会把插件心跳卡死。 */
+  function wavSecondsFast(file: string): number {
+    try {
+      const fd = openSync(file, "r");
+      try {
+        const head = Buffer.alloc(64 * 1024);
+        const n = readSync(fd, head, 0, head.length, 0);
+        if (n < 44) return 0;
+        if (head.toString("ascii", 0, 4) !== "RIFF" || head.toString("ascii", 8, 12) !== "WAVE") return 0;
+        let at = 12; let rate = 0; let bits = 16; let ch = 1; let dataSize = 0;
+        while (at + 8 <= n) {
+          const id = head.toString("ascii", at, at + 4);
+          const size = head.readUInt32LE(at + 4);
+          at += 8;
+          if (id === "fmt " && at + 16 <= n) {
+            ch = head.readUInt16LE(at + 2);
+            rate = head.readUInt32LE(at + 4);
+            bits = head.readUInt16LE(at + 14);
+          } else if (id === "data") { dataSize = size; break; }
+          at += size + (size % 2);
+        }
+        if (!rate || !dataSize) return 0;
+        return dataSize / (rate * Math.max(1, ch) * Math.max(1, bits / 8));
+      } finally { closeSync(fd); }
+    } catch { return 0; }
+  }
+  /** 素材库里这条音色的候选行（wav 在、文本 4–30 字）——时长等选出来再量，别在这 1300 条上全读。 */
+  function readToneSource(base: string): { path: string; text: string }[] {
+    const dir = String((cfg as any).tone_source_dir || "K:\\GPT-SoVITS\\genshin");
+    const file = join(dir, base, "list.txt");
+    if (!existsSync(file)) return [];
+    const out: { path: string; text: string }[] = [];
+    for (const line of readFileSync(file, "utf8").split(/\r?\n/)) {
+      const parts = line.split("|");
+      if (parts.length < 4) continue;
+      const wav = parts[0].trim();
+      const text = parts[parts.length - 1].trim();
+      if (!wav || !existsSync(wav)) continue;
+      if (text.length < 4 || text.length > 30) continue;
+      out.push({ path: wav, text });
+    }
+    return out;
+  }
+  /** 关键词过不到，让对话模型从素材里挑一条最像的。回答编号；0=没有合适的；-1=没拿到决定。 */
+  async function pickToneSourceByModel(cfgNow: Config, tone: string, hint: string, pool: { text: string }[]): Promise<number> {
+    try {
+      const choices = (ctx.models?.list?.("chat") ?? []).filter((one: any) => one && one.callable !== false);
+      const wanted = String(cfgNow.tone_model || "").trim();
+      const matched = wanted ? choices.find((one: any) => one.id === wanted || one.model === wanted || one.name === wanted) : undefined;
+      const pick = matched ?? choices[0];
+      if (!pick) return -1;
+      const lines = pool.slice(0, 400).map((one, i) => `${i + 1}. ${one.text}`).join("\n");
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 20000);
+      let reply: any;
+      try {
+        reply = await ctx.llm.chat({
+          model: pick.id,
+          max_tokens: 12,
+          signal: controller.signal,
+          messages: [
+            { role: "system", content: `下面是一个配音素材库里的台词片段，每行前面是编号。要挑一条说话口气最像「${tone}」${hint ? `（${hint}）` : ""}的。只回答编号，不要解释、不要标点；没有合适的就回答 0。` },
+            { role: "user", content: lines },
+          ],
+        } as any);
+      } finally {
+        clearTimeout(timer);
+      }
+      const n = parseInt(String(reply?.text ?? "").replace(/[^0-9]/g, ""), 10);
+      if (!Number.isFinite(n)) return -1;
+      if (n === 0) return 0;
+      if (n < 1 || n > Math.min(400, pool.length)) return -1;
+      return n - 1;
+    } catch { return -1; }
+  }
+  /** 库里没有就现造一条：找素材 → 入库 → 试合成。返回 { ok, voice?, existed?, reason? }。 */
+  async function ensureTone(baseIn: string, toneIn: string, hintIn?: string): Promise<any> {
+    const now = (await reload().catch(() => null)) ?? cfg;
+    const base = String(baseIn || "").trim();
+    const tone = String(toneIn || "").trim().replace(/[@\s]/g, "").slice(0, 16);
+    const hint = String(hintIn ?? "").trim().slice(0, 200);
+    if (!base || !tone) return { ok: false, reason: "缺音色名或情绪名" };
+    if (tone.toLowerCase() === "auto") return { ok: false, reason: "auto 不是情绪名" };
+    const list: any[] = Array.isArray(now.voices) ? (now.voices as any[]) : [];
+    if (list.some((v: any) => String(v?.name ?? "").trim() === base && String(v?.tone ?? "").trim() === tone)) {
+      return { ok: true, existed: true, voice: `${base}@${tone}` };
+    }
+    const key = `${base}@${tone}`;
+    const tried = toneEnsureTried.get(key);
+    if (tried && Date.now() - tried.at < TONE_ENSURE_COOL_MS) return { ok: false, reason: tried.reason, cached: true };
+    const fail = (reason: string) => { toneEnsureTried.set(key, { at: Date.now(), reason }); return { ok: false, reason }; };
+
+    const sourceDir = String((cfg as any).tone_source_dir || "K:\\GPT-SoVITS\\genshin");
+    const src = readToneSource(base);
+    if (!src.length) return fail(`素材库里没有「${base}」的可选素材（${join(sourceDir, base, "list.txt")}）`);
+
+    // ① 关键词命中：在命中的前 60 条里量时长，挑最长的那条（参考音长一点更稳）
+    const kws = toneKeywords(tone, hint);
+    const hits = src.filter((one) => kws.some((k) => one.text.toLowerCase().indexOf(k) >= 0));
+    let chosen: { path: string; text: string; seconds: number } | null = null;
+    let how = "";
+    if (hits.length) {
+      // 命中的词越多越像；同分取更长的。只碰上一两个虚词（「有点」）的那种不算数，交给模型挑。
+      const scored = hits.slice(0, 400).map((one) => {
+        const t = one.text.toLowerCase();
+        let score = 0;
+        for (const k of kws) if (t.indexOf(k) >= 0) score += 1;
+        return { ...one, score };
+      }).sort((a, b) => b.score - a.score);
+      if ((scored[0]?.score ?? 0) < 2) {
+        const idx = await pickToneSourceByModel(now, tone, hint, hits.slice(0, 400));
+        if (idx >= 0) {
+          const secs = wavSecondsFast(hits[idx].path);
+          if (secs >= 2 && secs <= 12) { chosen = { ...hits[idx], seconds: secs }; how = "模型挑(命中)"; }
+        }
+      }
+      if (!chosen) {
+        for (const one of scored.slice(0, 60)) {
+          const secs = wavSecondsFast(one.path);
+          if (secs < 2 || secs > 12) continue;
+          if (!chosen || secs > chosen.seconds) chosen = { ...one, seconds: secs };
+        }
+        if (chosen) how = "关键词";
+      }
+    }
+    if (!chosen) {
+      // ② 关键词过不到（或命中都不在 2–12 秒）→ 让对话模型挑
+      const idx = await pickToneSourceByModel(now, tone, hint, src);
+      if (idx >= 0) {
+        const secs = wavSecondsFast(src[idx].path);
+        if (secs >= 2 && secs <= 12) { chosen = { ...src[idx], seconds: secs }; how = "模型挑"; }
+      } else if (idx === 0) return fail(`素材库里没找到像「${tone}」的台词`);
+    }
+    if (!chosen) return fail(`素材库里没找到像「${tone}」的台词`);
+
+    // ③ 入库：拷到参考音目录（引擎 --allow-path 里）+ voices 加一条
+    const refsDir = allowDirs()[0] || "";
+    if (!refsDir) return fail("启动参数里没有 --allow-path，参考音放不进引擎能读的目录");
+    const destDir = join(refsDir, "cand");
+    await mkdir(destDir, { recursive: true });
+    let dest = join(destDir, `${base}_tone_${tone}.wav`);
+    for (let i = 2; existsSync(dest) && i < 30; i += 1) dest = join(destDir, `${base}_tone_${tone}_${i}.wav`);
+    await writeFile(dest, readFileSync(chosen.path));
+    const raw = await readSettings();
+    const nextVoices = [...(Array.isArray(raw.voices) ? raw.voices : []), { name: base, tone, ref_audio: dest, prompt_text: chosen.text, prompt_lang: "zh" }];
+    await ctx.config.save("config.json", { ...raw, voices: nextVoices });
+    const again = (await reload().catch(() => null)) ?? now;
+
+    // ④ 试合成：新条目真的能出声才算成；失败就把条目撤掉
+    try {
+      const target = engineIsLocal(again) ? engineTarget(again) : null;
+      if (target) await ensureEngine(again);
+      const buf = await synthWithTailCheck(again, target?.base, "这是新情绪试音。", undefined, `${base}@${tone}`);
+      if (!buf || buf.length <= 44) throw new Error("试合成没有拿到 wav");
+      ctx.logger?.info?.(`嗓子：新情绪已入库 ${key}（${how} · ${chosen.seconds.toFixed(1)} 秒 · ${chosen.text.slice(0, 20)}）`);
+      return { ok: true, voice: `${base}@${tone}`, how, source: { from: chosen.path, text: chosen.text, seconds: Number(chosen.seconds.toFixed(2)) }, sampleBytes: buf.length };
+    } catch (error: any) {
+      await ctx.config.save("config.json", { ...raw, voices: Array.isArray(raw.voices) ? raw.voices : [] }).catch(() => null);
+      await reload().catch(() => null);
+      return fail(`试合成失败：${error?.message ?? error}`);
+    }
+  }
+
   /**
    * 配置里点名的音色，库里查不到。
    * 不报错——配置过期不该让整条语音全废——但要说出来，不能悄悄用别的嗓子。
@@ -2793,6 +2974,17 @@ export async function apply(ctx: Context) {
     }
   });
 
+  // 自动造一条情绪：库里没有就找素材 → 试合成 → 入库。勘 2026-12-18
+  ctx.web.api("/plugins/voice-gsv/tone/ensure", async (req: any, res: any) => {
+    try {
+      const body: any = await readBody(req);
+      const r = await ensureTone(String(body?.base ?? ""), String(body?.tone ?? ""), String(body?.hint ?? ""));
+      return replyJson(res, r.ok ? 200 : 400, r);
+    } catch (error: any) {
+      return replyJson(res, 500, { ok: false, reason: String(error?.message ?? error) });
+    }
+  });
+
   ctx.web.api("/plugins/voice-gsv/save", async (req: any, res: any) => {
     try {
       const { top, gsv } = sanitize(await readBody(req));
@@ -3190,6 +3382,14 @@ export async function apply(ctx: Context) {
   // 和网页念共用上面那套 resolveTone —— 两条路选的情绪才一样。manual 模式原样返回，model 模式让对话模型挑。勘 2026-12-16
   ctx.provide?.("voice.tone", {
     apiVersion: "1.0.0",
+    // 库里没有的情绪现找素材造一条（零样本，不用训练）。返回 { ok, voice, existed?, reason? }。勘 2026-12-18
+    ensure: async (base: string, tone: string, hint?: string): Promise<any> => {
+      try {
+        return await ensureTone(base, tone, hint);
+      } catch (error: any) {
+        return { ok: false, reason: String(error?.message ?? error) };
+      }
+    },
     pick: async (text: string, voiceName?: string): Promise<string> => {
       const now = (await reload().catch(() => null)) ?? cfg;
       const asked = String(voiceName ?? "").trim() || String(now.voice_name ?? "").trim();

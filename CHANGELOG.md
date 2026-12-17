@@ -1,5 +1,10 @@
 # 变更日志
 
+## 未发布
+
+- 自动造情绪（`voice.tone.ensure` / `POST /plugins/voice-gsv/tone/ensure`）：库里没有的情绪 → 素材库找参考音（关键词/对话模型挑）→ 入库 → 试合成 → 失败撤回。QQ 群 `[[say@情绪名=一句描述:…]]` 会走这条路。
+- 素材库根目录可配：`tone_source_dir`（默认 `K:\GPT-SoVITS\genshin`）
+
 ## 0.7.12
 
 - 「情绪」页（原「语气」）：页签/提示/报错/README 统一叫「情绪」
