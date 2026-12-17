@@ -291,6 +291,9 @@ const STYLE = `
 .pg-result.err{background:rgba(220,38,38,.10);border-color:rgba(220,38,38,.35);color:#b91c1c}
 .pg-tip{margin:0 0 26px;padding:14px 16px;border-radius:10px;font-size:13px;line-height:1.75;background:rgba(124,92,255,.08);border:1px solid rgba(124,92,255,.25);color:#6d4aff}
 .pg-sub{margin:0 0 14px;font-size:13px;font-weight:700;color:#6e7481;letter-spacing:.06em}
+.pg-fieldset{margin:0 0 18px;padding:14px 16px 16px;border:1px solid rgba(127,127,127,.30);border-radius:10px;background:rgba(127,127,127,.05)}
+.pg-fieldset>legend{padding:0 8px;font-size:13px;font-weight:700;color:#6e7481;letter-spacing:.04em}
+.pg-fieldset>textarea{width:100%;box-sizing:border-box}
 .pg-btns{display:flex;gap:12px;flex-wrap:wrap;margin:0 0 10px}
 .pg-hint .btn{margin-left:8px;padding:3px 10px;font-size:12px}
 .pg-voice-list{display:flex;flex-direction:column;gap:6px}
@@ -658,14 +661,16 @@ export function renderPage(cfg: any, status: any = {}, ttsList: any[] = [], abou
 </div></div>
 
 <div class="pg-item"><div class="pg-row">
-  <p class="pg-sub">挑情绪的提示词（可改，留空或原样保存 = 用内置那份）</p>
-  <p class="pg-hint"><code>{{tones}}</code> 换成该音色已存的情绪清单（模板里不写它，会在末尾自动补一份清单）；<code>{{tone}}</code> 是情绪名，<code>{{hint}}</code> 是那句描述（没有时为空）。改坏了也不影响手动写 <code>名字@情绪</code> 那条路。</p>
-  <label class="pg-label" for="tone_prompt">① 挑情绪（一句给一个）</label>
-  <textarea id="tone_prompt" rows="3" spellcheck="false">${esc(tonePromptNow)}</textarea>
-  <label class="pg-label" for="tone_prompt_segments">② 分段挑情绪（一句里分几段，各给一个，回 JSON 数组）</label>
-  <textarea id="tone_prompt_segments" rows="3" spellcheck="false">${esc(tonePromptSegNow)}</textarea>
-  <label class="pg-label" for="tone_prompt_source">③ 现造情绪时从素材库里挑参考音（回编号）</label>
-  <textarea id="tone_prompt_source" rows="3" spellcheck="false">${esc(tonePromptSrcNow)}</textarea>
+  <fieldset class="pg-fieldset">
+    <legend>提示词（可改；留空或原样保存 = 用内置那份）</legend>
+    <p class="pg-hint"><code>{{tones}}</code> 换成该音色已存的情绪清单（模板里不写它，会在末尾自动补一份清单）；<code>{{tone}}</code> 是情绪名，<code>{{hint}}</code> 是那句描述（没有时为空）。改坏了也不影响手动写 <code>名字@情绪</code> 那条路。</p>
+    <label class="pg-label" for="tone_prompt">① 挑情绪（一句给一个）</label>
+    <textarea id="tone_prompt" rows="3" spellcheck="false">${esc(tonePromptNow)}</textarea>
+    <label class="pg-label" for="tone_prompt_segments">② 分段挑情绪（一句里分几段，各给一个，回 JSON 数组）</label>
+    <textarea id="tone_prompt_segments" rows="3" spellcheck="false">${esc(tonePromptSegNow)}</textarea>
+    <label class="pg-label" for="tone_prompt_source">③ 现造情绪时从素材库里挑参考音（回编号）</label>
+    <textarea id="tone_prompt_source" rows="3" spellcheck="false">${esc(tonePromptSrcNow)}</textarea>
+  </fieldset>
 </div></div>
 
 <div class="pg-item"><div class="pg-row">
