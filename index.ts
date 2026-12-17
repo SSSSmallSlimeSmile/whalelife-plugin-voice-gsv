@@ -46,6 +46,8 @@ const DEFAULTS = {
   tone_model: "",
   /** 让对话模型挑情绪最多等多久（毫秒）；超时就当它没给出决定。 */
   tone_timeout_ms: 8000,
+  /** 短句额外重抽几次取最长（0 = 只合一遍，默认）。尾部加静音已经兜住截断，想更保险再往上调。 */
+  short_retry: 0,
   /** 调音台参数预设：一组调好的采样参数存成一个名字。 */
   tune_presets: [] as { name: string; params: Record<string, unknown> }[],
   sync_default_refer: true,
@@ -1903,6 +1905,39 @@ export async function apply(ctx: Context) {
   }
 
   /**
+   * 末尾补一段静音：给收尾留呼吸，不是「话说完就断」。
+   * 只认 16 位 PCM（引擎回的就是）；补完末尾确确实实是 0。读不出就原样返回。
+   */
+  function padTailSilence(buf: Buffer, ms = 150): Buffer {
+    try {
+      if (buf.length < 44 || buf.toString("ascii", 0, 4) !== "RIFF" || buf.toString("ascii", 8, 12) !== "WAVE") return buf;
+      let at = 12;
+      let fmt: { channels: number; rate: number; bits: number } | null = null;
+      let dataAt = 0;
+      let dataSize = 0;
+      while (at + 8 <= buf.length) {
+        const id = buf.toString("ascii", at, at + 4);
+        const size = buf.readUInt32LE(at + 4);
+        if (id === "fmt ") fmt = { channels: buf.readUInt16LE(at + 2), rate: buf.readUInt32LE(at + 4), bits: buf.readUInt16LE(at + 14) };
+        else if (id === "data") { dataAt = at + 8; dataSize = Math.min(size, buf.length - at - 8); break; }
+        at += 8 + size + (size % 2);
+      }
+      if (!fmt || !dataAt || !dataSize || fmt.bits !== 16 || !fmt.channels || !fmt.rate) return buf;
+      const frameBytes = 2 * fmt.channels;
+      const bytes = Math.round((fmt.rate * ms) / 1000) * frameBytes;
+      if (bytes <= 0) return buf;
+      const out = Buffer.alloc(buf.length + bytes); // 多出来的部分天然是 0
+      buf.copy(out, 0, 0, dataAt + dataSize);
+      out.writeUInt32LE(dataSize + bytes, dataAt - 4);              // data chunk 大小
+      const riffSize = Math.min(out.length - 8, 0xffffffff);
+      out.writeUInt32LE(riffSize, 4);                               // RIFF 大小
+      return out;
+    } catch {
+      return buf;
+    }
+  }
+
+  /**
    * 检查当前这套参考音到底能不能用。只读，不落盘、不调引擎。
    * 判据都来自「引擎会怎么用这份文件」，不是审美评分。
    */
@@ -2069,15 +2104,20 @@ export async function apply(ctx: Context) {
     if (target === undefined) return synth(cfg, target, text, speedOverride, voiceName);
     let best = await synth(cfg, target, text, speedOverride, voiceName);
     // 短句（≤24 字）引擎给的时长随机性大（同一句 1.3~2.2 秒），短的那版听感像尾字被吞。再合成一遍，明显更长（>8%）就取它。
-    if (text.replace(/\s/g, "").length <= 24) {
-      try {
-        const again = await synth(cfg, target, text, speedOverride, voiceName, Math.floor(Math.random() * 2147483646) + 1);
-        if (again.length > best.length * 1.08) best = again;
-      } catch (error: any) {
-        ctx.logger?.warn?.(`短句二次合成失败：${error?.message ?? error}`);
+    const shortRetry = Math.min(4, Math.max(0, Math.round(Number(cfg.short_retry) || 0)));
+    if (shortRetry > 0 && text.replace(/\s/g, "").length <= 24) {
+      // 短句多抽几次取最长：同 seed 时长可复现，换 seed 在 1.4~2.4 秒之间跳（实测），短的那版听着像尾字被吞。次数由 short_retry 定。
+      for (let i = 0; i < shortRetry; i += 1) {
+        try {
+          const again = await synth(cfg, target, text, speedOverride, voiceName, Math.floor(Math.random() * 2147483646) + 1);
+          if (again.length > best.length) best = again;
+        } catch (error: any) {
+          ctx.logger?.warn?.(`短句二次合成失败：${error?.message ?? error}`);
+          break;
+        }
       }
     }
-    if (tailClean(best)) return best;
+    if (tailClean(best)) return padTailSilence(best);
     ctx.logger?.warn?.(`合成收尾疑似没落零（尾 250ms 帧 ${JSON.stringify(tailDecayOf(best))}），换 seed 重试：${text.slice(0, 20)}`);
     for (let i = 0; i < 2; i += 1) {
       try {
@@ -2095,10 +2135,10 @@ export async function apply(ctx: Context) {
       const faded = forceTailDecay(best);
       if (tailClean(faded)) {
         ctx.logger?.warn?.(`尾部仍没落零，已强制淡出收尾：${text.slice(0, 20)}`);
-        return faded;
+        return padTailSilence(faded);
       }
     }
-    return best;
+    return padTailSilence(best);
   }
 
   /** 真发一次 /tts，回音频字节。错误按类型翻成人话。 */
@@ -2725,6 +2765,7 @@ export async function apply(ctx: Context) {
           if (tailScoreOf(b2) < tailScoreOf(buf)) buf = b2;
         }
         if (!tailClean(buf)) buf = forceTailDecay(buf);
+        buf = padTailSilence(buf);
       } finally {
         activeSynth -= 1;
       }
