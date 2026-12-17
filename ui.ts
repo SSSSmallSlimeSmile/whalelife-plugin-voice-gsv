@@ -108,6 +108,10 @@ export function sanitize(input: any): { top: Record<string, unknown>; gsv: Recor
     const n = numberOnly(src.short_retry);
     if (Number.isFinite(n) && n >= 0) top.short_retry = Math.min(4, Math.max(0, Math.round(n)));
   }
+  if ("tail_silence_ms" in src) {
+    const n = numberOnly(src.tail_silence_ms);
+    if (Number.isFinite(n) && n >= 0) top.tail_silence_ms = Math.min(2000, Math.max(0, Math.round(n)));
+  }
   if ("tune_presets" in src) {
     const list = Array.isArray(src.tune_presets) ? src.tune_presets : [];
     const kept: { name: string; params: Record<string, unknown> }[] = [];
@@ -480,6 +484,7 @@ export function renderPage(cfg: any, status: any = {}, ttsList: any[] = [], abou
   const toneModelNow = String((c as any).tone_model || "").trim();
   const toneTimeoutNow = (() => { const n = Number((c as any).tone_timeout_ms); return Number.isFinite(n) && n > 0 ? Math.round(n) : 8000; })();
   const shortRetryNow = (() => { const n = Number((c as any).short_retry); return Number.isFinite(n) && n >= 0 ? Math.min(4, Math.round(n)) : 0; })();
+  const tailSilenceNow = (() => { const n = Number((c as any).tail_silence_ms); return Number.isFinite(n) && n >= 0 ? Math.min(2000, Math.round(n)) : 300; })();
   const chatChoices: any[] = Array.isArray(chatList) ? chatList.filter((one: any) => one && one.callable !== false) : [];
   const toneModelOpts = ['<option value="">（用宿主第一个可用的对话模型）</option>']
     .concat(chatChoices.map((one: any) => {
@@ -627,6 +632,12 @@ export function renderPage(cfg: any, status: any = {}, ttsList: any[] = [], abou
   <label class="pg-label" for="short_retry">短句多抽几遍（取最长的那份）</label>
   <input type="number" id="short_retry" min="0" max="4" step="1" value="${shortRetryNow}">
   <p class="pg-hint">默认 0（只合一遍）。短句（≤24 字）引擎每次给的时长会差近一倍，短的那版听着像尾字被吞；尾部加静音已经兜住截断，不必再抽。想更保险就调成 1~2。</p>
+</div></div>
+
+<div class="pg-item"><div class="pg-row">
+  <label class="pg-label" for="tail_silence_ms">末尾补静音（毫秒）</label>
+  <input type="number" id="tail_silence_ms" min="0" max="2000" step="50" value="${tailSilenceNow}">
+  <p class="pg-hint">默认 300。合成完在末尾补一段静到零的空白，收尾听上去是说完，不是被切断。填 0 不补。</p>
 </div></div>
 
 <div class="pg-item"><div class="pg-row">
@@ -1408,6 +1419,7 @@ async function saveAll() {
       tone_model: $("tone_model").value,
       tone_timeout_ms: $("tone_timeout_ms").value,
       short_retry: $("short_retry").value,
+      tail_silence_ms: $("tail_silence_ms").value,
       voices: VOICES,
       tune_presets: TUNE_PRESETS,
       webui_stop_on_exit: $("webui_stop_on_exit").checked,

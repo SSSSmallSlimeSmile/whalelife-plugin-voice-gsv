@@ -48,6 +48,8 @@ const DEFAULTS = {
   tone_timeout_ms: 8000,
   /** 短句额外重抽几次取最长（0 = 只合一遍，默认）。尾部加静音已经兜住截断，想更保险再往上调。 */
   short_retry: 0,
+  /** 合成完在末尾补多少毫秒静音（0 = 不补）。给收尾留呼吸，免得听着像被截。 */
+  tail_silence_ms: 300,
   /** 调音台参数预设：一组调好的采样参数存成一个名字。 */
   tune_presets: [] as { name: string; params: Record<string, unknown> }[],
   sync_default_refer: true,
@@ -924,6 +926,10 @@ export async function apply(ctx: Context) {
     const n = typeof value === "number" ? value : (typeof value === "string" && value.trim() !== "" ? Number(value) : NaN);
     return Number.isFinite(n) && n >= 1 ? Math.min(max, Math.round(n)) : fallback;
   }
+  function cleanTailSilence(value: any): number {
+    const n = typeof value === "number" ? value : (typeof value === "string" && value.trim() !== "" ? Number(value) : NaN);
+    return Number.isFinite(n) && n >= 0 ? Math.min(2000, Math.round(n)) : DEFAULTS.tail_silence_ms;
+  }
   async function readSettings() {
     const saved = await ctx.config.read<any>("config.json");
     if (!saved || typeof saved !== "object" || Array.isArray(saved)) throw new Error("嗓子配置读取失败");
@@ -940,6 +946,7 @@ export async function apply(ctx: Context) {
     const out: any = { ...saved };
     out.out_keep_days = cleanLimit(out.out_keep_days, DEFAULTS.out_keep_days, 365);
     out.out_max_files = cleanLimit(out.out_max_files, DEFAULTS.out_max_files, 200000);
+    out.tail_silence_ms = cleanTailSilence(out.tail_silence_ms);
     return out;
   }
 
@@ -1908,7 +1915,7 @@ export async function apply(ctx: Context) {
    * 末尾补一段静音：给收尾留呼吸，不是「话说完就断」。
    * 只认 16 位 PCM（引擎回的就是）；补完末尾确确实实是 0。读不出就原样返回。
    */
-  function padTailSilence(buf: Buffer, ms = 150): Buffer {
+  function padTailSilence(buf: Buffer, ms = 300): Buffer {
     try {
       if (buf.length < 44 || buf.toString("ascii", 0, 4) !== "RIFF" || buf.toString("ascii", 8, 12) !== "WAVE") return buf;
       let at = 12;
@@ -2117,7 +2124,7 @@ export async function apply(ctx: Context) {
         }
       }
     }
-    if (tailClean(best)) return padTailSilence(best);
+    if (tailClean(best)) return padTailSilence(best, cfg.tail_silence_ms);
     ctx.logger?.warn?.(`合成收尾疑似没落零（尾 250ms 帧 ${JSON.stringify(tailDecayOf(best))}），换 seed 重试：${text.slice(0, 20)}`);
     for (let i = 0; i < 2; i += 1) {
       try {
@@ -2135,10 +2142,10 @@ export async function apply(ctx: Context) {
       const faded = forceTailDecay(best);
       if (tailClean(faded)) {
         ctx.logger?.warn?.(`尾部仍没落零，已强制淡出收尾：${text.slice(0, 20)}`);
-        return padTailSilence(faded);
+        return padTailSilence(faded, cfg.tail_silence_ms);
       }
     }
-    return padTailSilence(best);
+    return padTailSilence(best, cfg.tail_silence_ms);
   }
 
   /** 真发一次 /tts，回音频字节。错误按类型翻成人话。 */
@@ -2765,7 +2772,7 @@ export async function apply(ctx: Context) {
           if (tailScoreOf(b2) < tailScoreOf(buf)) buf = b2;
         }
         if (!tailClean(buf)) buf = forceTailDecay(buf);
-        buf = padTailSilence(buf);
+        buf = padTailSilence(buf, cfg.tail_silence_ms);
       } finally {
         activeSynth -= 1;
       }
@@ -2796,6 +2803,7 @@ export async function apply(ctx: Context) {
       // 旧配置里存着的坏值存不进 top，但会留在 merged 里；写盘前顺手纠回默认。
       merged.out_keep_days = cleanLimit(merged.out_keep_days, DEFAULTS.out_keep_days, 365);
       merged.out_max_files = cleanLimit(merged.out_max_files, DEFAULTS.out_max_files, 200000);
+      merged.tail_silence_ms = cleanTailSilence(merged.tail_silence_ms);
       await ctx.config.save("config.json", merged);
       await reload();
       return replyJson(res, 200, { ok: true, saved: [...Object.keys(top), ...Object.keys(gsv).map((k) => "gsv." + k)], effective: { out_keep_days: merged.out_keep_days, out_max_files: merged.out_max_files } });
