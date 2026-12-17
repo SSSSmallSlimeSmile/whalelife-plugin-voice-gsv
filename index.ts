@@ -14,7 +14,7 @@ import { createConnection } from "node:net";
 import { request } from "node:http";
 import { join, dirname, basename, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { readBody, renderPage, sanitize, mdToHtml } from "./ui.ts";
+import { readBody, renderPage, sanitize, mdToHtml, TONE_PROMPT_DEFAULT, TONE_PROMPT_SEGMENTS_DEFAULT, TONE_PROMPT_SOURCE_DEFAULT } from "./ui.ts";
 import { probeVoices } from "./voices.ts";
 import { forSpeech, splitForSpeech, fixWavHeader, joinUrl, KEEP_DEFAULT } from "./speech.ts";
 import { checkDeploy, deployStatus, hashLocal, rootFromExe, startInstall, ENGINE_ASSET } from "./deploy.ts";
@@ -48,6 +48,10 @@ const DEFAULTS = {
   short_retry: 0,
   /** 情绪素材库根目录（按音色分目录，每份一个 list.txt：wav路径|角色|语言|文本）。自动造情绪时从这里挑参考音。 */
   tone_source_dir: "K:\\GPT-SoVITS\\genshin",
+  /** 「情绪」页可编辑的提示词；空 = 用内置那份。{{tones}} 换成可选情绪清单。 */
+  tone_prompt: "",
+  tone_prompt_segments: "",
+  tone_prompt_source: "",
   /** 合成完在末尾补多少毫秒静音（0 = 不补）。给收尾留呼吸，免得听着像被截。 */
   tail_silence_ms: 300,
   /** 调音台参数预设：一组调好的采样参数存成一个名字。 */
@@ -1470,6 +1474,15 @@ export async function apply(ctx: Context) {
     }
     return "";
   }
+  /** 把「情绪」页可编辑的提示词填成真文本：{{tones}} / {{tone}} / {{hint}} 逐个换掉；
+   *  带 tones 的模板里没写 {{tones}} 就在末尾补一份清单，免得模型不知道能挑哪些。 */
+  function fillTonePrompt(tpl: any, fallback: string, vars: Record<string, string>): string {
+    const raw = String(tpl ?? "").trim();
+    let out = raw || fallback;
+    for (const k of Object.keys(vars)) out = out.split("{{" + k + "}}").join(vars[k] ?? "");
+    if (vars.tones !== undefined && raw.indexOf("{{tones}}") < 0) out += "\n可选情绪只有这些：" + vars.tones + "。";
+    return out;
+  }
   /** 让对话模型挑情绪。返回：情绪词（挑到了）/ ""（模型说「无」，想用本色）/ null（没给出决定：没模型、失败、回复空）。 */
   async function pickToneByModel(cfg: Config, base: string, tones: string[], text: string): Promise<string | null> {
     const sig = [String(cfg.tone_model || ""), base, tones.join(","), text].join("|");
@@ -1502,7 +1515,7 @@ export async function apply(ctx: Context) {
           max_tokens: 256,
           signal: controller.signal,
           messages: [
-            { role: "system", content: "你在给一段文字挑朗读情绪。可选情绪只有这些：" + tones.join("、") + "。只回答其中一个词的原文，不要解释、不要标点。拿不准就回答「无」。" },
+            { role: "system", content: fillTonePrompt(cfg.tone_prompt, TONE_PROMPT_DEFAULT, { tones: tones.join("、") }) },
             { role: "user", content: String(text).slice(0, 300) },
           ],
         } as any);
@@ -1544,7 +1557,7 @@ export async function apply(ctx: Context) {
           max_tokens: 800,
           signal: controller.signal,
           messages: [
-            { role: "system", content: "你在给一段文字的每一小段挑朗读情绪。可选情绪只有这些：" + tones.join("、") + "。逐段回答，只输出一个 JSON 字符串数组，长度和给出的段数一样，每项是那一段对应的情绪词原文；这一段没什么情绪就写「无」。不要解释、不要代码块围栏。" },
+            { role: "system", content: fillTonePrompt(cfg.tone_prompt_segments, TONE_PROMPT_SEGMENTS_DEFAULT, { tones: tones.join("、") }) },
             { role: "user", content: JSON.stringify(parts.map((s, i) => (i + 1) + ". " + s)) },
           ],
         } as any);
@@ -1692,7 +1705,7 @@ export async function apply(ctx: Context) {
           max_tokens: 256,
           signal: controller.signal,
           messages: [
-            { role: "system", content: `下面是一个配音素材库里的台词片段，每行前面是编号。要挑一条说话口气最像「${tone}」${hint ? `（${hint}）` : ""}的。只回答编号，不要解释、不要标点；没有合适的就回答 0。` },
+            { role: "system", content: fillTonePrompt(cfgNow.tone_prompt_source, TONE_PROMPT_SOURCE_DEFAULT, { tone, hint: hint ? `（${hint}）` : "" }) },
             { role: "user", content: lines },
           ],
         } as any);

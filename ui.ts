@@ -25,6 +25,11 @@ const ENGINE_RELEASES = "https://github.com/KakaruHayate/gsv.cpp/releases";
 const bool = (v: any) => v === true || v === "on" || v === "true";
 const text = (v: any) => String(v ?? "").trim();
 
+/** 「情绪」页三处可编辑提示词的内置版本。页面文本框里看到的就是这份；原样存回时存空（= 跟内置走）。 */
+export const TONE_PROMPT_DEFAULT = "你在给一段文字挑朗读情绪。可选情绪只有这些：{{tones}}。只回答其中一个词的原文，不要解释、不要标点。拿不准就回答「无」。";
+export const TONE_PROMPT_SEGMENTS_DEFAULT = "你在给一段文字的每一小段挑朗读情绪。可选情绪只有这些：{{tones}}。逐段回答，只输出一个 JSON 字符串数组，长度和给出的段数一样，每项是那一段对应的情绪词原文；这一段没什么情绪就写「无」。不要解释、不要代码块围栏。";
+export const TONE_PROMPT_SOURCE_DEFAULT = "下面是一个配音素材库里的台词片段，每行前面是编号。要挑一条说话口气最像「{{tone}}」{{hint}}的。只回答编号，不要解释、不要标点；没有合适的就回答 0。";
+
 /** 只认数字和数字字符串：true、[1] 这类被 Number() 变成 1 的值一律拒绝。 */
 const numberOnly = (v: any): number => (typeof v === "number" ? v : typeof v === "string" && v.trim() !== "" ? Number(v) : NaN);
 
@@ -114,6 +119,11 @@ export function sanitize(input: any): { top: Record<string, unknown>; gsv: Recor
   if ("tone_source_dir" in src) {
     const value = text(src.tone_source_dir);
     if (value.length <= 300 && !/[<>|"]/.test(value)) top.tone_source_dir = value;
+  }
+  for (const [key, def] of [["tone_prompt", TONE_PROMPT_DEFAULT], ["tone_prompt_segments", TONE_PROMPT_SEGMENTS_DEFAULT], ["tone_prompt_source", TONE_PROMPT_SOURCE_DEFAULT]] as [string, string][]) {
+    if (!(key in src)) continue;
+    const value = text((src as any)[key]);
+    if (value.length <= 2000 && !/[<>]/.test(value)) top[key] = value === def ? "" : value;
   }
   if ("tune_presets" in src) {
     const list = Array.isArray(src.tune_presets) ? src.tune_presets : [];
@@ -488,6 +498,9 @@ export function renderPage(cfg: any, status: any = {}, ttsList: any[] = [], abou
   const shortRetryNow = (() => { const n = Number((c as any).short_retry); return Number.isFinite(n) && n >= 0 ? Math.min(4, Math.round(n)) : 0; })();
   const tailSilenceNow = (() => { const n = Number((c as any).tail_silence_ms); return Number.isFinite(n) && n >= 0 ? Math.min(2000, Math.round(n)) : 300; })();
   const toneSourceNow = String((c as any).tone_source_dir || "K:\\GPT-SoVITS\\genshin");
+  const tonePromptNow = String((c as any).tone_prompt || TONE_PROMPT_DEFAULT);
+  const tonePromptSegNow = String((c as any).tone_prompt_segments || TONE_PROMPT_SEGMENTS_DEFAULT);
+  const tonePromptSrcNow = String((c as any).tone_prompt_source || TONE_PROMPT_SOURCE_DEFAULT);
   const chatChoices: any[] = Array.isArray(chatList) ? chatList.filter((one: any) => one && one.callable !== false) : [];
   const toneModelOpts = ['<option value="">（用宿主第一个可用的对话模型）</option>']
     .concat(chatChoices.map((one: any) => {
@@ -642,6 +655,17 @@ export function renderPage(cfg: any, status: any = {}, ttsList: any[] = [], abou
   <label class="pg-label" for="tone_source_dir">情绪素材库根目录</label>
   <input type="text" id="tone_source_dir" value="${esc(toneSourceNow)}">
   <p class="pg-hint">「现造情绪」去这里找参考音：&lt;这个目录&gt;/&lt;音色&gt;/list.txt（每行 wav路径|角色|语言|文本）。默认 K:\GPT-SoVITS\genshin。改成别的目录前先确认里面有 list.txt。</p>
+</div></div>
+
+<div class="pg-item"><div class="pg-row">
+  <p class="pg-sub">挑情绪的提示词（可改，留空或原样保存 = 用内置那份）</p>
+  <p class="pg-hint"><code>{{tones}}</code> 换成该音色已存的情绪清单（模板里不写它，会在末尾自动补一份清单）；<code>{{tone}}</code> 是情绪名，<code>{{hint}}</code> 是那句描述（没有时为空）。改坏了也不影响手动写 <code>名字@情绪</code> 那条路。</p>
+  <label class="pg-label" for="tone_prompt">① 挑情绪（一句给一个）</label>
+  <textarea id="tone_prompt" rows="3" spellcheck="false">${esc(tonePromptNow)}</textarea>
+  <label class="pg-label" for="tone_prompt_segments">② 分段挑情绪（一句里分几段，各给一个，回 JSON 数组）</label>
+  <textarea id="tone_prompt_segments" rows="3" spellcheck="false">${esc(tonePromptSegNow)}</textarea>
+  <label class="pg-label" for="tone_prompt_source">③ 现造情绪时从素材库里挑参考音（回编号）</label>
+  <textarea id="tone_prompt_source" rows="3" spellcheck="false">${esc(tonePromptSrcNow)}</textarea>
 </div></div>
 
 <div class="pg-item"><div class="pg-row">
@@ -1424,6 +1448,9 @@ async function saveAll() {
       short_retry: $("short_retry").value,
       tail_silence_ms: $("tail_silence_ms").value,
       tone_source_dir: $("tone_source_dir").value,
+      tone_prompt: $("tone_prompt").value,
+      tone_prompt_segments: $("tone_prompt_segments").value,
+      tone_prompt_source: $("tone_prompt_source").value,
       voices: VOICES,
       tune_presets: TUNE_PRESETS,
       webui_stop_on_exit: $("webui_stop_on_exit").checked,
