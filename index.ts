@@ -1478,14 +1478,16 @@ export async function apply(ctx: Context) {
    *  带 tones 的模板里没写 {{tones}} 就在末尾补一份清单，免得模型不知道能挑哪些。 */
   function fillTonePrompt(tpl: any, fallback: string, vars: Record<string, string>): string {
     const raw = String(tpl ?? "").trim();
-    let out = raw || fallback;
+    const base = raw || fallback;
+    let out = base;
     for (const k of Object.keys(vars)) out = out.split("{{" + k + "}}").join(vars[k] ?? "");
-    if (vars.tones !== undefined && raw.indexOf("{{tones}}") < 0) out += "\n可选情绪只有这些：" + vars.tones + "。";
+    if (vars.tones !== undefined && base.indexOf("{{tones}}") < 0) out += "\n可选情绪只有这些：" + vars.tones + "。";
     return out;
   }
   /** 让对话模型挑情绪。返回：情绪词（挑到了）/ ""（模型说「无」，想用本色）/ null（没给出决定：没模型、失败、回复空）。 */
   async function pickToneByModel(cfg: Config, base: string, tones: string[], text: string): Promise<string | null> {
-    const sig = [String(cfg.tone_model || ""), base, tones.join(","), text].join("|");
+    const promptNow = fillTonePrompt(cfg.tone_prompt, TONE_PROMPT_DEFAULT, { tones: tones.join("、") });
+    const sig = [String(cfg.tone_model || ""), base, tones.join(","), promptNow, text].join("|");
     const hit = toneCache.get(sig);
     if (hit !== undefined) return hit;
     try {
@@ -1515,7 +1517,7 @@ export async function apply(ctx: Context) {
           max_tokens: 256,
           signal: controller.signal,
           messages: [
-            { role: "system", content: fillTonePrompt(cfg.tone_prompt, TONE_PROMPT_DEFAULT, { tones: tones.join("、") }) },
+            { role: "system", content: promptNow },
             { role: "user", content: String(text).slice(0, 300) },
           ],
         } as any);
