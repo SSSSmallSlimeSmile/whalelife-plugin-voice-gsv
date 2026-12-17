@@ -1795,6 +1795,25 @@ export async function apply(ctx: Context) {
     }
   }
 
+  /** 调用方写了「名字@情绪」而库里没有 → 先试自动造一条（ensureTone）。造不出来原样返回（后面 resolveVoice 会照常报错）。 */
+  async function ensureVoiceToneIfUnknown(wantValue?: string): Promise<string | undefined> {
+    const want = String(wantValue ?? "").trim();
+    if (!want || want.indexOf("@") < 0) return wantValue;
+    const at = want.indexOf("@");
+    const base = want.slice(0, at).trim();
+    const tone = want.slice(at + 1).trim();
+    if (!base || !tone || tone.toLowerCase() === "auto") return wantValue;
+    const now = (await reload().catch(() => null)) ?? cfg;
+    const list: any[] = Array.isArray(now.voices) ? (now.voices as any[]) : [];
+    const hit = list.some((v: any) => String(v?.name ?? "").trim() === base && String(v?.tone ?? "").trim() === tone);
+    if (hit) return wantValue;
+    try {
+      const got = await ensureTone(base, tone, "");
+      if (got?.ok) return String(got.voice || `${base}@${tone}`);
+    } catch { /* 造不出就照原样，让后面的报错来说 */ }
+    return wantValue;
+  }
+
   /**
    * 配置里点名的音色，库里查不到。
    * 不报错——配置过期不该让整条语音全废——但要说出来，不能悄悄用别的嗓子。
@@ -2549,13 +2568,17 @@ export async function apply(ctx: Context) {
     },
     danger: "ask",
     run: safe(async (args: any) => {
-      const cfg = await reload();
+      let cfg = await reload();
       const text = String(args?.text ?? "").trim().slice(0, 200);
       if (!text) throw new Error("text 不能为空");
       const wantPlay = args?.play !== false;
       const warn = staleVoice(cfg);
+      // 写了库里没有的情绪：先试自动造一条（素材库找参考音 → 入库 → 试合成）。勘 2026-12-18
+      const wantVoice = await ensureVoiceToneIfUnknown(args?.voice);
+      // 刚造出来的情绪要重读一次配置，不然下面这把 cfg 还是旧的（没有新条目）
+      if (String(wantVoice ?? "") !== String(args?.voice ?? "")) cfg = await reload();
       if (!wantPlay) {
-        const file = await speakOne(cfg, text, false, args?.speed, args?.voice);
+        const file = await speakOne(cfg, text, false, args?.speed, wantVoice);
         return `已生成：${text.slice(0, 40)}${text.length > 40 ? "…" : ""}\n把下面这行原样放进回复就能在页面里播放：\n[[voice:${file}]]${warn ? "\n注意：" + warn : ""}`;
       }
       // 播放这条路只有一把钥匙：跟 /say、mouth_say 共用 busy。
@@ -2567,7 +2590,7 @@ export async function apply(ctx: Context) {
           await waitIdle(mine);
           if (mine !== gen) throw new Error(CANCELLED);
           if (busy) {
-            enqueuePending(text, args?.speed, args?.voice);
+            enqueuePending(text, args?.speed, wantVoice);
             return `已排队：${text.slice(0, 40)}${text.length > 40 ? "…" : ""}\n上一段还在收尾，轮到这一句且合成成功时会在本机播放。后续请求可能将它顶掉。这次回执没有播放入口标记。${warn ? "\n注意：" + warn : ""}`;
           }
         } else throw new Error("上一段还在念，等它念完再试");
@@ -2575,7 +2598,7 @@ export async function apply(ctx: Context) {
       let file: string;
       busy = true;
       try {
-        file = await speakOne(cfg, text, true, args?.speed, args?.voice);
+        file = await speakOne(cfg, text, true, args?.speed, wantVoice);
       } finally {
         busy = false;
         if (queue.length) pump();
