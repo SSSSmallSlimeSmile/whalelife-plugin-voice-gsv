@@ -623,7 +623,6 @@ export function renderPage(cfg: any, status: any = {}, ttsList: any[] = [], abou
   <div class="pg-hint">${toneSummary}</div>
   <p class="pg-hint">要加新情绪：到「音色」页填「音色名 + 情绪 + 参考音频」存成音色。念的时候也可以手动指定：<code>小满@撒娇</code>。</p>
 </div></div>
-</section>
 
 <div class="pg-item"><div class="pg-row">
   <p class="pg-sub">情绪 → 采样参数预设</p>
