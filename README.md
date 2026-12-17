@@ -4,6 +4,8 @@
 
 > 前提：需要一份 gsv.cpp 的 Windows 完整包（约 3 GB，内含模型、文本前端和内嵌 Python），以及你自己的一段参考音。
 
+> **平台**：目前只发了 Windows 版。插件本身是纯 Node，在 Linux 上能加载；但引擎是 gsv.cpp 的 `gsv_server.exe`，Linux 上要自己编译 gsv.cpp 的对应版本（引擎 + 文本前端）并在设置页把引擎路径指过去，这条路没验过，也还没发 Linux 发行条目。
+
 ## 装之前
 
 | 东西 | 怎么准备 |
