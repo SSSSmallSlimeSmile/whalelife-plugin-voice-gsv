@@ -40,11 +40,11 @@ const DEFAULTS = {
   speed: 1.1,
   voice: "",
   voice_name: "",
-  /** 语气由谁选：manual = 调用方写「名字@语气」自己选（默认）；model = 让对话模型按文字挑一个。 */
+  /** 情绪由谁选：manual = 调用方写「名字@情绪」自己选（默认）；model = 让对话模型按文字挑一个。 */
   tone_mode: "manual",
-  /** 挑语气用的对话模型 id；空 = 用宿主第一个可用的对话模型。 */
+  /** 挑情绪用的对话模型 id；空 = 用宿主第一个可用的对话模型。 */
   tone_model: "",
-  /** 让对话模型挑语气最多等多久（毫秒）；超时就当它没给出决定。 */
+  /** 让对话模型挑情绪最多等多久（毫秒）；超时就当它没给出决定。 */
   tone_timeout_ms: 2500,
   sync_default_refer: true,
   voices: [] as { name: string; ref_audio: string; prompt_text?: string; prompt_lang?: string }[],
@@ -1345,15 +1345,38 @@ export async function apply(ctx: Context) {
     }
   }
 
-  /** 音色条目的键：有语气就是「名字@语气」，没语气就是名字本身。 */
+  /** 音色条目的键：有情绪就是「名字@情绪」，没情绪就是名字本身。 */
+  /** 情绪 → 采样参数预设：挂在 voices 条目上的可选参数。念这个情绪时自动带上；调用方显式传的仍优先。 */
+  const TONE_PARAM_SPEC: [string, number, number, boolean][] = [
+    ["speed", 0.5, 2, false],
+    ["sample_steps", 0, 32, true],
+    ["temperature", 0, 2, false],
+    ["top_p", 0, 1, false],
+    ["top_k", 0, 200, true],
+    ["cfg_rate", 0, 3, false],
+    ["repetition_penalty", 0, 5, false],
+  ];
+  function toneParams(raw: any): Record<string, number> {
+    const out: Record<string, number> = {};
+    if (!raw || typeof raw !== "object") return out;
+    for (const [key, min, max, int] of TONE_PARAM_SPEC) {
+      const v = raw[key];
+      if (v === undefined || v === null || v === "") continue;
+      const n = Number(v);
+      if (!Number.isFinite(n)) continue;
+      const c = Math.min(max, Math.max(min, n));
+      out[key] = int ? Math.round(c) : Math.round(c * 100) / 100;
+    }
+    return out;
+  }
   function voiceKey(one: any): string {
     const name = String(one?.name || "").trim();
     const tone = String(one?.tone || "").trim();
     return tone ? `${name}@${tone}` : name;
   }
 
-  /** 在音色库里按键找：先精确认键；没带「@」时按名字找（优先没语气的，其次第一条有语气的）。
-   *  「名字@auto」= 不锁定语气（每次由调用方挑），按名字找、回落本色。 */
+  /** 在音色库里按键找：先精确认键；没带「@」时按名字找（优先没情绪的，其次第一条有情绪的）。
+   *  「名字@auto」= 不锁定情绪（每次由调用方挑），按名字找、回落本色。 */
   function findVoice(list: any[], want: string): any {
     const key = String(want || "").trim().replace(/@auto$/i, "");
     if (!key) return undefined;
@@ -1376,6 +1399,7 @@ export async function apply(ctx: Context) {
         ref_audio: String(hit.ref_audio),
         prompt_text: String(hit.prompt_text ?? ""),
         prompt_lang: String(hit.prompt_lang || source?.prompt_lang || "zh"),
+        params: toneParams(hit.params),
       };
     }
     // 显式点名某个音色但库里没有 → 报错，别静默用别的嗓子
@@ -1389,21 +1413,22 @@ export async function apply(ctx: Context) {
       ref_audio: String(source?.ref_audio || ""),
       prompt_text: String(source?.prompt_text || ""),
       prompt_lang: String(source?.prompt_lang || "zh"),
+      params: {} as Record<string, number>,
     };
   }
 
-  /** 语气（情绪）选择。
-   *  嗓子引擎没有 emotion 参数，语气全靠参考音带：库里每个「名字@语气」条目各配一段带那种口气的参考音。
-   *  优先级：① 调用方明确写「名字@语气」；② 选了 auto：tone_mode=model 先让对话模型挑；③ auto 挑不出 / 失败 → 随机抽一条；
-   *        ④ 选的是「本色 · 不带语气」→ 一律本色，模型和随机都不插手。
-   *  - ① 明确「名字@语气」：两种模式都照它来。
+  /** 情绪（情绪）选择。
+   *  嗓子引擎没有 emotion 参数，情绪全靠参考音带：库里每个「名字@情绪」条目各配一段带那种口气的参考音。
+   *  优先级：① 调用方明确写「名字@情绪」；② 选了 auto：tone_mode=model 先让对话模型挑；③ auto 挑不出 / 失败 → 随机抽一条；
+   *        ④ 选的是「本色 · 不带情绪」→ 一律本色，模型和随机都不插手。
+   *  - ① 明确「名字@情绪」：两种模式都照它来。
    *  - 本色「名字」（不带 @）：就本色，不调模型、不随机。
    *  - auto + model：模型挑到就用；模型答「无」= 本色；没模型 / 调用失败 = 随机。
-   *  - auto + manual：直接随机抽一条该音色已有语气。
-   *  - 该音色一条语气都没存过 → 本色（没得挑）。
+   *  - auto + manual：直接随机抽一条该音色已有情绪。
+   *  - 该音色一条情绪都没存过 → 本色（没得挑）。
    *  2026-12-16：改为「本色就本色，只有 auto 才回退到随机」。 */
   const toneCache = new Map<string, string>();
-  /** 每个音色上一次用的语气：随机时先避开它，别连着几轮同一个调。 */
+  /** 每个音色上一次用的情绪：随机时先避开它，别连着几轮同一个调。 */
   const lastTonePick = new Map<string, string>();
   function splitVoiceWant(name: string): { base: string; tone: string } {
     const s = String(name || "").trim();
@@ -1419,7 +1444,7 @@ export async function apply(ctx: Context) {
     }
     return seen;
   }
-  /** 让对话模型挑语气。返回：语气词（挑到了）/ ""（模型说「无」，想用本色）/ null（没给出决定：没模型、失败、回复空）。 */
+  /** 让对话模型挑情绪。返回：情绪词（挑到了）/ ""（模型说「无」，想用本色）/ null（没给出决定：没模型、失败、回复空）。 */
   async function pickToneByModel(cfg: Config, base: string, tones: string[], text: string): Promise<string | null> {
     const sig = [String(cfg.tone_model || ""), base, tones.join(","), text].join("|");
     const hit = toneCache.get(sig);
@@ -1431,11 +1456,11 @@ export async function apply(ctx: Context) {
         ? choices.find((one: any) => one.id === wanted || one.model === wanted || one.name === wanted)
         : undefined;
       if (wanted && !matched) {
-        ctx.logger?.warn?.(`嗓子：设置的挑语气模型「${wanted}」不在可用对话模型里，这一句改用第一个可用的（${choices[0]?.id ?? "无"}）`);
+        ctx.logger?.warn?.(`嗓子：设置的挑情绪模型「${wanted}」不在可用对话模型里，这一句改用第一个可用的（${choices[0]?.id ?? "无"}）`);
       }
       const pick = matched ?? choices[0];
       if (!pick) {
-        ctx.logger?.warn?.("嗓子：没有可用的对话模型，这一句按随机语气念");
+        ctx.logger?.warn?.("嗓子：没有可用的对话模型，这一句按随机情绪念");
         return null;
       }
       const controller = new AbortController();
@@ -1451,7 +1476,7 @@ export async function apply(ctx: Context) {
           max_tokens: 256,
           signal: controller.signal,
           messages: [
-            { role: "system", content: "你在给一段文字挑朗读语气。可选语气只有这些：" + tones.join("、") + "。只回答其中一个词的原文，不要解释、不要标点。拿不准就回答「无」。" },
+            { role: "system", content: "你在给一段文字挑朗读情绪。可选情绪只有这些：" + tones.join("、") + "。只回答其中一个词的原文，不要解释、不要标点。拿不准就回答「无」。" },
             { role: "user", content: String(text).slice(0, 300) },
           ],
         } as any);
@@ -1470,23 +1495,76 @@ export async function apply(ctx: Context) {
       toneCache.set(sig, chosen);
       return chosen;
     } catch (error: any) {
-      ctx.logger?.warn?.(`嗓子：模型挑语气失败，这一句按随机语气念（${error?.message ?? error}）`);
+      ctx.logger?.warn?.(`嗓子：模型挑情绪失败，这一句按随机情绪念（${error?.message ?? error}）`);
       return null;
     }
   }
-  /** 这一次念，实际用哪个 voice 名（可能带 @语气）。见上面 tone_mode 的说明。 */
+  /** 一句多情绪：让对话模型按段给情绪，返回与 parts 等长的情绪词数组（空串 = 本色）；给不出就 null。 */
+  async function pickTonesByModelSegments(cfg: Config, base: string, tones: string[], parts: string[]): Promise<string[] | null> {
+    try {
+      const choices = (ctx.models?.list?.("chat") ?? []).filter((one: any) => one && one.callable !== false);
+      const wanted = String(cfg.tone_model || "").trim();
+      const matched = wanted ? choices.find((one: any) => one.id === wanted || one.model === wanted || one.name === wanted) : undefined;
+      const pick = matched ?? choices[0];
+      if (!pick) return null;
+      const rawTimeout = Number(cfg.tone_timeout_ms);
+      const toneTimeout = Number.isFinite(rawTimeout) && rawTimeout > 0 ? Math.min(30000, Math.max(200, Math.round(rawTimeout))) : 2500;
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), toneTimeout);
+      let reply: any;
+      try {
+        reply = await ctx.llm.chat({
+          model: pick.id,
+          max_tokens: 800,
+          signal: controller.signal,
+          messages: [
+            { role: "system", content: "你在给一段文字的每一小段挑朗读情绪。可选情绪只有这些：" + tones.join("、") + "。逐段回答，只输出一个 JSON 字符串数组，长度和给出的段数一样，每项是那一段对应的情绪词原文；这一段没什么情绪就写「无」。不要解释、不要代码块围栏。" },
+            { role: "user", content: JSON.stringify(parts.map((s, i) => (i + 1) + ". " + s)) },
+          ],
+        } as any);
+      } finally {
+        clearTimeout(timer);
+      }
+      const raw = String(reply?.text ?? "").trim();
+      const start = raw.indexOf("[");
+      const end = raw.lastIndexOf("]");
+      if (start < 0 || end <= start) {
+        ctx.logger?.warn?.("嗓子：分段挑情绪没拿到 JSON 数组", { reply: raw.slice(0, 200) });
+        return null;
+      }
+      let arr: any;
+      try { arr = JSON.parse(raw.slice(start, end + 1)); } catch {
+        ctx.logger?.warn?.("嗓子：分段挑情绪 JSON 解析失败", { reply: raw.slice(start, start + 200) });
+        return null;
+      }
+      if (!Array.isArray(arr) || arr.length !== parts.length) {
+        ctx.logger?.warn?.("嗓子：分段挑情绪条数对不上", { want: parts.length, got: Array.isArray(arr) ? arr.length : -1 });
+        return null;
+      }
+      ctx.logger?.info?.("嗓子：分段挑情绪", { parts: parts.length, picked: arr });
+      return arr.map((one) => {
+        const s = String(one ?? "").trim().replace(/[「」『』"'\s。.,，!！?？]/g, "");
+        if (!s || s === "无") return "";
+        return tones.find((t) => t === s) || tones.find((t) => s.indexOf(t) >= 0) || "";
+      });
+    } catch (error: any) {
+      ctx.logger?.warn?.(`嗓子：分段挑情绪失败，这一句按单一情绪念（${error?.message ?? error}）`);
+      return null;
+    }
+  }
+  /** 这一次念，实际用哪个 voice 名（可能带 @情绪）。见上面 tone_mode 的说明。 */
   async function resolveTone(cfg: Config, text: string, voiceName?: string): Promise<string | undefined> {
     const want = String(voiceName ?? "").trim();
     const effective = want || String(cfg.voice_name || "").trim();
     const parts = splitVoiceWant(effective);
     const isAuto = parts.tone.toLowerCase() === "auto";
-    // ① 明确写了一个语气（不是 auto）→ 照它来
+    // ① 明确写了一个情绪（不是 auto）→ 照它来
     if (parts.tone && !isAuto) {
       if (parts.base) lastTonePick.set(parts.base, parts.tone);
       return effective || voiceName;
     }
     if (!parts.base) return voiceName;
-    // ② 选的是「本色 · 不带语气」→ 就本色；模型不插手，也不随机
+    // ② 选的是「本色 · 不带情绪」→ 就本色；模型不插手，也不随机
     if (!isAuto) return voiceName;
     const list: any[] = Array.isArray(cfg.voices) ? cfg.voices : [];
     const tones = tonesOfBase(list, parts.base);
@@ -1497,8 +1575,8 @@ export async function apply(ctx: Context) {
       if (picked) { lastTonePick.set(parts.base, picked); return `${parts.base}@${picked}`; }
       if (picked === "") return voiceName;
     }
-    // ④ 剩下的（manual 的 @auto，或 model 没给出决定）→ 随机抽一条该音色的语气。
-    // 先避开上一次用过的（语气多于一种时），别连着几轮念同一个调。
+    // ④ 剩下的（manual 的 @auto，或 model 没给出决定）→ 随机抽一条该音色的情绪。
+    // 先避开上一次用过的（情绪多于一种时），别连着几轮念同一个调。
     const lastPick = lastTonePick.get(parts.base);
     const pool = tones.length > 1 && lastPick ? tones.filter((t) => t !== lastPick) : tones;
     const chosen = pool[Math.floor(Math.random() * pool.length)] || tones[0];
@@ -1925,16 +2003,21 @@ export async function apply(ctx: Context) {
     // POST JSON：整段文本不进 URL。gsv.cpp 只收 JSON 体，不收 form（实测 form 报 bad json）。
     const picked = resolveVoice(cfg, voiceName);
     if (!picked.ref_audio) throw new Error("没配参考音频，念不了");
+    const preset = picked.params || {};
     const base: Record<string, unknown> = {
       text,
       text_lang: cfg.text_lang,
       text_split_method: "cut5",
       media_type: "wav",
-      speed_factor: Number(speedOverride ?? cfg.speed),
+      speed_factor: Number(speedOverride ?? preset.speed ?? cfg.speed),
       ...(seed !== undefined ? { seed } : {}),
       ...(String(cfg.voice || "").trim() ? { voice: String(cfg.voice).trim() } : {}),
       ...(Number(cfg.sample_steps) > 0 ? { sample_steps: Number(cfg.sample_steps) } : {}),
     };
+    // 情绪预设的参数（speed 已在上面用掉）；调用方显式传的语速仍优先。
+    for (const [key, value] of Object.entries(preset)) {
+      if (key !== "speed") base[key] = value;
+    }
     const withRef = {
       ref_audio_path: picked.ref_audio,
       prompt_lang: picked.prompt_lang,
@@ -2096,13 +2179,6 @@ export async function apply(ctx: Context) {
     };
     const cfg = await reload();
     check();
-    voiceName = await resolveTone(cfg, rawText, voiceName);
-    check();
-    const endpoint = engineIsLocal(cfg) ? localBase(cfg) : undefined;
-    if (endpoint !== undefined) {
-      if (!resolveVoice(cfg, voiceName).ref_audio) throw new Error("没配参考音频，念不了");
-      await ensureEngine(cfg);
-    }
     const clean = forSpeech(rawText, cfg.pronounce_keep, cfg.pronounce_cn);
     if (!clean) throw new Error("这段话过滤后没什么可念的");
     // 只在「清洗后只剩代码/表格占位」时才拒念。原来的门槛是剩余字数 < 6，
@@ -2110,12 +2186,33 @@ export async function apply(ctx: Context) {
     const meat = clean.replace(/代码略|表格略/g, "").replace(/[，。！？；、\s]/g, "");
     if (meat.length < 2 && /代码略|表格略/.test(clean)) throw new Error("这段只有代码和表格，没什么可念的");
     const parts = splitForSpeech(clean, Number(cfg.max_chars) || 110);
+    // 一句多情绪：选的是 auto + 模型挑 + 文本切成多段时，让对话模型逐段给情绪；
+    // 给得出就逐段用各自「名字@情绪」的参考音，给不出就退回单一情绪。
+    let partVoices: string[] | null = null;
+    const wantVoice = String(voiceName ?? "").trim() || String(cfg.voice_name || "").trim();
+    const wantParts = splitVoiceWant(wantVoice);
+    if (wantParts.tone.toLowerCase() === "auto" && cfg.tone_mode === "model" && parts.length > 1) {
+      const tones = tonesOfBase(Array.isArray(cfg.voices) ? (cfg.voices as any[]) : [], wantParts.base);
+      if (tones.length > 1) {
+        const each = await pickTonesByModelSegments(cfg, wantParts.base, tones, parts);
+        if (each) partVoices = each.map((t) => (t ? `${wantParts.base}@${t}` : wantParts.base));
+      }
+    }
+    if (!partVoices) voiceName = await resolveTone(cfg, rawText, voiceName);
+    check();
+    const endpoint = engineIsLocal(cfg) ? localBase(cfg) : undefined;
+    if (endpoint !== undefined) {
+      const firstVoice = partVoices ? partVoices[0] : voiceName;
+      if (!resolveVoice(cfg, firstVoice).ref_audio) throw new Error("没配参考音频，念不了");
+      await ensureEngine(cfg);
+    }
     await mkdir(cfg.out_dir, { recursive: true });
     check();
     const started = Date.now();
     // 一段 → 一个 wav 路径：同文本同参数命中缓存就复用已有文件，不调引擎。
-    const partFile = async (text: string): Promise<string> => {
-      const key = cacheKeyFor(cfg, endpoint, text, speed, voiceName);
+    const partFile = async (text: string, useVoice?: string): Promise<string> => {
+      const v = useVoice ?? voiceName;
+      const key = cacheKeyFor(cfg, endpoint, text, speed, v);
       const hit = key ? synthCache.get(key) : undefined;
       if (hit && existsSync(hit)) {
         lastEngineUse = Date.now();
@@ -2124,7 +2221,7 @@ export async function apply(ctx: Context) {
       activeSynth += 1;
       let buf: Buffer;
       try {
-        buf = await synthWithTailCheck(cfg, endpoint, text, speed, voiceName);
+        buf = await synthWithTailCheck(cfg, endpoint, text, speed, v);
         lastEngineUse = Date.now();
       } finally {
         activeSynth -= 1;
@@ -2133,18 +2230,19 @@ export async function apply(ctx: Context) {
       cacheStore(key, file);
       return file;
     };
+    const voiceAt = (at: number): string | undefined => (partVoices ? partVoices[at] : voiceName);
     // 句子级流水：先把第一句合成出来，开始播的时候第二句已经在合成。
     // 等待从「每句都等」变成「只等第一句」，接缝是一个完整的 wav 顺序播，
     // 不做波形拼接——那样容易把头写坏，也不做交叉淡化。
     const piped = cfg.pipe_sentences !== false && parts.length > 1;
     if (piped) {
-      const take = (text: string) => partFile(text).then((file) => ({ file } as const), (error) => ({ error } as const));
-      let pending = take(parts[0]);
+      const take = (at: number) => partFile(parts[at], voiceAt(at)).then((file) => ({ file } as const), (error) => ({ error } as const));
+      let pending = take(0);
       for (let i = 0; i < parts.length; i += 1) {
         const now = await pending;
         check();
         if ("error" in now) throw now.error;
-        if (i + 1 < parts.length) pending = take(parts[i + 1]);
+        if (i + 1 < parts.length) pending = take(i + 1);
         check();
         try {
           await playFile(now.file);
@@ -2153,9 +2251,10 @@ export async function apply(ctx: Context) {
         }
       }
     } else {
-      for (const part of parts) {
+      for (let i = 0; i < parts.length; i += 1) {
+        const part = parts[i];
         check();
-        const file = await partFile(part);
+        const file = await partFile(part, voiceAt(i));
         check();
         try {
           await playFile(file);
@@ -2176,13 +2275,13 @@ export async function apply(ctx: Context) {
   }
 
   // ── 工具 ──────────────────────────────────────────────
-  // speak 的 voice 描述里把当前可选的「名字@语气」列出来，调用方挑语气时才知道有哪些。
+  // speak 的 voice 描述里把当前可选的「名字@情绪」列出来，调用方挑情绪时才知道有哪些。
   let voiceHint = "";
   try {
     const hv = (await reload()).voices as any[];
     const bases = Array.from(new Set(hv.map((x) => String(x?.name || "")).filter(Boolean)));
     const tones = hv.filter((x) => String(x?.tone || "").trim()).map((x) => `${x.name}@${x.tone}`);
-    voiceHint = `不带语气：${bases.join("、")}${tones.length ? "；带语气：" + tones.join("、") : ""}`;
+    voiceHint = `不带情绪：${bases.join("、")}${tones.length ? "；带情绪：" + tones.join("、") : ""}`;
   } catch {}
   ctx.tools.register({
     name: "speak",
@@ -2194,7 +2293,7 @@ export async function apply(ctx: Context) {
         text: { type: "string", description: "要念的话，200 字以内" },
         play: { type: "boolean", description: "是否立即播放，默认 true" },
         speed: { type: "number", description: "语速倍率，默认按配置" },
-        voice: { type: "string", description: `音色名（设置页里那套参考音的名字）。带语气时写「名字@语气」。不填就用当前音色；音色设为 auto 时，每次由调用方挑语气。当前可选 —— ${voiceHint}` },
+        voice: { type: "string", description: `音色名（设置页里那套参考音的名字）。带情绪时写「名字@情绪」。不填就用当前音色；音色设为 auto 时，每次由调用方挑情绪。当前可选 —— ${voiceHint}` },
       },
       required: ["text"],
     },
@@ -2470,7 +2569,7 @@ export async function apply(ctx: Context) {
       const body = await readBody(req);
       const text = String(body?.text ?? "").trim();
       if (!text) return replyJson(res, 400, { ok: false, error: "没有要念的文字" });
-      // 可选的 voice：调用方指定「名字」或「名字@语气」；空 = 跟配置走（本色）。
+      // 可选的 voice：调用方指定「名字」或「名字@情绪」；空 = 跟配置走（本色）。
       const voiceWant = String(body?.voice ?? "").trim() || undefined;
       await reload();
       if (busy || queue.length) {
@@ -2568,8 +2667,8 @@ export async function apply(ctx: Context) {
         text_lang: /^(auto|zh|en|ja|ko|yue)$/.test(String(body?.text_lang ?? "")) ? String(body.text_lang) : cfg.text_lang,
         text_split_method: /^cut[0-5]$/.test(String(body?.text_split_method ?? "")) ? String(body.text_split_method) : "cut5",
         media_type: "wav",
-        speed_factor: pickNum(body?.speed, 0.5, 2) ?? (Number(cfg.speed) || 1.1),
-        sample_steps: pickNum(body?.sample_steps, 0, 32, true) ?? (Number(cfg.sample_steps) || 4),
+        speed_factor: pickNum(body?.speed, 0.5, 2) ?? (picked.params?.speed ?? (Number(cfg.speed) || 1.1)),
+        sample_steps: pickNum(body?.sample_steps, 0, 32, true) ?? (picked.params?.sample_steps ?? (Number(cfg.sample_steps) || 4)),
         seed: pickNum(body?.seed, -1, 2147483647, true) ?? -1,
         ref_audio_path: picked.ref_audio,
         prompt_lang: picked.prompt_lang,
@@ -2584,7 +2683,7 @@ export async function apply(ctx: Context) {
         ["fragment_interval", 0, 3, false],
       ];
       for (const [key, min, max, int] of optional) {
-        const value = pickNum(body?.[key], min, max, int);
+        const value = pickNum(body?.[key], min, max, int) ?? picked.params?.[key];
         if (value !== undefined) payload[key] = value;
       }
       if (/^(off|auto|f4|f8|f16)$/.test(String(body?.dbcache ?? ""))) payload.dbcache = String(body.dbcache);
@@ -2698,7 +2797,7 @@ export async function apply(ctx: Context) {
         ok: true,
         dirs: dirs.filter((one, at) => dirs.indexOf(one) === at),
         items,
-        voices: known.map((one) => ({ name: one?.name ?? "", tone: one?.tone ?? "", ref_audio: one?.ref_audio ?? "", prompt_text: one?.prompt_text ?? "", prompt_lang: one?.prompt_lang ?? "" })),
+        voices: known.map((one) => ({ name: one?.name ?? "", tone: one?.tone ?? "", ref_audio: one?.ref_audio ?? "", prompt_text: one?.prompt_text ?? "", prompt_lang: one?.prompt_lang ?? "", params: one?.params ?? null })),
         current: String(cfg.voice_name || ""),
       });
     } catch (error: any) {
@@ -2963,8 +3062,8 @@ export async function apply(ctx: Context) {
     }
   });
 
-  // 给别的插件用：按当前 tone_mode 决定这一句用哪个 voice 键（可能带 @语气）。
-  // 和网页念共用上面那套 resolveTone —— 两条路选的语气才一样。manual 模式原样返回，model 模式让对话模型挑。勘 2026-12-16
+  // 给别的插件用：按当前 tone_mode 决定这一句用哪个 voice 键（可能带 @情绪）。
+  // 和网页念共用上面那套 resolveTone —— 两条路选的情绪才一样。manual 模式原样返回，model 模式让对话模型挑。勘 2026-12-16
   ctx.provide?.("voice.tone", {
     apiVersion: "1.0.0",
     pick: async (text: string, voiceName?: string): Promise<string> => {
@@ -2974,7 +3073,7 @@ export async function apply(ctx: Context) {
         const picked = await resolveTone(now, String(text ?? ""), String(voiceName ?? "").trim() || undefined);
         return picked ? String(picked) : asked;
       } catch (error: any) {
-        ctx.logger?.warn?.(`嗓子：给调用方挑语气失败，按要求原样返回（${error?.message ?? error}）`);
+        ctx.logger?.warn?.(`嗓子：给调用方挑情绪失败，按要求原样返回（${error?.message ?? error}）`);
         return asked;
       }
     },

@@ -29,6 +29,30 @@ const text = (v: any) => String(v ?? "").trim();
 const numberOnly = (v: any): number => (typeof v === "number" ? v : typeof v === "string" && v.trim() !== "" ? Number(v) : NaN);
 
 /** 返回 { top, gsv }：顶层是语音参数，gsv 是服务进程那一组。 */
+/** 情绪参数预设的整形：只认这几个键，超范围夹回来，非数字丢掉。 */
+export function toneParamsOf(raw: any): Record<string, number> {
+  const out: Record<string, number> = {};
+  if (!raw || typeof raw !== "object") return out;
+  const spec: [string, number, number, boolean][] = [
+    ["speed", 0.5, 2, false],
+    ["sample_steps", 0, 32, true],
+    ["temperature", 0, 2, false],
+    ["top_p", 0, 1, false],
+    ["top_k", 0, 200, true],
+    ["cfg_rate", 0, 3, false],
+    ["repetition_penalty", 0, 5, false],
+  ];
+  for (const [key, min, max, int] of spec) {
+    const v = (raw as any)[key];
+    if (v === undefined || v === null || v === "") continue;
+    const n = Number(v);
+    if (!Number.isFinite(n)) continue;
+    const c = Math.min(max, Math.max(min, n));
+    out[key] = int ? Math.round(c) : Math.round(c * 100) / 100;
+  }
+  return out;
+}
+
 export function sanitize(input: any): { top: Record<string, unknown>; gsv: Record<string, unknown> } {
   const raw = input && typeof input === "object" ? input : {};
   // 页面提交的是 { top, gsv } 两段；直接 POST 平铺字段也认。
@@ -90,6 +114,7 @@ export function sanitize(input: any): { top: Record<string, unknown>; gsv: Recor
         ref_audio: text(one.ref_audio),
         prompt_text: text(one.prompt_text),
         prompt_lang: /^[A-Za-z_]{2,12}$/.test(text(one.prompt_lang)) ? text(one.prompt_lang) : "zh",
+        params: toneParamsOf(one.params),
       }))
       .filter((one: any) => one.name && one.ref_audio)
       .slice(0, 40);
@@ -395,19 +420,26 @@ export function renderPage(cfg: any, status: any = {}, ttsList: any[] = [], abou
     const t = String(one?.tone ?? "").trim();
     if (t && vTones[b].indexOf(t) < 0) vTones[b].push(t);
   }
+  const vParams: Record<string, string> = {};
+  for (const one of voiceList) {
+    const p: any = (one as any)?.params;
+    if (!p || typeof p !== "object") continue;
+    const kv = Object.keys(p).map((k) => k + " " + p[k]).join(" · ");
+    if (kv) vParams[String(one?.name ?? "") + "@" + String(one?.tone ?? "").trim()] = kv;
+  }
   const voiceAt = voiceNow.indexOf("@");
   const voiceBaseNow = voiceAt > 0 ? voiceNow.slice(0, voiceAt) : voiceNow;
   const voiceToneNow = voiceAt > 0 ? voiceNow.slice(voiceAt + 1) : "";
   const voiceBaseOpts = ['<option value="">（不用库，用下面手填的）</option>']
     .concat(vBases.map((b) => `<option value="${esc(b)}"${b === voiceBaseNow ? " selected" : ""}>${esc(b)}</option>`))
     .join("");
-  const voiceToneOpts = ['<option value="">（本色，不带语气）</option>', `<option value="auto"${voiceToneNow === "auto" ? " selected" : ""}>auto（自动：模型挑，挑不出随机）</option>`]
+  const voiceToneOpts = ['<option value="">（本色，不带情绪）</option>', `<option value="auto"${voiceToneNow === "auto" ? " selected" : ""}>auto（自动：模型挑，挑不出随机）</option>`]
     .concat((vTones[voiceBaseNow] || []).map((t) => `<option value="${esc(t)}"${t === voiceToneNow ? " selected" : ""}>${esc(t)}</option>`))
     .join("");
   const tuneBaseOpts = ['<option value="">（当前配置的音色）</option>']
     .concat(vBases.map((b) => `<option value="${esc(b)}">${esc(b)}</option>`))
     .join("");
-  const tuneToneOpts = '<option value="">（本色，不带语气）</option><option value="auto">auto（自动：模型挑，挑不出随机）</option>';
+  const tuneToneOpts = '<option value="">（本色，不带情绪）</option><option value="auto">auto（自动：模型挑，挑不出随机）</option>';
   const tuneLangNow = String(c.text_lang || "auto");
   const tuneLangOpts = ["auto", "zh", "en", "ja", "ko", "yue"]
     .map((v) => `<option value="${v}"${v === tuneLangNow ? " selected" : ""}>${v}</option>`)
@@ -429,7 +461,7 @@ export function renderPage(cfg: any, status: any = {}, ttsList: any[] = [], abou
   const toneSummary = vBases.length
     ? vBases.map((b) => {
         const ts = vTones[b] || [];
-        return `<b>${esc(b)}</b>：${ts.length ? ts.map((t) => esc(t)).join("、") : "（只有本色，没存过语气）"}`;
+        return `<b>${esc(b)}</b>：${ts.length ? ts.map((t) => esc(t) + (vParams[b + "@" + t] ? `（${esc(vParams[b + "@" + t])}）` : "")).join("、") : "（只有本色，没存过情绪）"}`;
       }).join("<br>")
     : "（音色库还是空的）";
   return `<!doctype html>
@@ -443,7 +475,7 @@ export function renderPage(cfg: any, status: any = {}, ttsList: any[] = [], abou
   <div class="pg-tabs">
     <button class="pg-tab on" type="button" data-pg="pg-say">念出来</button>
     <button class="pg-tab" type="button" data-pg="pg-voice">音色</button>
-    <button class="pg-tab" type="button" data-pg="pg-tone">语气</button>
+    <button class="pg-tab" type="button" data-pg="pg-tone">情绪</button>
     <button class="pg-tab" type="button" data-pg="pg-tune">调音台</button>
     <button class="pg-tab" type="button" data-pg="pg-train">训练</button>
     <button class="pg-tab" type="button" data-pg="pg-engine">引擎</button>
@@ -498,7 +530,7 @@ export function renderPage(cfg: any, status: any = {}, ttsList: any[] = [], abou
 
 <p class="pg-sub">念话时用哪套</p>
 <div class="pg-pair">
-  <div class="pg-item"><div class="pg-row"><label class="pg-label" for="voice_base">用哪只嗓子</label><select id="voice_base">${voiceBaseOpts}</select><select id="voice_tone">${voiceToneOpts}</select><input type="hidden" id="voice_name" value="${esc(voiceNow)}"><p class="pg-hint">先选音色，再选语气：同一个声音可以挂多种语气，每种语气各配一段带那种口气的参考音。语气那栏里没有想要的，说明还没给这个音色存过。选「不用库」就用本页最底下折起来的「手填」。改动要保存。</p><div class="pg-btns" style="margin:8px 0 0"><button class="btn" type="button" id="check_ref">检查这套参考音</button></div><div class="pg-result" id="ref_report" hidden></div></div></div>
+  <div class="pg-item"><div class="pg-row"><label class="pg-label" for="voice_base">用哪只嗓子</label><select id="voice_base">${voiceBaseOpts}</select><select id="voice_tone">${voiceToneOpts}</select><input type="hidden" id="voice_name" value="${esc(voiceNow)}"><p class="pg-hint">先选音色，再选情绪：同一个声音可以挂多种情绪，每种情绪各配一段带那种口气的参考音。情绪那栏里没有想要的，说明还没给这个音色存过。选「不用库」就用本页最底下折起来的「手填」。改动要保存。</p><div class="pg-btns" style="margin:8px 0 0"><button class="btn" type="button" id="check_ref">检查这套参考音</button></div><div class="pg-result" id="ref_report" hidden></div></div></div>
 </div>
 
 <p class="pg-sub">音色库 <span id="voice_count"></span></p>
@@ -514,13 +546,15 @@ export function renderPage(cfg: any, status: any = {}, ttsList: any[] = [], abou
 
 <div class="pg-pair">
   <div class="pg-item"><div class="pg-row"><label class="pg-label" for="new_voice">音色名</label><input type="text" id="new_voice" placeholder="比如 小满"></div></div>
-  <div class="pg-item"><div class="pg-row"><label class="pg-label" for="new_tone">语气（可选）</label><input type="text" id="new_tone" placeholder="比如 温柔 / 慵懒 / 清冷" maxlength="16"><p class="pg-hint">同一个声音可以有多种语气：每种语气配自己那段带那种口气的参考音，名字和语气一起构成一个音色条目。留空就是没有语气的底色。念的时候 voice 写「名字@语气」来挑，比如 小满@温柔。</p></div></div>
+  <div class="pg-item"><div class="pg-row"><label class="pg-label" for="new_tone">情绪（可选）</label><input type="text" id="new_tone" placeholder="比如 温柔 / 慵懒 / 清冷" maxlength="16"><p class="pg-hint">同一个声音可以有多种情绪：每种情绪配自己那段带那种口气的参考音，名字和情绪一起构成一个音色条目。留空就是没有情绪的底色。念的时候 voice 写「名字@情绪」来挑，比如 小满@温柔。</p></div></div>
 </div>
 
 <div class="pg-pair">
   <div class="pg-item"><div class="pg-row"><label class="pg-label" for="new_text">这段音频说的是什么</label><input type="text" id="new_text"><p class="pg-hint">要跟音频逐字对应，写错音色会飘。</p></div></div>
   <div class="pg-item"><div class="pg-row"><label class="pg-label">&nbsp;</label><div class="pg-btns" style="margin:0"><button class="btn primary" type="button" id="save_voice">存成音色</button></div></div></div>
 </div>
+
+<div class="pg-item"><div class="pg-row"><label class="pg-label" for="new_params">情绪参数预设（可选）</label><input type="text" id="new_params" placeholder="speed=0.95, top_k=8"><p class="pg-hint">给这条情绪挂一组采样参数，念它时自动带上（调用方显式传的语速仍优先）。写法 <code>speed=0.95, top_k=8</code>；可用键：speed 0.5–2 · sample_steps 0–32 · temperature 0–2 · top_p 0–1 · top_k 0–200 · cfg_rate 0–3 · repetition_penalty 0–5。留空 = 不带参数，只靠参考音。</p></div></div>
 
 <details id="hand_fill" class="pg-item">
 <summary class="pg-sub" style="cursor:pointer">手填 · 不用音色库时用这对</summary>
@@ -532,33 +566,41 @@ export function renderPage(cfg: any, status: any = {}, ttsList: any[] = [], abou
 </section>
 
 <section class="pg-pg" id="pg-tone" hidden>
-<p class="pg-tip">嗓子引擎没有语气参数，语气全靠参考音带：库里每个「音色@语气」条目各配一段带那种口气的参考音（在「音色」页存）。这一页决定念的时候由谁来挑语气。</p>
+<p class="pg-tip">嗓子引擎没有情绪参数，情绪全靠参考音带：库里每个「音色@情绪」条目各配一段带那种口气的参考音（在「音色」页存）。这一页决定念的时候由谁来挑情绪。</p>
 
 <div class="pg-item"><div class="pg-row">
-  <label class="pg-label" for="tone_mode">语气由谁选</label>
+  <label class="pg-label" for="tone_mode">情绪由谁选</label>
   <select id="tone_mode">
-    <option value="manual"${toneModeNow === "manual" ? " selected" : ""}>手动 · 调用方写「名字@语气」自己选（默认）</option>
-    <option value="model"${toneModeNow === "model" ? " selected" : ""}>自动 · 让对话模型按要念的文字挑一个语气</option>
+    <option value="manual"${toneModeNow === "manual" ? " selected" : ""}>手动 · 调用方写「名字@情绪」自己选（默认）</option>
+    <option value="model"${toneModeNow === "model" ? " selected" : ""}>自动 · 让对话模型按要念的文字挑一个情绪</option>
   </select>
-  <p class="pg-hint">优先级：<b>调用方明确写「名字@语气」＞ 选 auto 时的对话模型挑 ＞ auto 随机；选「本色 · 不带语气」就一律本色</b>。<br>「手动」：写 <code>小满@撒娇</code> 就用撒娇；写 <code>@auto</code> 从该音色已有语气里随机抽一条；只写音色名就是本色（不随机、不调模型）。<br>「自动」：只有选了 auto 才交给下面的对话模型挑；模型答「无」= 本色，挑不出或调用失败就随机抽一条。选本色仍然一律本色。</p>
+  <p class="pg-hint">优先级：<b>调用方明确写「名字@情绪」＞ 选 auto 时的对话模型挑 ＞ auto 随机；选「本色 · 不带情绪」就一律本色</b>。<br>「手动」：写 <code>小满@撒娇</code> 就用撒娇；写 <code>@auto</code> 从该音色已有情绪里随机抽一条；只写音色名就是本色（不随机、不调模型）。<br>「自动」：只有选了 auto 才交给下面的对话模型挑；模型答「无」= 本色，挑不出或调用失败就随机抽一条。选本色仍然一律本色。</p>
 </div></div>
 
 <div class="pg-item"><div class="pg-row">
-  <label class="pg-label" for="tone_model">挑语气的对话模型</label>
+  <label class="pg-label" for="tone_model">挑情绪的对话模型</label>
   <select id="tone_model">${toneModelOpts}</select>
-  <p class="pg-hint">只在「语气由谁选 = 自动」时用到。默认用宿主第一个可用的对话模型。改动要保存。</p>
+  <p class="pg-hint">只在「情绪由谁选 = 自动」时用到。默认用宿主第一个可用的对话模型。改动要保存。</p>
 </div></div>
 
 <div class="pg-item"><div class="pg-row">
-  <label class="pg-label" for="tone_timeout_ms">挑语气最多等多久（毫秒）</label>
+  <label class="pg-label" for="tone_timeout_ms">挑情绪最多等多久（毫秒）</label>
   <input type="number" id="tone_timeout_ms" min="200" max="30000" step="100" value="${toneTimeoutNow}">
   <p class="pg-hint">默认 2500（2.5 秒）。模型在这段时间里没给答复，就当它没给出决定（选 auto 时会落到随机）。</p>
 </div></div>
 
 <div class="pg-item"><div class="pg-row">
-  <p class="pg-sub">各音色已存的语气</p>
+  <p class="pg-sub">各音色已存的情绪</p>
   <div class="pg-hint">${toneSummary}</div>
-  <p class="pg-hint">要加新语气：到「音色」页填「音色名 + 语气 + 参考音频」存成音色。念的时候也可以手动指定：<code>小满@撒娇</code>。</p>
+  <p class="pg-hint">要加新情绪：到「音色」页填「音色名 + 情绪 + 参考音频」存成音色。念的时候也可以手动指定：<code>小满@撒娇</code>。</p>
+</div></div>
+</section>
+
+<div class="pg-item"><div class="pg-row">
+  <p class="pg-sub">情绪 → 采样参数预设</p>
+  <p class="pg-hint">一行一条「情绪: 参数」，例如 <code>撒娇: speed=0.95, top_k=8</code>。冒号后面留空 = 清掉这条的参数；没列出来的情绪原样不动。情绪要属于「音色」页选中的那个音色（左边那栏）。</p>
+  <textarea id="tone_params_text" rows="6" spellcheck="false" placeholder="撒娇: speed=0.95, top_k=8"></textarea>
+  <div class="pg-btns" style="margin:8px 0 0"><button class="btn" type="button" id="save_tone_params">写入情绪参数</button></div>
 </div></div>
 </section>
 
@@ -763,6 +805,7 @@ const NAMES = { stella: "stella　海星，女声", tide: "tide　暗潮，男�
 let VOICES = ${JSON.stringify(voiceList)};
 function vKey(v) { const t = String(v && v.tone || "").trim(); return String(v && v.name || "") + (t ? "@" + t : ""); }
 function vLabel(v) { const t = String(v && v.tone || "").trim(); return String(v && v.name || "") + (t ? " · " + t : ""); }
+function pText(p) { return Object.keys(p || {}).map(function (k) { return k + " " + p[k]; }).join(" · "); }
 function esc(one) {
   return String(one == null ? "" : one).replace(/[&<>"]/g, function (ch) {
     return ch === "&" ? "&amp;" : ch === "<" ? "&lt;" : ch === ">" ? "&gt;" : "&quot;";
@@ -800,7 +843,7 @@ function voiceFillTone(f, want) {
   const base = $(f.base).value;
   const tones = voiceTones(base);
   const sel = $(f.tone);
-  sel.innerHTML = '<option value="">（本色，不带语气）</option><option value="auto">auto（自动：模型挑，挑不出随机）</option>' + tones.map(function (t) {
+  sel.innerHTML = '<option value="">（本色，不带情绪）</option><option value="auto">auto（自动：模型挑，挑不出随机）</option>' + tones.map(function (t) {
     return '<option value="' + esc(t) + '">' + esc(t) + "</option>";
   }).join("");
   sel.disabled = !base;
@@ -859,7 +902,7 @@ function voicePaint() {
     const hit = voiceSelHit();
     if (!VOICES.length) box.textContent = "库里还没有音色。";
     else if (!hit) box.textContent = "点上面一条看详情；要删，先点选它再点「删掉选中的」。";
-    else box.textContent = "「" + (vLabel(hit) || "（无名）") + "」 — " + (hit.ref_audio || "（没填音频）") + " — " + (hit.prompt_text ? "「" + hit.prompt_text + "」" : "文本空着，声音会飘");
+    else box.textContent = "「" + (vLabel(hit) || "（无名）") + "」 — " + (hit.ref_audio || "（没填音频）") + " — " + (hit.prompt_text ? "「" + hit.prompt_text + "」" : "文本空着，声音会飘") + (hit.params && Object.keys(hit.params).length ? " — 参数预设 " + pText(hit.params) : "");
   }
   const del = $("del_voice");
   if (del) del.disabled = !voiceSelHit();
@@ -1077,9 +1120,15 @@ $("save_voice").onclick = async () => {
   const name = $("new_voice").value.trim();
   const ref = $("new_ref").value.trim();
   if (!name || !ref) return show("err", "音色名和参考音频都得填。");
-  let tone = ($("new_tone").value || "").trim().replace(/[@\s]/g, "");
+  let tone = ($("new_tone").value || "").trim().replace(/[@\\s]/g, "");
   if (tone.toLowerCase() === "auto") tone = "";
+  var pm = {};
+  String(($("new_params") && $("new_params").value) || "").split(/[,，;；\\s]+/).forEach(function (kv) {
+    var m = /^([a-z_]+)=(-?[0-9.]+)$/.exec(String(kv).trim().toLowerCase());
+    if (m && isFinite(Number(m[2]))) pm[m[1]] = Number(m[2]);
+  });
   const one = { name: name, tone: tone, ref_audio: ref, prompt_text: $("new_text").value, prompt_lang: "zh" };
+  if (Object.keys(pm).length) one.params = pm;
   const at = VOICES.map(function (v) { return vKey(v); }).indexOf(vKey(one));
   if (at >= 0) VOICES[at] = one; else VOICES.push(one);
   $("voice_name").value = vKey(one);
@@ -1373,12 +1422,58 @@ $("tune_run").onclick = function () { tuneRun(); };
 $("tune_play").onclick = function () { if ($("tune_audio").src) $("tune_audio").play().catch(function () {}); };
 $("auto_read").onchange = function () { $("auto_scope").disabled = !this.checked; };
 $("save").onclick = () => { saveAll(); };
+function toneParamsText(base) {
+  return VOICES.filter(function (v) { return String(v.name) === base && String(v.tone || "").trim(); }).map(function (v) {
+    var p = v.params || {};
+    var kv = Object.keys(p).map(function (k) { return k + "=" + p[k]; }).join(", ");
+    return v.tone + (kv ? ": " + kv : ":");
+  }).join(String.fromCharCode(10));
+}
+function refreshToneParamsText() {
+  var box = $("tone_params_text");
+  if (!box) return;
+  var base = ($("voice_base") && $("voice_base").value) || voiceSplit(String(($("voice_name") && $("voice_name").value) || "")).base;
+  box.dataset.base = base || "";
+  box.value = base ? toneParamsText(base) : "";
+  box.placeholder = base ? "撒娇: speed=0.95, top_k=8" : "先到「音色」页选一个音色";
+}
+$("save_tone_params").onclick = async function () {
+  var box = $("tone_params_text");
+  var base = box.dataset.base || "";
+  if (!base) return show("err", "先在「音色」页选一个音色，再来填它每个情绪的参数。");
+  var map = {};
+  String(box.value || "").split(/\\r?\\n/).forEach(function (ln) {
+    var s = ln.trim(); if (!s) return;
+    var i = s.indexOf(":"); if (i < 0) i = s.indexOf("：");
+    if (i <= 0) return;
+    var t = s.slice(0, i).trim().replace(/[@\\s]/g, "");
+    if (!t) return;
+    var pp = {};
+    s.slice(i + 1).split(/[,，;；\\s]+/).forEach(function (kv) {
+      var m = /^([a-z_]+)=(-?[0-9.]+)$/.exec(String(kv).trim().toLowerCase());
+      if (m && isFinite(Number(m[2]))) pp[m[1]] = Number(m[2]);
+    });
+    map[t] = pp;
+  });
+  var hit = 0;
+  VOICES.forEach(function (v) {
+    if (String(v.name) !== base) return;
+    var t = String(v.tone || "").trim();
+    if (!t || !Object.prototype.hasOwnProperty.call(map, t)) return;
+    if (Object.keys(map[t]).length) v.params = map[t]; else delete v.params;
+    hit += 1;
+  });
+  if (!hit) return show("err", "没对上这个音色的任何情绪——写法是「情绪: speed=0.95, top_k=8」，情绪名要跟左边列的一样。");
+  show("wait", "正在保存这 " + hit + " 条情绪的参数…");
+  await saveAll();
+};
+refreshToneParamsText();
 const PGTABS = Array.prototype.slice.call(document.querySelectorAll(".pg-tab"));
 function pageShow(id) {
   PGTABS.forEach(function (btn) { btn.classList.toggle("on", btn.dataset.pg === id); });
   Array.prototype.forEach.call(document.querySelectorAll(".pg-pg"), function (sec) { sec.hidden = sec.id !== id; });
 }
-PGTABS.forEach(function (btn) { btn.onclick = function () { pageShow(btn.dataset.pg); }; });
+PGTABS.forEach(function (btn) { btn.onclick = function () { pageShow(btn.dataset.pg); if (btn.dataset.pg === "pg-tone") refreshToneParamsText(); }; });
 var TR_TIMER = null;
 var TR_JOBS = [];
 function trShow(kind, text) {
