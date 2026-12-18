@@ -285,7 +285,7 @@ POST /plugins/voice-gsv/sync-refer   把当前音色设成引擎默认参考音
 | `tone_source_dir` | `K:\GPT-SoVITS\genshin` | 「现造情绪」的素材库根目录（`<目录>/<音色>/list.txt`） |
 | `gsv.auto_start` | `false` | 跟随宿主启动。常驻占显存，默认关 |
 | `gsv.start_wait_ms` | `180000` | `gsv_start(wait:true)` 等 ready 的上限 |
-| `gsv.idle_stop_minutes` | `15` | 闲置多少分钟自动停引擎（0 = 不停）；下一次要合成会自动再拉起。只停本机、本插件拉起的那只 |
+| `gsv.idle_stop_minutes` | `15` | 闲置多少分钟自动停引擎（0 = 不停）；下一次要合成会自动再拉起。只停本机、本插件拉起的那只；引擎已不在、文本前端还挂着时也会被收掉 |
 
 旧配置里的 `python` 键已不再读（那时引擎叫 `gsv.python`，换 gsv.cpp 后改名）。
 

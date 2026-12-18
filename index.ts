@@ -1005,6 +1005,7 @@ export async function apply(ctx: Context) {
   // 只管「本地引擎 + 本实例启动的那个」；正在念/正在合成/正在拉起时不动手。0 = 不停。
   ctx.effect(() => {
     let stopping = false; // 上一次停引擎还没收尾就不再进一轮
+    let idleRetryAt = 0;   // 这一轮没停成（例如端口上是别人的进程）就隔 5 分钟再试，别每分钟重复折腾
     const timer = setInterval(async () => {
       if (stopping) return;
       try {
@@ -1016,13 +1017,24 @@ export async function apply(ctx: Context) {
         const target = engineTarget(cfg);
         if (!target.managed) return;
         if (Date.now() - lastEngineUse < minutes * 60_000) return;
-        if (!(await portOpen(target.port, target.host))) return;
+        // 引擎不在听了不一定就没事——它崩了/被外面停了时文本前端可能还挂着（几百 MB）。
+        // 原来这里直接 return，sidecar 就成了没人收的孤儿；现在只要有一个还在听就一起停。
+        const scPlan = sidecarPlan(g);
+        const engineOpen = await portOpen(target.port, target.host);
+        const sideOpen = scPlan.port && scPlan.port !== g.port ? await portOpen(scPlan.port, g.host) : false;
+        if (!engineOpen && !sideOpen) { idleRetryAt = 0; return; }
+        if (Date.now() < idleRetryAt) return;
         stopping = true;
         try {
-          ctx.logger?.info?.(`嗓子引擎闲置超过 ${minutes} 分钟，自动停机`);
+          ctx.logger?.info?.(engineOpen
+            ? `嗓子引擎闲置超过 ${minutes} 分钟，自动停机`
+            : `嗓子引擎已不在（${target.host}:${target.port}），但文本前端还在（端口 ${scPlan.port}），闲置收掉`);
           const r = await gsvStop(g);
           referSync = { ok: false, at: 0, key: "", error: "空闲自动停引擎后需重新同步默认音色" };
-          if (!r.stopped) ctx.logger?.warn?.(`嗓子闲置停引擎没停成：${JSON.stringify(r.refused ?? [])}`);
+          if (!r.stopped) {
+            idleRetryAt = Date.now() + 5 * 60_000;
+            ctx.logger?.warn?.(`嗓子闲置停引擎没停成：${JSON.stringify(r.refused ?? [])}（5 分钟后再试）`);
+          }
         } finally {
           stopping = false;
         }
