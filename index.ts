@@ -3454,6 +3454,7 @@ export async function apply(ctx: Context) {
         await ensureEngine(now);
         const t = engineTarget(now);
         const open = await portOpen(t.port, t.host);
+        if (open) lastEngineUse = Date.now(); // 别的插件（QQ 群）在用引擎也算「在用」，别被闲置停掉。勘 2026-12-18
         return open ? { ok: true, base: t.base } : { ok: false, reason: `引擎端口没在听（${t.host}:${t.port}）` };
       } catch (error: any) {
         return { ok: false, reason: String(error?.message ?? error) };
