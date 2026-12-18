@@ -3446,6 +3446,19 @@ export async function apply(ctx: Context) {
   // 和网页念共用上面那套 resolveTone —— 两条路选的情绪才一样。
   ctx.provide?.("voice.tone", {
     apiVersion: "1.0.0",
+    // 给别的插件用：把本机引擎叫起来（闲置自动停过、或者引擎自己挂了）。
+    // QQ 群那条是直接打 9880 的，不走嗓子的按需拉起；合成前 fetch 失败时会先调这个再重试一次。勘 2026-12-18
+    ensureEngine: async (): Promise<any> => {
+      try {
+        const now = (await reload().catch(() => null)) ?? cfg;
+        await ensureEngine(now);
+        const t = engineTarget(now);
+        const open = await portOpen(t.port, t.host);
+        return open ? { ok: true, base: t.base } : { ok: false, reason: `引擎端口没在听（${t.host}:${t.port}）` };
+      } catch (error: any) {
+        return { ok: false, reason: String(error?.message ?? error) };
+      }
+    },
     // 库里没有的情绪现找素材造一条（零样本，不用训练）。返回 { ok, voice, existed?, reason? }。勘 2026-12-18
     ensure: async (base: string, tone: string, hint?: string): Promise<any> => {
       try {
