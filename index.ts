@@ -14,7 +14,7 @@ import { createConnection } from "node:net";
 import { request } from "node:http";
 import { join, dirname, basename, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { readBody, renderPage, sanitize, mdToHtml, TONE_PROMPT_DEFAULT, TONE_PROMPT_SEGMENTS_DEFAULT, TONE_PROMPT_SOURCE_DEFAULT } from "./ui.ts";
+import { readBody, renderPage, sanitize, mdToHtml, TONE_PROMPT_DEFAULT, TONE_PROMPT_SEGMENTS_DEFAULT, TONE_PROMPT_SOURCE_DEFAULT, SEMI_WORDS_DEFAULT } from "./ui.ts";
 import { probeVoices } from "./voices.ts";
 import { forSpeech, splitForSpeech, fixWavHeader, joinUrl, KEEP_DEFAULT } from "./speech.ts";
 import { checkDeploy, deployStatus, hashLocal, rootFromExe, startInstall, ENGINE_ASSET } from "./deploy.ts";
@@ -52,6 +52,8 @@ const DEFAULTS = {
   tone_prompt: "",
   tone_prompt_segments: "",
   tone_prompt_source: "",
+  /** semi 档的情绪识别词（每行「情绪: 词, 词」）；空 = 用内置那份 SEMI_WORDS_DEFAULT。 */
+  semi_words: "",
   /** 合成完在末尾补多少毫秒静音（0 = 不补）。给收尾留呼吸，免得听着像被截。 */
   tail_silence_ms: 300,
   /** 调音台参数预设：一组调好的采样参数存成一个名字。 */
@@ -1419,7 +1421,7 @@ export async function apply(ctx: Context) {
   /** 在音色库里按键找：先精确认键；没带「@」时按名字找（优先没情绪的，其次第一条有情绪的）。
    *  「名字@auto」/「名字@random」= 不锁定具体情绪，按名字找、回落本色。 */
   function findVoice(list: any[], want: string): any {
-    const key = String(want || "").trim().replace(/@(auto|random)$/i, "");
+    const key = String(want || "").trim().replace(/@(auto|random|semi)$/i, "");
     if (!key) return undefined;
     const usable = (Array.isArray(list) ? list : []).filter((one) => one && String(one.ref_audio || ""));
     const exact = usable.find((one) => voiceKey(one) === key);
@@ -1479,24 +1481,30 @@ export async function apply(ctx: Context) {
     for (const one of Array.isArray(list) ? list : []) {
       if (String(one?.name || "").trim() !== base) continue;
       const t = String(one?.tone || "").trim();
-      if (t && t.toLowerCase() !== "auto" && t.toLowerCase() !== "random" && seen.indexOf(t) < 0) seen.push(t);
+      if (t && t.toLowerCase() !== "auto" && t.toLowerCase() !== "random" && t.toLowerCase() !== "semi" && seen.indexOf(t) < 0) seen.push(t);
     }
     return seen;
   }
-  /** 明显带情绪的句子不走模型：省时间也省一次调用。只有该音色真有这条情绪时才用。 */
-  const QUICK_TONE: [string, RegExp][] = [
-    ["生气", /气死|气炸|太过分|欺负人|可恶|火大|烦死/],
-    ["委屈", /呜呜|想哭|哭死|好委屈|好惨|别不理我/],
-    ["慌张", /怎么办呀|糟了|完蛋|急死|不好了/],
-    ["兴奋", /太棒了|哇塞|好耶/],
-    ["得意", /厉害吧|猜猜|佩服我吧/],
-    ["轻快", /哈哈|开森|好开心/],
-  ];
-  function quickTone(text: string, tones: string[]): string {
+  /** 明显带情绪的句子不走模型：省时间也省一次调用。只有该音色真有这条情绪时才用。
+   *  词表来自配置 semi_words（每行「情绪: 词, 词」），空 = 用内置那份 SEMI_WORDS_DEFAULT。勘 2026-12-20 */
+  function parseSemiWords(raw: any): [string, string[]][] {
+    const src = String(raw ?? "").trim() || SEMI_WORDS_DEFAULT;
+    const out: [string, string[]][] = [];
+    for (const line of src.split(/\r?\n/)) {
+      const m = line.match(/^\s*([^:：]+)[:：](.*)$/);
+      if (!m) continue;
+      const tone = m[1].trim();
+      const words = m[2].split(/[,，、;；\s]+/).map((w) => w.trim()).filter(Boolean);
+      if (tone && words.length) out.push([tone, words]);
+    }
+    return out;
+  }
+  function quickTone(text: string, tones: string[], rawWords?: any): string {
     const t = String(text || "");
     if (!t) return "";
-    for (const [tone, re] of QUICK_TONE) {
-      if (re.test(t) && tones.indexOf(tone) >= 0) return tone;
+    for (const [tone, words] of parseSemiWords(rawWords)) {
+      if (tones.indexOf(tone) < 0) continue;
+      if (words.some((w) => t.indexOf(w) >= 0)) return tone;
     }
     return "";
   }
@@ -1625,8 +1633,8 @@ export async function apply(ctx: Context) {
     const effective = want || String(cfg.voice_name || "").trim();
     const parts = splitVoiceWant(effective);
     const tone = parts.tone.toLowerCase();
-    // ① 明确写了一个情绪（不是 auto / random）→ 照它来：手动永远优先
-    if (parts.tone && tone !== "auto" && tone !== "random") {
+    // ① 明确写了一个情绪（不是 auto / random / semi）→ 照它来：手动永远优先
+    if (parts.tone && tone !== "auto" && tone !== "random" && tone !== "semi") {
       if (parts.base) lastTonePick.set(parts.base, parts.tone);
       return effective || voiceName;
     }
@@ -1634,9 +1642,15 @@ export async function apply(ctx: Context) {
     const list: any[] = Array.isArray(cfg.voices) ? cfg.voices : [];
     const tones = tonesOfBase(list, parts.base);
     if (!tones.length) return parts.base;
+    // ② semi → 只按识别词快筛；命中就用，没命中 → 本色（不调模型、不随机）
+    if (tone === "semi") {
+      const quick = quickTone(text, tones, (cfg as any).semi_words);
+      if (quick) { lastTonePick.set(parts.base, quick); return `${parts.base}@${quick}`; }
+      return parts.base;
+    }
     // ② auto → 对话模型挑；挑到就用，答「无」/ 无模型 / 失败 → 本色
     if (tone === "auto") {
-      const quick = quickTone(text, tones);
+      const quick = quickTone(text, tones, (cfg as any).semi_words);
       if (quick) { lastTonePick.set(parts.base, quick); return `${parts.base}@${quick}`; }
       const picked = await pickToneByModel(cfg, parts.base, tones, text);
       if (picked) { lastTonePick.set(parts.base, picked); return `${parts.base}@${picked}`; }
@@ -1760,7 +1774,7 @@ export async function apply(ctx: Context) {
     const tone = String(toneIn || "").trim().replace(/[@\s]/g, "").slice(0, 16);
     const hint = String(hintIn ?? "").trim().slice(0, 200);
     if (!base || !tone) return { ok: false, reason: "缺音色名或情绪名" };
-    if (tone.toLowerCase() === "auto" || tone.toLowerCase() === "random") return { ok: false, reason: `${tone} 不是情绪名` };
+    if (["auto", "random", "semi"].indexOf(tone.toLowerCase()) >= 0) return { ok: false, reason: `${tone} 不是情绪名` };
     // 两个名字都会被拼进参考音的文件名/目录：只许中文、字母、数字、_、-，挡掉 ../ 之类穿出目录
     if (!/^[A-Za-z0-9\u4e00-\u9fff_-]{1,16}$/.test(tone) || !/^[A-Za-z0-9\u4e00-\u9fff_-]{1,40}$/.test(base)) {
       return { ok: false, reason: "音色名或情绪名里有不支持的字符（只许中文、字母、数字、_ 与 -）" };
@@ -1856,7 +1870,7 @@ export async function apply(ctx: Context) {
     const at = want.indexOf("@");
     const base = want.slice(0, at).trim();
     const tone = want.slice(at + 1).trim();
-    if (!base || !tone || tone.toLowerCase() === "auto" || tone.toLowerCase() === "random") return { voice: wantValue, created: false };
+    if (!base || !tone || ["auto", "random", "semi"].indexOf(tone.toLowerCase()) >= 0) return { voice: wantValue, created: false };
     const now = (await reload().catch(() => null)) ?? cfg;
     const list: any[] = Array.isArray(now.voices) ? (now.voices as any[]) : [];
     const hit = list.some((v: any) => String(v?.name ?? "").trim() === base && String(v?.tone ?? "").trim() === tone);
