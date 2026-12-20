@@ -1509,9 +1509,11 @@ export async function apply(ctx: Context) {
   function quickTone(text: string, tones: string[], rawWords?: any): string {
     const t = String(text || "");
     if (!t) return "";
+    const lower = t.toLowerCase();
     for (const [tone, words] of parseSemiWords(rawWords)) {
       if (tones.indexOf(tone) < 0) continue;
-      if (words.some((w) => t.indexOf(w) >= 0)) return tone;
+      // 拉丁词不区分大小写（「OMG」和「omg」都算）；中文不受影响
+      if (words.some((w) => t.indexOf(w) >= 0 || lower.indexOf(w.toLowerCase()) >= 0)) return tone;
     }
     return "";
   }
@@ -1590,7 +1592,7 @@ export async function apply(ctx: Context) {
       const pick = matched ?? choices[0];
       if (!pick) return null;
       const rawTimeout = Number(cfg.tone_timeout_ms);
-      const toneTimeout = Number.isFinite(rawTimeout) && rawTimeout > 0 ? Math.min(30000, Math.max(200, Math.round(rawTimeout))) : 2500;
+      const toneTimeout = Number.isFinite(rawTimeout) && rawTimeout > 0 ? Math.min(30000, Math.max(200, Math.round(rawTimeout))) : 8000;
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), toneTimeout);
       let reply: any;
