@@ -804,6 +804,20 @@ async function killPort(port: number, match: ((name: string) => boolean) | null,
       refused.push({ pid, name: recordError || name + "，缺少含启动时间的本实例记录，拒绝按路径猜归属", port });
       continue;
     }
+    // Linux 没有 Process 句柄可锁：动手前按 /proc 现读一次，启动时间和可执行文件路径都得跟记录对得上，
+    // 否则就是旧记录撞上了复用的 PID——一律拒绝，不动别人的进程。
+    if (!IS_WIN) {
+      const liveStarted = await processStarted(pid);
+      if (!liveStarted || liveStarted !== record.started) {
+        refused.push({ pid, name: name + `，启动时间对不上（记录 ${record.started}，实际 ${liveStarted || "读不到"}），拒绝停止`, port });
+        continue;
+      }
+      const livePath = await processPath(pid);
+      if (!samePath(livePath, expectedPath)) {
+        refused.push({ pid, name: `${name}，程序路径对不上（${livePath || "读不到"}），拒绝停止`, port });
+        continue;
+      }
+    }
     // 固定 Process 句柄后核对身份，通过同一对象结束，避免检查后 taskkill 的 PID 复用窗口。
     const quote = (value: string) => "'" + value.replace(/'/g, "''") + "'";
     const cmd = "$ErrorActionPreference='Stop'; $target=Get-Process -Id " + pid +

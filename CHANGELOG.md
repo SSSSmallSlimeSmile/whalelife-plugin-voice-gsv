@@ -1,5 +1,9 @@
 # 变更日志
 
+## 0.7.17
+
+- Linux 停止服务前再核对一次实时身份：从 `/proc/<pid>/stat` 现读启动时间、`/proc/<pid>/exe` 现读可执行文件路径，两者都要与 `data/started.json` 里本实例那条记录对得上才发 SIGTERM；读不到或不一致就拒绝并保留进程。旧记录残留、PID 被别的实例复用时不再误停（Windows 不变，仍靠 Process 句柄核对）
+
 ## 0.7.16
 
 - `voice.tone.ensureEngine`（给别的插件用）：按需把闲置停掉（或崩了）的引擎拉起来，返回 `{ok, base}` 或 `{ok:false, reason}`——QQ 群那条直接打 9880，引擎被闲置停掉后合成会 fetch 失败，现在能先叫嗓子拉起来再重试一次
