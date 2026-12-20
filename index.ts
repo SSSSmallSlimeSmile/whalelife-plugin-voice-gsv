@@ -2528,9 +2528,15 @@ export async function apply(ctx: Context) {
     let partVoices: string[] | null = null;
     const wantVoice = String(voiceName ?? "").trim() || String(cfg.voice_name || "").trim();
     const wantParts = splitVoiceWant(wantVoice);
-    if (wantParts.tone.toLowerCase() === "auto" && parts.length > 1) {
+    if ((wantParts.tone.toLowerCase() === "auto" || wantParts.tone.toLowerCase() === "semi") && parts.length > 1) {
       const tones = tonesOfBase(Array.isArray(cfg.voices) ? (cfg.voices as any[]) : [], wantParts.base);
-      if (tones.length > 1) {
+      if (wantParts.tone.toLowerCase() === "semi") {
+        if (tones.length) {
+          const each = parts.map((p) => quickTone(p, tones, (cfg as any).semi_words));
+          // 各段结果一样就不分段（省一次合成）
+          if (new Set(each).size > 1) partVoices = each.map((t) => (t ? `${wantParts.base}@${t}` : wantParts.base));
+        }
+      } else if (tones.length > 1) {
         const each = await pickTonesByModelSegments(cfg, wantParts.base, tones, parts);
         if (each) partVoices = each.map((t) => (t ? `${wantParts.base}@${t}` : wantParts.base));
       }
@@ -3517,10 +3523,18 @@ export async function apply(ctx: Context) {
       const asked = want;
       const same = list.map(() => asked);
       try {
-        if (!vp.base || vp.tone.toLowerCase() !== "auto") return same;
+        const wantToneLower = vp.tone.toLowerCase();
+        if (!vp.base || (wantToneLower !== "auto" && wantToneLower !== "semi")) return same;
         const voices = Array.isArray(now.voices) ? (now.voices as any[]) : [];
         const tones = tonesOfBase(voices, vp.base);
         if (!tones.length) return same;
+        if (wantToneLower === "semi") {
+          // semi：每段各自查识别词表，命中用该情绪、没命中回本色（不调模型）
+          return list.map((part) => {
+            const quick = quickTone(part, tones, (now as any).semi_words);
+            return quick ? `${vp.base}@${quick}` : vp.base;
+          });
+        }
         if (list.length > 1) {
           const each = await pickTonesByModelSegments(now, vp.base, tones, list);
           if (each) return each.map((t) => (t ? `${vp.base}@${t}` : vp.base));
