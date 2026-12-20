@@ -2556,12 +2556,17 @@ export async function apply(ctx: Context) {
             const byModel = await pickTonesByModelSegments(cfg, wantParts.base, tones, parts);
             if (byModel) filled = each.map((t, i) => t || byModel[i] || "");
           }
-          // 各段结果一样就不分段（省一次合成）
+          // 各段结果一样就不分段（省一次合成）；直接把整句定成那一个情绪，下面 resolveTone 就不会再问一遍模型。
           if (new Set(filled).size > 1) partVoices = filled.map((t) => (t ? `${wantParts.base}@${t}` : wantParts.base));
+          else if (filled.length) voiceName = filled[0] ? `${wantParts.base}@${filled[0]}` : wantParts.base;
         }
       } else if (tones.length > 1) {
         const each = await pickTonesByModelSegments(cfg, wantParts.base, tones, parts);
-        if (each) partVoices = each.map((t) => (t ? `${wantParts.base}@${t}` : wantParts.base));
+        // 各段一样也不分段：直接定成整句那一个情绪（顺带省掉下面 resolveTone 再问一次模型）
+        if (each) {
+          if (new Set(each).size > 1) partVoices = each.map((t) => (t ? `${wantParts.base}@${t}` : wantParts.base));
+          else if (each.length) voiceName = each[0] ? `${wantParts.base}@${each[0]}` : wantParts.base;
+        }
       }
     }
     if (!partVoices) voiceName = await resolveTone(cfg, rawText, voiceName);
