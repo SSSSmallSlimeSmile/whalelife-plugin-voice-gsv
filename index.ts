@@ -1421,7 +1421,7 @@ export async function apply(ctx: Context) {
   /** 在音色库里按键找：先精确认键；没带「@」时按名字找（优先没情绪的，其次第一条有情绪的）。
    *  「名字@auto」/「名字@random」= 不锁定具体情绪，按名字找、回落本色。 */
   function findVoice(list: any[], want: string): any {
-    const key = String(want || "").trim().replace(/@(auto|random|semi)$/i, "");
+    const key = String(want || "").trim().replace(/@(semi[+_-]?auto|auto|random|semi)$/i, "");
     if (!key) return undefined;
     const usable = (Array.isArray(list) ? list : []).filter((one) => one && String(one.ref_audio || ""));
     const exact = usable.find((one) => voiceKey(one) === key);
@@ -1476,12 +1476,19 @@ export async function apply(ctx: Context) {
     const at = s.indexOf("@");
     return at > 0 ? { base: s.slice(0, at), tone: s.slice(at + 1) } : { base: s, tone: "" };
   }
+  /** 情绪档位关键字：auto（模型挑）、semi（词表）、semi_auto（先词表后模型）、random（随机）。勘 2026-12-20 */
+  function normToneMode(raw: string): string {
+    const s = String(raw || "").trim().toLowerCase().replace(/[\s+_-]/g, "");
+    if (s === "semiauto") return "semi_auto";
+    if (s === "auto" || s === "random" || s === "semi") return s;
+    return "";
+  }
   function tonesOfBase(list: any[], base: string): string[] {
     const seen: string[] = [];
     for (const one of Array.isArray(list) ? list : []) {
       if (String(one?.name || "").trim() !== base) continue;
       const t = String(one?.tone || "").trim();
-      if (t && t.toLowerCase() !== "auto" && t.toLowerCase() !== "random" && t.toLowerCase() !== "semi" && seen.indexOf(t) < 0) seen.push(t);
+      if (t && !normToneMode(t) && seen.indexOf(t) < 0) seen.push(t);
     }
     return seen;
   }
@@ -1633,8 +1640,8 @@ export async function apply(ctx: Context) {
     const effective = want || String(cfg.voice_name || "").trim();
     const parts = splitVoiceWant(effective);
     const tone = parts.tone.toLowerCase();
-    // ① 明确写了一个情绪（不是 auto / random / semi）→ 照它来：手动永远优先
-    if (parts.tone && tone !== "auto" && tone !== "random" && tone !== "semi") {
+    // ① 明确写了一个情绪（不是 auto / random / semi / semi_auto）→ 照它来：手动永远优先
+    if (parts.tone && !normToneMode(tone)) {
       if (parts.base) lastTonePick.set(parts.base, parts.tone);
       return effective || voiceName;
     }
@@ -1642,16 +1649,23 @@ export async function apply(ctx: Context) {
     const list: any[] = Array.isArray(cfg.voices) ? cfg.voices : [];
     const tones = tonesOfBase(list, parts.base);
     if (!tones.length) return parts.base;
+    const mode = normToneMode(tone);
     // ② semi → 只按识别词快筛；命中就用，没命中 → 本色（不调模型、不随机）
-    if (tone === "semi") {
+    if (mode === "semi") {
       const quick = quickTone(text, tones, (cfg as any).semi_words);
       if (quick) { lastTonePick.set(parts.base, quick); return `${parts.base}@${quick}`; }
       return parts.base;
     }
-    // ② auto → 对话模型挑；挑到就用，答「无」/ 无模型 / 失败 → 本色
-    if (tone === "auto") {
+    // ③ semi_auto → 先按识别词快筛；没命中再让对话模型挑；挑不到 / 失败 → 本色。勘 2026-12-20
+    if (mode === "semi_auto") {
       const quick = quickTone(text, tones, (cfg as any).semi_words);
       if (quick) { lastTonePick.set(parts.base, quick); return `${parts.base}@${quick}`; }
+      const picked = await pickToneByModel(cfg, parts.base, tones, text);
+      if (picked) { lastTonePick.set(parts.base, picked); return `${parts.base}@${picked}`; }
+      return parts.base;
+    }
+    // ④ auto → 只让对话模型挑（不过词表）；挑到就用，答「无」/ 无模型 / 失败 → 本色
+    if (mode === "auto") {
       const picked = await pickToneByModel(cfg, parts.base, tones, text);
       if (picked) { lastTonePick.set(parts.base, picked); return `${parts.base}@${picked}`; }
       return parts.base;
@@ -1774,7 +1788,7 @@ export async function apply(ctx: Context) {
     const tone = String(toneIn || "").trim().replace(/[@\s]/g, "").slice(0, 16);
     const hint = String(hintIn ?? "").trim().slice(0, 200);
     if (!base || !tone) return { ok: false, reason: "缺音色名或情绪名" };
-    if (["auto", "random", "semi"].indexOf(tone.toLowerCase()) >= 0) return { ok: false, reason: `${tone} 不是情绪名` };
+    if (normToneMode(tone)) return { ok: false, reason: `${tone} 不是情绪名` };
     // 两个名字都会被拼进参考音的文件名/目录：只许中文、字母、数字、_、-，挡掉 ../ 之类穿出目录
     if (!/^[A-Za-z0-9\u4e00-\u9fff_-]{1,16}$/.test(tone) || !/^[A-Za-z0-9\u4e00-\u9fff_-]{1,40}$/.test(base)) {
       return { ok: false, reason: "音色名或情绪名里有不支持的字符（只许中文、字母、数字、_ 与 -）" };
@@ -1870,7 +1884,7 @@ export async function apply(ctx: Context) {
     const at = want.indexOf("@");
     const base = want.slice(0, at).trim();
     const tone = want.slice(at + 1).trim();
-    if (!base || !tone || ["auto", "random", "semi"].indexOf(tone.toLowerCase()) >= 0) return { voice: wantValue, created: false };
+    if (!base || !tone || normToneMode(tone)) return { voice: wantValue, created: false };
     const now = (await reload().catch(() => null)) ?? cfg;
     const list: any[] = Array.isArray(now.voices) ? (now.voices as any[]) : [];
     const hit = list.some((v: any) => String(v?.name ?? "").trim() === base && String(v?.tone ?? "").trim() === tone);
@@ -2528,13 +2542,20 @@ export async function apply(ctx: Context) {
     let partVoices: string[] | null = null;
     const wantVoice = String(voiceName ?? "").trim() || String(cfg.voice_name || "").trim();
     const wantParts = splitVoiceWant(wantVoice);
-    if ((wantParts.tone.toLowerCase() === "auto" || wantParts.tone.toLowerCase() === "semi") && parts.length > 1) {
+    const wantMode = normToneMode(wantParts.tone);
+    if ((wantMode === "auto" || wantMode === "semi" || wantMode === "semi_auto") && parts.length > 1) {
       const tones = tonesOfBase(Array.isArray(cfg.voices) ? (cfg.voices as any[]) : [], wantParts.base);
-      if (wantParts.tone.toLowerCase() === "semi") {
+      if (wantMode === "semi" || wantMode === "semi_auto") {
         if (tones.length) {
           const each = parts.map((p) => quickTone(p, tones, (cfg as any).semi_words));
+          let filled = each;
+          // semi_auto：词表没命中的段再交给模型挑（一次调用给全部段）；还挑不到就本色
+          if (wantMode === "semi_auto" && each.some((t) => !t) && tones.length > 1) {
+            const byModel = await pickTonesByModelSegments(cfg, wantParts.base, tones, parts);
+            if (byModel) filled = each.map((t, i) => t || byModel[i] || "");
+          }
           // 各段结果一样就不分段（省一次合成）
-          if (new Set(each).size > 1) partVoices = each.map((t) => (t ? `${wantParts.base}@${t}` : wantParts.base));
+          if (new Set(filled).size > 1) partVoices = filled.map((t) => (t ? `${wantParts.base}@${t}` : wantParts.base));
         }
       } else if (tones.length > 1) {
         const each = await pickTonesByModelSegments(cfg, wantParts.base, tones, parts);
@@ -2636,7 +2657,7 @@ export async function apply(ctx: Context) {
         text: { type: "string", description: "要念的话，200 字以内" },
         play: { type: "boolean", description: "是否立即播放，默认 true" },
         speed: { type: "number", description: "语速倍率，默认按配置" },
-        voice: { type: "string", description: `音色名（设置页里那套参考音的名字）。带情绪时写「名字@情绪」。不填就用当前音色；音色设为 auto 时，每次由调用方挑情绪。当前可选 —— ${voiceHint}` },
+        voice: { type: "string", description: `音色名（设置页里那套参考音的名字）。带情绪时写「名字@情绪」。不填就用当前音色；音色设为 auto / semi / semi_auto / random 时按那档挑（auto=模型挑，semi=只认词表，semi_auto=先词表后模型，random=随机）。当前可选 —— ${voiceHint}` },
       },
       required: ["text"],
     },
@@ -3523,17 +3544,21 @@ export async function apply(ctx: Context) {
       const asked = want;
       const same = list.map(() => asked);
       try {
-        const wantToneLower = vp.tone.toLowerCase();
-        if (!vp.base || (wantToneLower !== "auto" && wantToneLower !== "semi")) return same;
+        const wantMode = normToneMode(vp.tone);
+        if (!vp.base || (wantMode !== "auto" && wantMode !== "semi" && wantMode !== "semi_auto")) return same;
         const voices = Array.isArray(now.voices) ? (now.voices as any[]) : [];
         const tones = tonesOfBase(voices, vp.base);
         if (!tones.length) return same;
-        if (wantToneLower === "semi") {
+        if (wantMode === "semi" || wantMode === "semi_auto") {
           // semi：每段各自查识别词表，命中用该情绪、没命中回本色（不调模型）
-          return list.map((part) => {
-            const quick = quickTone(part, tones, (now as any).semi_words);
-            return quick ? `${vp.base}@${quick}` : vp.base;
-          });
+          // semi_auto：没命中的段再问模型（一次调用拿全部段）
+          const each = list.map((part) => quickTone(part, tones, (now as any).semi_words));
+          let filled = each;
+          if (wantMode === "semi_auto" && each.some((t) => !t) && tones.length > 1) {
+            const byModel = await pickTonesByModelSegments(now, vp.base, tones, list);
+            if (byModel) filled = each.map((t, i) => t || byModel[i] || "");
+          }
+          return filled.map((t) => (t ? `${vp.base}@${t}` : vp.base));
         }
         if (list.length > 1) {
           const each = await pickTonesByModelSegments(now, vp.base, tones, list);

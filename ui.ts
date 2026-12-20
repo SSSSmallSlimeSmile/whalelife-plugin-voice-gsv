@@ -177,7 +177,7 @@ export function sanitize(input: any): { top: Record<string, unknown>; gsv: Recor
       .filter((one: any) => one && typeof one === "object")
       .map((one: any) => ({
         name: text(one.name).replace(/[\\/:*?"<>|@]/g, "").slice(0, 40),
-        tone: (() => { const t = text(one.tone).replace(/[\\/:*?"<>|@\s]/g, "").slice(0, 16); return ["auto", "random", "semi"].indexOf(t.toLowerCase()) >= 0 ? "" : t; })(),
+        tone: (() => { const t = text(one.tone).replace(/[\\/:*?"<>|@\s]/g, "").slice(0, 16); return /^(auto|random|semi|semi[+_-]?auto)$/i.test(t) ? "" : t; })(),
         ref_audio: text(one.ref_audio),
         prompt_text: text(one.prompt_text),
         prompt_lang: /^[A-Za-z_]{2,12}$/.test(text(one.prompt_lang)) ? text(one.prompt_lang) : "zh",
@@ -503,13 +503,13 @@ export function renderPage(cfg: any, status: any = {}, ttsList: any[] = [], abou
   const voiceBaseOpts = ['<option value="">（不用库，用下面手填的）</option>']
     .concat(vBases.map((b) => `<option value="${esc(b)}"${b === voiceBaseNow ? " selected" : ""}>${esc(b)}</option>`))
     .join("");
-  const voiceToneOpts = ['<option value="">（本色，不带情绪）</option>', `<option value="auto"${voiceToneNow === "auto" ? " selected" : ""}>auto（模型挑，挑不出就本色）</option>`, `<option value="semi"${voiceToneNow === "semi" ? " selected" : ""}>semi（认情绪词，不调模型；挑不出就本色）</option>`, `<option value="random"${voiceToneNow === "random" ? " selected" : ""}>random（随机抽一条）</option>`]
+  const voiceToneOpts = ['<option value="">（本色，不带情绪）</option>', `<option value="auto"${voiceToneNow === "auto" ? " selected" : ""}>auto（模型挑，挑不出就本色）</option>`, `<option value="semi"${voiceToneNow === "semi" ? " selected" : ""}>semi（认情绪词，不调模型；挑不出就本色）</option>`, `<option value="semi_auto"${voiceToneNow === "semi_auto" ? " selected" : ""}>semi+auto（先认情绪词，没命中再让模型挑）</option>`, `<option value="random"${voiceToneNow === "random" ? " selected" : ""}>random（随机抽一条）</option>`]
     .concat((vTones[voiceBaseNow] || []).map((t) => `<option value="${esc(t)}"${t === voiceToneNow ? " selected" : ""}>${esc(t)}</option>`))
     .join("");
   const tuneBaseOpts = ['<option value="">（当前配置的音色）</option>']
     .concat(vBases.map((b) => `<option value="${esc(b)}">${esc(b)}</option>`))
     .join("");
-  const tuneToneOpts = '<option value="">（本色，不带情绪）</option><option value="auto">auto（模型挑，挑不出就本色）</option><option value="semi">semi（认情绪词，不调模型；挑不出就本色）</option><option value="random">random（随机抽一条）</option>';
+  const tuneToneOpts = '<option value="">（本色，不带情绪）</option><option value="auto">auto（模型挑，挑不出就本色）</option><option value="semi">semi（认情绪词，不调模型；挑不出就本色）</option><option value="semi_auto">semi+auto（先认情绪词，没命中再让模型挑）</option><option value="random">random（随机抽一条）</option>';
   const tuneLangNow = String(c.text_lang || "auto");
   const tuneLangOpts = ["auto", "zh", "en", "ja", "ko", "yue"]
     .map((v) => `<option value="${v}"${v === tuneLangNow ? " selected" : ""}>${v}</option>`)
@@ -611,7 +611,7 @@ export function renderPage(cfg: any, status: any = {}, ttsList: any[] = [], abou
 
 <div class="pg-item"><div class="pg-row">
   <p class="pg-sub">情绪怎么选（规则）</p>
-  <p class="pg-hint"><b>手动永远优先</b>：写 <code>furina@撒娇</code> 就直接用撒娇。<br>上面选的档位决定不写具体情绪时怎么办：<br>· <b>本色</b>（不带 @）：不指定 = 本色，不调模型、不随机<br>· <b>auto</b>：不指定 = 让下面的对话模型按要念的文字挑；挑不出 / 答「无」/ 失败 = 本色<br>· <b>semi</b>：不指定 = 按「情绪」页的「semi 情绪识别词」快筛，句子里命中哪个词就用哪个情绪；没命中 = 本色（不调模型、不随机）<br>· <b>random</b>：不指定 = 从该音色已有情绪里随机抽一条（避开上一次用过的）<br>调用方也可以明确写 <code>furina@auto</code> / <code>furina@semi</code> / <code>furina@random</code>，含义同上。</p>
+  <p class="pg-hint"><b>手动永远优先</b>：写 <code>furina@撒娇</code> 就直接用撒娇。<br>上面选的档位决定不写具体情绪时怎么办：<br>· <b>本色</b>（不带 @）：不指定 = 本色，不调模型、不随机<br>· <b>auto</b>：不指定 = 只让下面的对话模型按要念的文字挑；挑不出 / 答「无」/ 失败 = 本色<br>· <b>semi</b>：不指定 = 只按「情绪」页的「semi 情绪识别词」快筛，句子里命中哪个词就用哪个情绪；没命中 = 本色（不调模型、不随机）<br>· <b>semi+auto</b>：先按识别词快筛，命中哪个词就用哪个情绪；没命中再让对话模型挑；挑不出 = 本色<br>· <b>random</b>：不指定 = 从该音色已有情绪里随机抽一条（避开上一次用过的）<br>调用方也可以明确写 <code>furina@auto</code> / <code>furina@semi</code> / <code>furina@semi_auto</code> / <code>furina@random</code>，含义同上。</p>
 </div></div>
 
 <p class="pg-sub">音色库 <span id="voice_count"></span></p>
@@ -683,7 +683,7 @@ export function renderPage(cfg: any, status: any = {}, ttsList: any[] = [], abou
 <div class="pg-item"><div class="pg-row">
   <label class="pg-label" for="semi_words">semi 情绪识别词</label>
   <textarea id="semi_words" rows="10" spellcheck="false">${esc(semiWordsNow)}</textarea>
-  <p class="pg-hint">只在档位选 semi 时用：一行一条「情绪: 词, 词」，情绪名要是该音色已存的情绪。句子里命中哪个词就用哪个情绪（按行顺序，先命中先算）；都没命中就按本色念。不调模型、不随机。留空或原样保存 = 用内置那份。</p>
+  <p class="pg-hint">只在档位选 semi 或 semi+auto 时用：一行一条「情绪: 词, 词」，情绪名要是该音色已存的情绪。句子里命中哪个词就用哪个情绪（按行顺序，先命中先算）；都没命中就按本色念。不调模型、不随机。留空或原样保存 = 用内置那份。</p>
 </div></div>
 
 <div class="pg-item"><div class="pg-row">
@@ -949,7 +949,7 @@ function voiceTones(base) {
   VOICES.forEach(function (v) {
     if (String(v && v.name || "") !== base) return;
     const t = String(v && v.tone || "").trim();
-    if (t && t.toLowerCase() !== "auto" && t.toLowerCase() !== "random" && t.toLowerCase() !== "semi" && out.indexOf(t) < 0) out.push(t);
+    if (t && !/^(auto|random|semi|semi[+_-]?auto)$/i.test(t) && out.indexOf(t) < 0) out.push(t);
   });
   return out;
 }
@@ -961,12 +961,13 @@ function voiceFillTone(f, want) {
   const base = $(f.base).value;
   const tones = voiceTones(base);
   const sel = $(f.tone);
-  sel.innerHTML = '<option value="">（本色，不带情绪）</option><option value="auto">auto（模型挑，挑不出就本色）</option><option value="semi">semi（认情绪词，不调模型；挑不出就本色）</option><option value="random">random（随机抽一条）</option>' + tones.map(function (t) {
+  sel.innerHTML = '<option value="">（本色，不带情绪）</option><option value="auto">auto（模型挑，挑不出就本色）</option><option value="semi">semi（认情绪词，不调模型；挑不出就本色）</option><option value="semi_auto">semi+auto（先认情绪词，没命中再让模型挑）</option><option value="random">random（随机抽一条）</option>' + tones.map(function (t) {
     return '<option value="' + esc(t) + '">' + esc(t) + "</option>";
   }).join("");
   sel.disabled = !base;
   const w = String(want || "");
-  sel.value = w === "auto" || w === "random" || w === "semi" || tones.indexOf(w) >= 0 ? w : "";
+  const wn = w.toLowerCase().replace(/[\s+_-]/g, "") === "semiauto" ? "semi_auto" : w;
+  sel.value = wn === "auto" || wn === "random" || wn === "semi" || wn === "semi_auto" || tones.indexOf(wn) >= 0 ? wn : "";
   $(f.hidden).value = base ? base + (sel.value ? "@" + sel.value : "") : "";
 }
 function voiceFill(f, key) {
@@ -1027,7 +1028,7 @@ function voicePaint() {
 }
 function voiceSync() {
   const raw = $("voice_name").value;
-  const name = /@(auto|random|semi)$/i.test(raw) ? raw.replace(/@(auto|random|semi)$/i, "") : raw;
+  const name = /@(semi[+_-]?auto|auto|random|semi)$/i.test(raw) ? raw.replace(/@(semi[+_-]?auto|auto|random|semi)$/i, "") : raw;
   const hit = VOICES.filter(function (v) { return vKey(v) === name; })[0];
   if (!hit) return;
   $("ref_audio").value = hit.ref_audio || "";
@@ -1239,7 +1240,7 @@ $("save_voice").onclick = async () => {
   const ref = $("new_ref").value.trim();
   if (!name || !ref) return show("err", "音色名和参考音频都得填。");
   let tone = ($("new_tone").value || "").trim().replace(/[@\\s]/g, "");
-  if (["auto", "random", "semi"].indexOf(tone.toLowerCase()) >= 0) tone = "";
+  if (/^(auto|random|semi|semi[+_-]?auto)$/i.test(tone)) tone = "";
   var pm = {};
   String(($("new_params") && $("new_params").value) || "").split(/[,，;；\\s]+/).forEach(function (kv) {
     var m = /^([a-z_]+)=(-?[0-9.]+)$/.exec(String(kv).trim().toLowerCase());
