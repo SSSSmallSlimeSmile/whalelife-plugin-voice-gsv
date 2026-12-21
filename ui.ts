@@ -130,6 +130,14 @@ export function sanitize(input: any): { top: Record<string, unknown>; gsv: Recor
     const n = numberOnly(src.tail_silence_ms);
     if (Number.isFinite(n) && n >= 0) top.tail_silence_ms = Math.min(2000, Math.max(0, Math.round(n)));
   }
+  if ("fragment_interval" in src) {
+    const raw = text(src.fragment_interval);
+    if (raw === "") top.fragment_interval = null;
+    else {
+      const n = numberOnly(raw);
+      if (Number.isFinite(n) && n >= 0) top.fragment_interval = Math.round(Math.min(3, Math.max(0, n)) * 100) / 100;
+    }
+  }
   if ("tone_source_dir" in src) {
     const value = text(src.tone_source_dir);
     if (value.length <= 300 && !/[<>|"]/.test(value)) top.tone_source_dir = value;
@@ -173,18 +181,24 @@ export function sanitize(input: any): { top: Record<string, unknown>; gsv: Recor
   }
   if ("voices" in src) {
     const list = Array.isArray(src.voices) ? src.voices : [];
+    if (!Array.isArray(src.voices)) throw new Error("音色库格式不对");
+    for (const one of list) {
+      const tone = text(one?.tone);
+      if (tone.length > 16 || /[\\/:*?"<>|@\s]/.test(tone) || /^(auto|random|semi|semiauto)$/i.test(tone.replace(/[+_-]/g, ""))) {
+        throw new Error("情绪名不能是档位名、超过 16 字或含不支持的字符");
+      }
+    }
     top.voices = list
       .filter((one: any) => one && typeof one === "object")
       .map((one: any) => ({
         name: text(one.name).replace(/[\\/:*?"<>|@]/g, "").slice(0, 40),
-        tone: (() => { const t = text(one.tone).replace(/[\\/:*?"<>|@\s]/g, "").slice(0, 16); return /^(auto|random|semi|semi[+_-]?auto)$/i.test(t) ? "" : t; })(),
+        tone: text(one.tone),
         ref_audio: text(one.ref_audio),
         prompt_text: text(one.prompt_text),
         prompt_lang: /^[A-Za-z_]{2,12}$/.test(text(one.prompt_lang)) ? text(one.prompt_lang) : "zh",
         params: toneParamsOf(one.params),
       }))
-      .filter((one: any) => one.name && one.ref_audio)
-      .slice(0, 40);
+      .filter((one: any) => one.name && one.ref_audio);
   }
   if ("sample_steps" in src) {
     const n = Number(src.sample_steps);
@@ -525,6 +539,7 @@ export function renderPage(cfg: any, status: any = {}, ttsList: any[] = [], abou
   const toneTimeoutNow = (() => { const n = Number((c as any).tone_timeout_ms); return Number.isFinite(n) && n > 0 ? Math.round(n) : 8000; })();
   const shortRetryNow = (() => { const n = Number((c as any).short_retry); return Number.isFinite(n) && n >= 0 ? Math.min(4, Math.round(n)) : 0; })();
   const tailSilenceNow = (() => { const n = Number((c as any).tail_silence_ms); return Number.isFinite(n) && n >= 0 ? Math.min(2000, Math.round(n)) : 300; })();
+  const fragNow = (() => { const v = (c as any).fragment_interval; if (v === null || v === undefined || v === "") return ""; const n = Number(v); return Number.isFinite(n) && n >= 0 ? String(Math.min(3, n)) : ""; })();
   const toneSourceNow = String((c as any).tone_source_dir || "K:\\GPT-SoVITS\\genshin");
   const tonePromptNow = String((c as any).tone_prompt || TONE_PROMPT_DEFAULT);
   const tonePromptSegNow = String((c as any).tone_prompt_segments || TONE_PROMPT_SEGMENTS_DEFAULT);
@@ -616,7 +631,7 @@ export function renderPage(cfg: any, status: any = {}, ttsList: any[] = [], abou
   <div class="pg-item"><div class="pg-row"><label class="pg-label" for="voice_base">用哪只嗓子</label><select id="voice_base">${voiceBaseOpts}</select><select id="voice_tone">${voiceToneOpts}</select><input type="hidden" id="voice_name" value="${esc(voiceNow)}"><p class="pg-hint">先选音色，再选情绪：同一个声音可以挂多种情绪，每种情绪各配一段带那种口气的参考音。情绪那栏里没有想要的，说明还没给这个音色存过。选「不用库」就用本页最底下折起来的「手填」。改动要保存。</p><div class="pg-btns" style="margin:8px 0 0"><button class="btn" type="button" id="check_ref">检查这套参考音</button></div><div class="pg-result" id="ref_report" hidden></div></div></div>
 </div>
 
-<div class="pg-item"><div class="pg-row"><div class="pg-check"><input type="checkbox" id="auto_ensure_tone"${c.auto_ensure_tone !== false ? " checked" : ""}><label class="pg-label" for="auto_ensure_tone">自动合成新情绪</label></div><p class="pg-hint">勾上后：念的时候点名一个库里没有的情绪（比如 furina@慵懒），插件先去「情绪」页配的素材库里找一条像的参考音，入库并试合成，成了下一句就接上；可能要等几秒，等不及就先按本色念。默认勾上；取消勾选后，没这个情绪就报「没有这个音色」。勾完自动保存。</p></div></div>
+<div class="pg-item"><div class="pg-row"><div class="pg-check"><input type="checkbox" id="auto_ensure_tone"${c.auto_ensure_tone !== false ? " checked" : ""}><label class="pg-label" for="auto_ensure_tone">自动合成新情绪</label></div><p class="pg-hint">默认勾选，改动会自动保存。点名库里没有的情绪（比如 furina@慵懒）时，插件会从素材库挑参考音，试合成成功后再入库。等到 1.5 秒还没完成，这句先按本色念。关闭后仍可使用已有情绪，新情绪要手动添加。</p></div></div>
 
 <div class="pg-item"><div class="pg-row">
   <p class="pg-sub">情绪怎么选（规则）</p>
@@ -684,6 +699,12 @@ export function renderPage(cfg: any, status: any = {}, ttsList: any[] = [], abou
 </div></div>
 
 <div class="pg-item"><div class="pg-row">
+  <label class="pg-label" for="fragment_interval">分段之间补静音（秒，留空=引擎默认）</label>
+  <input type="number" id="fragment_interval" min="0" max="3" step="0.1" value="${fragNow}">
+  <p class="pg-hint">留空就不传给引擎，用它自己的默认（实测 0.3 秒，只算按标点切开的段与段之间）；填 0~3 就原样当 fragment_interval 发过去。句子里逗号的停顿是模型自己念的，不归这个管；末尾那段见上面的「末尾补静音」。</p>
+</div></div>
+
+<div class="pg-item"><div class="pg-row">
   <label class="pg-label" for="tone_source_dir">情绪素材库根目录</label>
   <input type="text" id="tone_source_dir" value="${esc(toneSourceNow)}">
   <p class="pg-hint">「现造情绪」去这里找参考音：&lt;这个目录&gt;/&lt;音色&gt;/list.txt（每行 wav路径|角色|语言|文本）。默认 K:\GPT-SoVITS\genshin。改成别的目录前先确认里面有 list.txt。</p>
@@ -716,7 +737,7 @@ export function renderPage(cfg: any, status: any = {}, ttsList: any[] = [], abou
 
 <div class="pg-item"><div class="pg-row">
   <p class="pg-sub">新造情绪记录 <span id="tone_log_count"></span></p>
-  <p class="pg-hint">库里没有的情绪被现造时（成功的、失败的）都记在这，最近 200 条，倒序。成功的能听试音、能「撤掉」——撤掉会从音色库删掉这条，并清掉自动造时拷进去的参考音和试音样本；失败写着原因和冷却到什么时候。</p>
+  <p class="pg-hint">账本保留最近 200 条记录，这里按时间倒序显示最近 80 条。成功的可以试听或撤掉，撤掉时会一并清理未被其他音色使用的自动参考音和试音样本。失败的会显示原因和剩余冷却时间。</p>
   <div id="tone_log" class="pg-tone-log"><div class="pg-hint">点「刷新」看。</div></div>
   <div class="pg-btns" style="margin:8px 0 0"><button class="btn" type="button" id="tone_log_refresh">刷新</button></div>
 </div></div>
@@ -1255,8 +1276,8 @@ $("save_voice").onclick = async () => {
   const name = $("new_voice").value.trim();
   const ref = $("new_ref").value.trim();
   if (!name || !ref) return show("err", "音色名和参考音频都得填。");
-  let tone = ($("new_tone").value || "").trim().replace(/[@\\s]/g, "");
-  if (/^(auto|random|semi|semi[+_-]?auto)$/i.test(tone)) tone = "";
+  const tone = ($("new_tone").value || "").trim();
+  if (tone && !validToneInput(tone)) return show("err", "情绪名不能是档位名、超过 16 字或含不支持的字符。");
   var pm = {};
   String(($("new_params") && $("new_params").value) || "").split(/[,，;；\\s]+/).forEach(function (kv) {
     var m = /^([a-z_]+)=(-?[0-9.]+)$/.exec(String(kv).trim().toLowerCase());
@@ -1416,8 +1437,8 @@ $("rename_voice").onclick = async function () {
   if (!n) return show("err", "名字不能空。");
   var t = prompt("情绪（留空 = 本色）", hit.tone || "");
   if (t === null) return;
-  t = String(t).trim().replace(/[@\s]/g, "");
-  if (t.toLowerCase() === "auto" || t.toLowerCase() === "random") t = "";
+  t = String(t).trim();
+  if (t && !validToneInput(t)) return show("err", "情绪名不能是档位名、超过 16 字或含不支持的字符。");
   hit.name = n;
   hit.tone = t;
   voiceSel = vKey(hit);
@@ -1470,6 +1491,11 @@ $("loadvoices").onclick = async () => {
     show("err", "没读到：" + (error && error.message ? error.message : error));
   }
 };
+function validToneInput(t) {
+  return /^[A-Za-z0-9\\u4e00-\\u9fff_-]{1,16}$/.test(t) && !/^(auto|random|semi|semiauto)$/i.test(t.replace(/[_-]/g, ""));
+}
+let savedVoices = JSON.stringify(VOICES);
+let savedWords = $("semi_words").value;
 let saveSeq = 0;
 async function saveAll() {
   const seq = ++saveSeq;
@@ -1483,7 +1509,6 @@ async function saveAll() {
       pipe_sentences: $("pipe_sentences").checked,
       interrupt_reading: $("interrupt_reading").checked,
       synth_cache: $("synth_cache").checked,
-      auto_ensure_tone: $("auto_ensure_tone").checked,
       auto_read: $("auto_read").checked,
       auto_scope: $("auto_scope").value,
       engine: $("engine").value,
@@ -1496,6 +1521,7 @@ async function saveAll() {
       tone_timeout_ms: $("tone_timeout_ms").value,
       short_retry: $("short_retry").value,
       tail_silence_ms: $("tail_silence_ms").value,
+      fragment_interval: $("fragment_interval").value,
       tone_source_dir: $("tone_source_dir").value,
       semi_words: $("semi_words").value,
       tone_prompt: $("tone_prompt").value,
@@ -1527,10 +1553,19 @@ async function saveAll() {
       idle_stop_minutes: $("idle_stop_minutes").value,
     },
   };
+  // 只提交改过的库和词表，避免用旧页面覆盖后台入库或记录板刚追加的词。
+  const submittedVoices = JSON.stringify(VOICES);
+  body.previous = {};
+  if (submittedVoices === savedVoices) delete body.top.voices;
+  else body.previous.voices = JSON.parse(savedVoices);
+  if (body.top.semi_words === savedWords) delete body.top.semi_words;
+  else body.previous.semi_words = savedWords;
   try {
     const r = await post("/plugins/voice-gsv/save", body);
     if (seq !== saveSeq) return;
     const saved = Array.isArray(r && r.saved) ? r.saved : [];
+    if (saved.includes("voices")) savedVoices = submittedVoices;
+    if (saved.includes("semi_words")) savedWords = body.top.semi_words;
     const eff = (r && r.effective) || {};
     const missed = [];
     if (saved.indexOf("out_keep_days") < 0) missed.push("保留几天");
@@ -1687,7 +1722,17 @@ function refreshToneParamsText() {
   box.value = base ? toneParamsText(base) : "";
   box.placeholder = base ? "撒娇: speed=0.95, top_k=8" : "先到「音色」页选一个音色";
 }
-$("auto_ensure_tone").onchange = function () { saveAll(); };
+$("auto_ensure_tone").onchange = async function () {
+  const checked = this.checked;
+  this.disabled = true;
+  try {
+    await post("/plugins/voice-gsv/save", { top: { auto_ensure_tone: checked } });
+    show("ok", checked ? "已开启自动合成新情绪。" : "已关闭自动合成新情绪。");
+  } catch (err) {
+    this.checked = !checked;
+    show("err", "开关没保存成功：" + (err && err.message ? err.message : err));
+  } finally { this.disabled = false; }
+};
 function tlTime(at) {
   if (!at) return "";
   var d = new Date(at);
@@ -1807,11 +1852,21 @@ async function toneLogWriteKw(e) {
   var line = prompt("把这些词写进「semi 情绪识别词」（出现这些词就认成这个情绪）。可以改，或取消：", e.tone + ": " + kw);
   if (line === null) return;
   var i = line.indexOf(":"); if (i < 0) i = line.indexOf("：");
-  var words = (i >= 0 ? line.slice(i + 1) : line).split(/[,，、;；\s]+/).map(function (w) { return w.trim(); }).filter(Boolean);
+  var words = (i >= 0 ? line.slice(i + 1) : line).split(/[,，、;；\\s]+/).map(function (w) { return w.trim(); }).filter(Boolean);
   if (!words.length) { show("err", "没写词。"); return; }
+  if ($("semi_words").value !== savedWords) return show("err", "请先保存词表里的修改，再写入识别词。");
   try {
     var r = await post("/plugins/voice-gsv/tone/kw", { tone: e.tone, words: words });
-    if (r.ok) show("ok", (r.added && r.added.length) ? ("已写入 " + e.tone + "：" + r.added.join("、")) : "这些词已经在表里了。");
+    if (r.ok) {
+      if (r.added && r.added.length && $("semi_words").value === savedWords) {
+        var lines = (savedWords.trim() || ${JSON.stringify(SEMI_WORDS_DEFAULT)}).split(/\\r?\\n/).map(function (s) { return s.trim(); }).filter(Boolean);
+        var idx = lines.findIndex(function (s) { return /[:：]/.test(s) && s.split(/[:：]/)[0].trim().toLowerCase() === e.tone.toLowerCase(); });
+        if (idx < 0) lines.push(e.tone + ": " + r.added.join(", "));
+        else lines[idx] += (/[:：]$/.test(lines[idx]) ? " " : ", ") + r.added.join(", ");
+        savedWords = $("semi_words").value = lines.join("\\n");
+      }
+      show("ok", (r.added && r.added.length) ? ("已写入 " + e.tone + "：" + r.added.join("、")) : "这些词已经在表里了。");
+    }
     else show("err", "没写成：" + (r.error || ""));
   } catch (err) { show("err", "写不进去：" + (err && err.message ? err.message : err)); }
 }
@@ -1820,9 +1875,11 @@ async function toneLogRemove(base, tone) {
   try {
     var r = await post("/plugins/voice-gsv/tone/remove", { base: base, tone: tone });
     if (r.ok) {
-      VOICES = VOICES.filter(function (v) { return !(String(v.name) === base && String(v.tone || "").trim() === tone); });
+      const keep = function (v) { return !(String(v.name) === base && String(v.tone || "").trim() === tone); };
+      VOICES = VOICES.filter(keep);
+      savedVoices = JSON.stringify(JSON.parse(savedVoices).filter(keep));
       voicePaint();
-      show("ok", "已撤掉「" + base + "@" + tone + "」" + (r.wavDeleted ? "（参考音也删了）" : "") + "。");
+      show("ok", r.removed ? ("已撤掉「" + base + "@" + tone + "」" + (r.wavDeleted ? "（参考音也删了）" : "") + "。") : "这条情绪已经不在库里了。");
     } else show("err", "没撤成：" + (r.error || ""));
   } catch (err) { show("err", "撤不掉：" + (err && err.message ? err.message : err)); }
   loadToneLog();
