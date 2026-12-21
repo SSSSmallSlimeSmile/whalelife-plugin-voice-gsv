@@ -438,11 +438,19 @@ audio{width:100%;margin-top:8px}
       $("cv-out").hidden = true;
       return;
     }
-    var stateText = j.status === "running" ? "进行中…" : (j.status === "done" ? "完成" : "未完成/失败");
+    var stateText = j.status === "running" ? "进行中…"
+      : (j.status === "done" ? "完成"
+      : (j.status === "cancelled" ? "已取消"
+      : (j.status === "interrupted" ? "已中断" : "未完成/失败")));
     var endAt = j.finishedAt || Date.now();
     var secs = Math.max(0, Math.round((endAt - j.startedAt) / 1000));
-    var tail = (j.status === "running" && j.log && j.log.length) ? " · " + j.log[j.log.length - 1] : "";
+    var tail = "";
+    if (j.status === "running") {
+      if (j.stageText) tail += " · " + j.stageText + (j.percent ? " " + j.percent + "%" : "");
+      if (j.log && j.log.length) tail += " · " + j.log[j.log.length - 1];
+    }
     setText("cv-status", stateText + " · " + (j.mode === "zh" ? "中文翻唱" : "翻唱") + "《" + j.song + "》· 已用 " + secs + " 秒" + tail);
+    if (j.status === "running") startPoll();
     if (j.status !== "running") {
       var out = $("cv-out");
       out.hidden = false;

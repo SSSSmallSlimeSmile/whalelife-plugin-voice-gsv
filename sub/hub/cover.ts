@@ -880,6 +880,8 @@ export class CoverService {
   busy = "";
   child: ChildProcess | null = null;
   private jobSignal: AbortSignal | null = null;
+  /** 本次任务被 killCurrent()（页面「中止当前任务」/ 插件卸载）中止过；下一次任务开始时清零。 */
+  cancelRequested = false;
 
   constructor(ctx: Ctx, hooks: CoverHooks = {}) {
     this.ctx = ctx;
@@ -1089,6 +1091,7 @@ export class CoverService {
     const songQ = String(args?.song ?? "").trim();
     if (!songQ) return "要唱哪首歌？请告诉歌名（可以先调 cover_list_songs 看看曲库里有什么）。";
     if (this.busy) return "正在唱上一首，等它唱完再来（一次只能翻唱一首）。";
+    this.cancelRequested = false;
     this.busy = "cover";
     try {
       const { s, parent } = await this.context();
@@ -1125,6 +1128,7 @@ export class CoverService {
         onLine: (line) => this.log(`[cover] ${line}`),
       });
       const elapsed = (Date.now() - started) / 1000;
+      if (this.cancelRequested) return `翻唱《${song.stem}》已取消，没有成品。`;
       if (run.timedOut) return `翻唱《${song.stem}》超时（超过 ${Math.floor(s.waitMs / 1000)} 秒），已中止。`;
       if (run.code !== 0) {
         const tail = run.output.trim().split(/\r?\n/).slice(-4).join("\n");
@@ -1152,6 +1156,7 @@ export class CoverService {
     const songQ = String(args?.song ?? "").trim();
     if (!songQ) return "要中文翻唱哪首歌？请告诉歌名（可以先调 cover_list_songs 看看曲库里有什么）。";
     if (this.busy) return "正在唱上一首，等它唱完再来（一次只能翻唱一首）。";
+    this.cancelRequested = false;
     this.busy = "zh";
     let stopCaretaker: (() => void) | null = null;
     try {
@@ -1206,6 +1211,7 @@ export class CoverService {
         onLine: (line) => this.log(`[cover-zh] ${line}`),
       });
       const elapsed = (Date.now() - started) / 1000;
+      if (this.cancelRequested) return `中文翻唱《${song.stem}》已取消，没有成品。`;
       if (run.timedOut) return `中文翻唱《${song.stem}》超时（超过 ${Math.floor(s.zhWaitMs / 1000)} 秒），已中止。`;
       if (run.code !== 0) {
         const tail = run.output.trim().split(/\r?\n/).slice(-6).join("\n");
@@ -1265,6 +1271,7 @@ export class CoverService {
   }
 
   killCurrent(): void {
+    this.cancelRequested = true;
     const c = this.child;
     if (c) killTree(c);
     // coverSong / coverChinese / 下载都走 runProcess，真正的子进程记在 liveChildren 里；一次只跑一个任务，全收掉即可。

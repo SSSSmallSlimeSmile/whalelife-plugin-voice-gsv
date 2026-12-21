@@ -14,13 +14,13 @@
  * 路由统一挂在 /plugins/voice-gsv/hub/ 下（子插件路由前缀必须带完整 ID）。
  */
 import type { Context } from "../../../../core/context.ts";
-import { readdirSync, realpathSync, statSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { join, resolve, sep } from "node:path";
 import {
   COVER_DEFAULTS, HERE, OWN_DATA, PANEL_DEFAULTS, PARENT_CONFIG_FILE,
   allowDirs, ensureOwnData, gsvEndpoint, normalizeDeviceValue, normalizePanelParams,
-  readOwn, readParentConfig, saveParentConfig, writeOwn,
+  readOwn, readParentConfig, saveParentConfig, writeJsonAtomic, writeOwn,
 } from "./config.ts";
 import type { OwnConfig } from "./config.ts";
 import { CoverService, resolveCover } from "./cover.ts";
@@ -38,11 +38,16 @@ type Job = {
   song: string;
   startedAt: number;
   finishedAt: number;
-  status: "running" | "done" | "error";
+  status: "running" | "done" | "error" | "cancelled" | "interrupted";
   ok: boolean;
   message: string;
   voicePath: string;
   log: string[];
+  /** 脚本日志里的阶段标签（prep / separate / convert / mix …），用来显示进度。 */
+  stage: string;
+  stageText: string;
+  percent: number;
+  updatedAt: number;
 };
 
 function msgOf(error: any): string {
@@ -167,10 +172,151 @@ export function apply(ctx: Context): void {
   let job: Job | null = null;
   let switching = false;
 
+  // 任务进度 / 取消 / 中断恢复：翻唱任务（页面和工具两条路）都记在 job 里，并落盘到 cover/job.json，
+  // 脚本 stdout 的「[阶段] 消息」用来更新当前阶段和百分比；插件重载后捡回来的 running 任务标成 interrupted。
+  const JOB_FILE = join(OWN_DATA, "cover", "job.json");
+  const STAGE_TEXT: Record<string, string> = {
+    cache: "命中缓存", vram: "腾显存", prep: "准备音频", separate: "分离人声与伴奏",
+    convert: "换音色", mix: "混音", done: "完成", error: "出错",
+    lyrics: "处理歌词", asr: "识别原唱歌词", adapt: "改写中文歌词", draft: "歌词草稿",
+    tts: "合成人声", syll: "逐字合成音节", sing: "逐字对齐与拼接", notes: "备注",
+  };
+  const STAGE_PCT: Record<string, Record<string, number>> = {
+    cover: { prep: 5, separate: 18, convert: 45, mix: 82, done: 100 },
+    zh: { prep: 5, separate: 16, lyrics: 20, asr: 24, adapt: 30, draft: 100, tts: 36, syll: 50, sing: 72, mix: 88, done: 100 },
+  };
+  const detectStage = (line: string): string => {
+    let hit = "";
+    for (const m of line.matchAll(/\[([a-z_]+)\]\s+/g)) if (STAGE_TEXT[m[1]]) hit = m[1];
+    return hit;
+  };
+
+  let jobPersistTimer: NodeJS.Timeout | null = null;
+  const saveJobNow = () => {
+    try {
+      if (job) writeJsonAtomic(JOB_FILE, job);
+    } catch {
+      /* 写盘失败不影响任务本身 */
+    }
+  };
+  const saveJobSoon = () => {
+    if (jobPersistTimer) return;
+    jobPersistTimer = setTimeout(() => {
+      jobPersistTimer = null;
+      saveJobNow();
+    }, 1000);
+    jobPersistTimer.unref?.();
+  };
+
+  try {
+    if (existsSync(JOB_FILE)) {
+      const saved: any = JSON.parse(readFileSync(JOB_FILE, "utf8"));
+      if (saved && typeof saved === "object" && typeof saved.id === "string") {
+        const st = String(saved.status || "");
+        job = {
+          id: saved.id,
+          mode: saved.mode === "zh" ? "zh" : "cover",
+          song: String(saved.song || ""),
+          startedAt: Number(saved.startedAt) || 0,
+          finishedAt: Number(saved.finishedAt) || 0,
+          status: st === "running" ? "interrupted"
+            : (st === "done" || st === "error" || st === "cancelled" || st === "interrupted" ? st : "error"),
+          ok: Boolean(saved.ok),
+          message: String(saved.message || ""),
+          voicePath: String(saved.voicePath || ""),
+          log: Array.isArray(saved.log) ? saved.log.slice(-20).map((x: any) => String(x).slice(0, 300)) : [],
+          stage: String(saved.stage || ""),
+          stageText: String(saved.stageText || ""),
+          percent: Math.max(0, Math.min(100, Number(saved.percent) || 0)),
+          updatedAt: Number(saved.updatedAt) || Number(saved.startedAt) || 0,
+        };
+        if (st === "running") {
+          job.finishedAt = job.updatedAt || job.startedAt;
+          job.message = "上次翻唱在插件重载或崩溃时中断，没跑完（子进程已经不在）。要的话重新发起一次。";
+          saveJobNow();
+        }
+      }
+    }
+  } catch {
+    job = null;
+  }
+
+  const makeJob = (mode: "cover" | "zh", song: string): Job => {
+    const current: Job = {
+      id: Date.now().toString(36),
+      mode,
+      song,
+      startedAt: Date.now(),
+      finishedAt: 0,
+      status: "running",
+      ok: false,
+      message: "",
+      voicePath: "",
+      log: [],
+      stage: "start",
+      stageText: "启动脚本（加载模型）",
+      percent: 2,
+      updatedAt: Date.now(),
+    };
+    job = current;
+    saveJobNow();
+    return current;
+  };
+
+  const finishJob = (current: Job, out: string) => {
+    current.message = out;
+    const m = /\[\[voice:([^\]\r\n]+)\]\]/.exec(out);
+    if (m) {
+      current.ok = true;
+      current.status = "done";
+      current.voicePath = m[1].trim();
+      current.percent = 100;
+    } else if (/已取消/.test(out)) {
+      current.status = "cancelled";
+    } else if (/歌词草稿出来了/.test(out)) {
+      current.status = "done";
+    } else {
+      current.status = "error";
+    }
+    current.finishedAt = Date.now();
+    current.updatedAt = current.finishedAt;
+    saveJobNow();
+  };
+
+  /** 工具路径（cover_song / cover_song_chinese）也记一条任务，这样页面能看进度、能点中止。 */
+  const runToolJob = async (mode: "cover" | "zh", args: any, signal?: AbortSignal): Promise<string> => {
+    if (cover.busy || (job && job.status === "running")) return "正在唱上一首，等它唱完再来（一次只能翻唱一首）。";
+    const song = String(args?.song ?? "").trim();
+    if (!song) {
+      return mode === "zh"
+        ? "要中文翻唱哪首歌？请告诉歌名（可以先调 cover_list_songs 看看曲库里有什么）。"
+        : "要唱哪首歌？请告诉歌名（可以先调 cover_list_songs 看看曲库里有什么）。";
+    }
+    const current = makeJob(mode, song);
+    try {
+      const out = mode === "zh" ? await cover.coverChinese(args, signal) : await cover.coverSong(args, signal);
+      finishJob(current, out);
+      return out;
+    } catch (error: any) {
+      finishJob(current, `错误：${msgOf(error)}`);
+      throw error;
+    }
+  };
+
   const pushJobLog = (line: string) => {
     if (!job || job.status !== "running") return;
-    job.log.push(String(line).slice(0, 300));
+    const text = String(line).slice(0, 300);
+    job.log.push(text);
     if (job.log.length > 60) job.log.splice(0, job.log.length - 60);
+    const st = detectStage(text);
+    if (st) {
+      job.stage = st;
+      job.stageText = STAGE_TEXT[st];
+      const pct = STAGE_PCT[job.mode]?.[st] ?? 0;
+      if (pct > job.percent) job.percent = pct;
+    }
+    job.updatedAt = Date.now();
+    saveJobSoon();
   };
 
   // 改词模型桥：中文翻唱填词走 WhaleLife 宿主的对话模型（说 Ollama 那套接口）
@@ -611,33 +757,13 @@ export function apply(ctx: Context): void {
       } else {
         args.steps = body?.steps;
       }
-      const current: Job = {
-        id: Date.now().toString(36),
-        mode,
-        song,
-        startedAt: Date.now(),
-        finishedAt: 0,
-        status: "running",
-        ok: false,
-        message: "",
-        voicePath: "",
-        log: [],
-      };
-      job = current;
+      const current = makeJob(mode, song);
       void (async () => {
         try {
           const out = mode === "zh" ? await cover.coverChinese(args) : await cover.coverSong(args);
-          current.message = out;
-          const m = /\[\[voice:([^\]\r\n]+)\]\]/.exec(out);
-          current.ok = Boolean(m);
-          current.status = m ? "done" : "error";
-          if (m) current.voicePath = m[1].trim();
+          finishJob(current, out);
         } catch (error: any) {
-          current.ok = false;
-          current.status = "error";
-          current.message = `错误：${msgOf(error)}`;
-        } finally {
-          current.finishedAt = Date.now();
+          finishJob(current, `错误：${msgOf(error)}`);
         }
       })();
       return replyJson(res, 200, { ok: true, data: { job: publicJob() } });
@@ -664,7 +790,10 @@ export function apply(ctx: Context): void {
     try {
       let note = "当前没有在跑的翻唱任务";
       if (cover.busy) {
-        if (job && job.status === "running") job.log.push("收到取消请求，正在中止子进程…");
+        if (job && job.status === "running") {
+          job.log.push("收到取消请求，正在中止子进程…");
+          saveJobSoon();
+        }
         cover.killCurrent();
         note = "已请求中止当前翻唱/下载的子进程，稍等状态更新";
       }
@@ -727,7 +856,7 @@ export function apply(ctx: Context): void {
       required: ["song"],
     },
     danger: "ask",
-    run: safe(async (args: any, session: any) => cover.coverSong(args, session?.signal)),
+    run: safe((args: any, session: any) => runToolJob("cover", args, session?.signal)),
   });
 
   ctx.tools.register({
@@ -756,7 +885,7 @@ export function apply(ctx: Context): void {
       required: ["song"],
     },
     danger: "ask",
-    run: safe(async (args: any, session: any) => cover.coverChinese(args, session?.signal)),
+    run: safe((args: any, session: any) => runToolJob("zh", args, session?.signal)),
   });
 
   ctx.tools.register({
