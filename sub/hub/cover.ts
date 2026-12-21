@@ -160,7 +160,6 @@ export type ResolvedCover = {
   pinyinMap: string;
   gsvUrl: string;
   ollama: string;
-  llmSource: string;
   llmModel: string;
   zhSteps: number;
   whisperRoot: string;
@@ -246,7 +245,6 @@ export function resolveCover(own: OwnConfig, parentCfg: any): ResolvedCover {
     pinyinMap: join(HERE, "assets", "pinyin_map.json"),
     gsvUrl: endpoint.base,
     ollama: c.ollama || "http://127.0.0.1:11434",
-    llmSource: c.llm_source,
     llmModel: c.llm_model,
     zhSteps: c.zh_steps,
     whisperRoot: c.whisper_root || process.env.WHALELIFE_WHISPER_ROOT || firstExisting([join(process.env.USERPROFILE || process.env.HOME || "", ".cache", "huggingface", "hub")]),
@@ -858,7 +856,7 @@ export type CoverHooks = {
   ensureEngine?: () => Promise<{ ok: boolean; reason?: string } | boolean>;
   /** 嗓子 /health 是否就绪。 */
   engineHealthy?: () => Promise<boolean>;
-  /** 改词模型桥（宿主对话模型）的地址；llm_source=host 时替代 Ollama 地址。 */
+  /** 改词模型桥（宿主对话模型）的地址；替代 Ollama 地址。 */
   llmBridgeUrl?: () => Promise<string>;
   log?: (message: string, extra?: unknown) => void;
 };
@@ -891,7 +889,7 @@ export class CoverService {
       parent = {};
     }
     const s = resolveCover(own, parent);
-    if (s.llmSource === "host" && this.hooks.llmBridgeUrl) {
+    if (this.hooks.llmBridgeUrl) {
       try {
         s.ollama = await this.hooks.llmBridgeUrl();
       } catch (error: any) {
@@ -929,7 +927,6 @@ export class CoverService {
       autoDownload: s.autoDownload,
       gsvUrl: s.gsvUrl,
       device: normalizeDeviceValue(own.gsv_device) || "cpu",
-      llmSource: s.llmSource,
       llmModel: s.llmModel,
     };
   }

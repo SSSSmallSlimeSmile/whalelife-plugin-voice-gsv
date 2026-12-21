@@ -303,7 +303,6 @@ export function apply(ctx: Context): void {
       job: publicJob(),
       switching,
       llm: {
-        source: own.cover.llm_source,
         model: own.cover.llm_model,
         models: hostChatModels(ctx),
       },
@@ -353,19 +352,14 @@ export function apply(ctx: Context): void {
     }
   });
 
-  // 保存中文翻唱改词模型：用宿主对话模型还是本机 Ollama，以及选哪个宿主模型。
+  // 保存中文翻唱改词模型：走 WhaleLife 宿主模型服务里的对话模型，这里只记选哪个。
   ctx.web.api(`${BASE}/api/llm`, async (req: any, res: any) => {
     try {
       const body = await readJsonBody(req);
       const own: OwnConfig = await readOwn(ctx);
-      if (body?.source !== undefined) {
-        const src = String(body.source ?? "").trim();
-        if (!["host", "ollama"].includes(src)) throw bad("source 只能是 host 或 ollama");
-        own.cover.llm_source = src;
-      }
       if (body?.model !== undefined) own.cover.llm_model = String(body.model ?? "").trim().slice(0, 200);
       await writeOwn(ctx, own);
-      ctx.logger?.info?.(`[voice-hub] 改词模型保存：${own.cover.llm_source} / ${own.cover.llm_model || "（自动）"}`);
+      ctx.logger?.info?.(`[voice-hub] 改词模型保存：${own.cover.llm_model || "（自动）"}`);
       return replyJson(res, 200, { ok: true, data: { state: await buildState() } });
     } catch (error: any) {
       return replyJson(res, Number(error?.status) || 400, { ok: false, error: msgOf(error) });

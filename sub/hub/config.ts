@@ -50,8 +50,6 @@ export type CoverConfig = {
   tmp_dir: string;
   ollama: string;
   zh_steps: number;
-  /** 中文翻唱改词用哪家对话模型：host=WhaleLife 宿主模型服务，ollama=本机 Ollama */
-  llm_source: string;
   /** host 模式选哪个对话模型（空 = 第一个可用的）；可填宿主模型 id/name */
   llm_model: string;
 };
@@ -96,7 +94,6 @@ export const COVER_DEFAULTS: CoverConfig = {
   tmp_dir: "",
   ollama: "http://127.0.0.1:11434",
   zh_steps: 8,
-  llm_source: "host",
   llm_model: "",
 };
 
@@ -165,7 +162,6 @@ export function normalizeCover(raw: any, base: CoverConfig = COVER_DEFAULTS): Co
     tmp_dir: str(r.tmp_dir, base.tmp_dir),
     ollama: str(r.ollama, base.ollama) || base.ollama,
     zh_steps: num(r.zh_steps, 4, 32, base.zh_steps, true),
-    llm_source: ["host", "ollama"].includes(str(r.llm_source, base.llm_source)) ? str(r.llm_source, base.llm_source) : base.llm_source,
     llm_model: str(r.llm_model, base.llm_model),
   };
 }
