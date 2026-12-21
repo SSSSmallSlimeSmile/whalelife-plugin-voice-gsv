@@ -41,6 +41,7 @@ export type CoverConfig = {
   auto_align: boolean;         // 换声后对照原唱自动做时间偏移微调
   f0_condition: boolean;       // 跟随原唱音高（默认开）
   cfg_rate: number;            // 换声的音色引导强度（Seed-VC inference cfg，默认 0.5；高了旋律线发机械）
+  steps: number;               // 翻唱扩散步数（默认 50；一般 60 够用，遇到发哑可加到 80）
   auto_f0_adjust: boolean;     // 自动微调音高（默认关）
   dereverb: number;            // 换声前去混响强度 0~1（0 = 关）
   keep_backing: boolean;       // 和声保留：拆出和声不换声（audio_separator，默认关闭）
@@ -91,6 +92,7 @@ export const COVER_DEFAULTS: CoverConfig = {
   auto_align: false,
   f0_condition: true,
   cfg_rate: 0.5,
+  steps: 50,
   auto_f0_adjust: false,
   dereverb: 0,
   keep_backing: false,
@@ -166,6 +168,7 @@ export function normalizeCover(raw: any, base: CoverConfig = COVER_DEFAULTS): Co
     auto_align: normBool(r.auto_align, base.auto_align),
     f0_condition: normBool(r.f0_condition, base.f0_condition),
     cfg_rate: num(r.cfg_rate, 0, 1.5, base.cfg_rate),
+    steps: num(r.steps, 10, 80, base.steps, true),
     auto_f0_adjust: normBool(r.auto_f0_adjust, base.auto_f0_adjust),
     dereverb: num(r.dereverb, 0, 1, base.dereverb),
     keep_backing: normBool(r.keep_backing, base.keep_backing),

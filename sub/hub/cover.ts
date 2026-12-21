@@ -167,6 +167,7 @@ export type ResolvedCover = {
   autoAlign: boolean;
   f0Condition: boolean;
   cfgRate: number;
+  steps: number;
   autoF0Adjust: boolean;
   dereverb: number;
   keepBacking: boolean;
@@ -267,6 +268,7 @@ export function resolveCover(own: OwnConfig, parentCfg: any): ResolvedCover {
     autoAlign: c.auto_align,
     f0Condition: c.f0_condition,
     cfgRate: c.cfg_rate,
+    steps: c.steps,
     autoF0Adjust: c.auto_f0_adjust,
     dereverb: c.dereverb,
     keepBacking: c.keep_backing === true,
@@ -1164,6 +1166,7 @@ export class CoverService {
         autoAlign: s.autoAlign,
         f0Condition: s.f0Condition,
         cfgRate: s.cfgRate,
+        steps: s.steps,
         autoF0Adjust: s.autoF0Adjust,
         dereverb: s.dereverb,
         keepBacking: s.keepBacking,
@@ -1324,7 +1327,7 @@ export class CoverService {
         return `没有叫「${args?.voice}」的音色。可用：${avail.join("、")}`;
       }
       const pitch = clampInt(args?.pitch, -12, 12, 0);
-      const steps = clampInt(args?.steps, 10, 60, 50);
+      const steps = clampInt(args?.steps, 10, 80, s.steps || 50);
       const { start: clipStart, preview: clipSec } = clipParams(args);
       const { chorus, seconds: chorusSec } = chorusParams(args);
       const remixOnly = Boolean(args?.remix_only);

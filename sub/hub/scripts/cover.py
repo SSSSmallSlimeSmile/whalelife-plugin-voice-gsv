@@ -3,7 +3,7 @@
 
 用法：
     python cover.py --input 歌曲音频 --ref 参考音.wav --out 成品.wav
-                    [--steps 30] [--cfg-rate 0.7] [--pitch 0] [--work 工作目录]
+                    [--steps 50] [--cfg-rate 0.5] [--pitch 0] [--work 工作目录]
                     [--work-dir 临时目录] [--keep-work]
 
 每一步都会往 stdout 打一行 [stage] 进度（AstrBot 插件读它判断阶段）。
@@ -334,7 +334,7 @@ def main():
     ap.add_argument('--input', required=True)
     ap.add_argument('--ref', required=True)
     ap.add_argument('--out', required=True)
-    ap.add_argument('--steps', type=int, default=30)
+    ap.add_argument('--steps', type=int, default=50)
     ap.add_argument('--cfg-rate', type=float, default=0.7)
     ap.add_argument('--pitch', type=int, default=0)
     ap.add_argument('--vocal-offset-db', type=float, default=-2.0,

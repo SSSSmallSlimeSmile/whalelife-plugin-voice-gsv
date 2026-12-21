@@ -1137,7 +1137,7 @@ export function apply(ctx: Context): void {
         song: { type: "string", description: "歌名或文件名（可以只写一部分，比如「牵丝戏」「宙船」）" },
         voice: { type: "string", description: "音色名（见 cover_voices 的列表）：嗓子里的基础音色 furina、sandrone，或带情绪的音色 furina@慵懒、sandrone@生气（也能只写情绪名，唯一时自动配上）；也可以填 refs 目录里的 wav 文件名" },
         pitch: { type: "integer", description: "变调半音数，默认 0；男歌女唱可以试 +3~+5，女歌男唱 -3~-5" },
-        steps: { type: "integer", description: "扩散步数，默认 50；越大越细但越慢（10~60）" },
+        steps: { type: "integer", description: "扩散步数，默认 50；一般 60 够用，遇到发哑（如合成女声源嗓）可加到 80（10~80）" },
         preview_seconds: { type: "integer", description: "只唱一段试听：取多少秒（上限 600）；省略或 0 = 整首。先试听片段满意再唱整首" },
         start_seconds: { type: "integer", description: "试听片段的起点（秒），默认 0 = 从头" },
         chorus: { type: "boolean", description: "只唱高潮：自动找这首歌的副歌片段（最响、旋律反复出现的那段），不用给起点；用户说「唱高潮/唱副歌/来一段高潮」时用" },
