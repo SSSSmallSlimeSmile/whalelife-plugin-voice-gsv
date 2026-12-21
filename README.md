@@ -465,6 +465,8 @@ WebUI 默认**跟随 WhaleLife 宿主关闭**（训练页「关闭 WhaleLife 时
 
 ## 许可与来源
 
+本插件以 MIT 许可发布，见 [LICENSE](LICENSE)。
+
 本插件没有上游仓库，是从我们自己的环境里搬进 WhaleLife 的，GPT-SoVITS 服务、参考音和参数都出自本机。引擎部分是 [gsv.cpp](https://github.com/KakaruHayate/gsv.cpp)，许可见其仓库。
 
 | 文件 | 干什么 |
