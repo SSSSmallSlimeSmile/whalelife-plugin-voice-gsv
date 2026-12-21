@@ -15,7 +15,7 @@
  */
 import type { Context } from "../../../../core/context.ts";
 import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
-import { readFile } from "node:fs/promises";
+import { readdir, readFile, rm, stat } from "node:fs/promises";
 import { join, resolve, sep } from "node:path";
 import {
   COVER_DEFAULTS, HERE, OWN_DATA, PANEL_DEFAULTS, PARENT_CONFIG_FILE,
@@ -171,7 +171,7 @@ export function apply(ctx: Context): void {
   let job: Job | null = null;
   let switching = false;
   // 批量队列：页面可以一次填多首歌，按顺序一首一首唱（一次只能跑一首）。
-  // 每条记住状态和结果；唱完的进 coverDone（最近 20 条，落盘到 cover/job-history.json），失败/取消的可以重试。
+  // 每条记住状态和结果；唱完的进 coverDone（最近 HISTORY_MAX 条，落盘到 cover/job-history.json），失败/取消的可以重试。
   type QueueItem = {
     id: string;
     song: string;
@@ -185,8 +185,14 @@ export function apply(ctx: Context): void {
   };
   const coverQueue: QueueItem[] = [];
   let coverDone: QueueItem[] = [];
+  // 最近任务历史最多留这么多条（页面上「查看全部」看得到完整的这么多条）
+  const HISTORY_MAX = 100;
+  // 自动清理的上限：成品目录 out 留 40 个成品、不超过 600 MB；干声缓存 cache/dub 留 24 个目录
+  const OUT_KEEP_FILES = 40;
+  const OUT_KEEP_BYTES = 600 * 1024 * 1024;
+  const CACHE_KEEP_DIRS = 24;
   const publicQueue = () => coverQueue.map((x) => ({ id: x.id, song: x.song, status: x.status, addedAt: x.addedAt }));
-  const publicDone = () => coverDone.slice(0, 20).map((x) => ({
+  const publicDone = () => coverDone.slice(0, HISTORY_MAX).map((x) => ({
     id: x.id, song: x.song, status: x.status, message: x.message, voicePath: x.voicePath, startedAt: x.startedAt, finishedAt: x.finishedAt,
   }));
   const newQueueId = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
@@ -196,7 +202,7 @@ export function apply(ctx: Context): void {
   const DONE_FILE = join(OWN_DATA, "cover", "job-history.json");
   const saveDone = () => {
     try {
-      writeJsonAtomic(DONE_FILE, coverDone.slice(0, 20).map((x) => ({
+      writeJsonAtomic(DONE_FILE, coverDone.slice(0, HISTORY_MAX).map((x) => ({
         id: x.id, song: x.song, args: x.args, status: x.status, message: x.message, voicePath: x.voicePath,
         addedAt: x.addedAt, startedAt: x.startedAt, finishedAt: x.finishedAt,
       })));
@@ -206,8 +212,9 @@ export function apply(ctx: Context): void {
   };
   const pushDone = (item: QueueItem) => {
     coverDone.unshift({ ...item });
-    if (coverDone.length > 20) coverDone.length = 20;
+    if (coverDone.length > HISTORY_MAX) coverDone.length = HISTORY_MAX;
     saveDone();
+    void pruneCoverData();
   };
   const recordJob = (current: Job, args: any) => {
     pushDone({
@@ -217,11 +224,104 @@ export function apply(ctx: Context): void {
       addedAt: current.startedAt, startedAt: current.startedAt, finishedAt: current.finishedAt || Date.now(),
     });
   };
+  // ── 自动清理：成品 out 与干声缓存 cache 不无限涨 ──────────────
+  //   out：最多 40 个成品、合计不超过 600 MB；超出时从最旧的删。最近 30 分钟动过的、
+  //        最近任务历史里还挂着的（还能点播放）不删；崩溃残留的 *_work 目录超 1 天清掉。
+  //   cache/dub：最多留 24 个干声目录，超了删最旧的；10 分钟内的不动。
+  // 任务结束时自动跑一次（pushDone），插件启动时也跑一次。
+  let pruning = false;
+  async function pruneCoverData(): Promise<void> {
+    if (pruning) return;
+    pruning = true;
+    try {
+      const own = await readOwn(ctx);
+      const outDir = own.cover?.out_dir || join(OWN_DATA, "cover", "out");
+      const dubDir = join(OWN_DATA, "cover", "cache", "dub");
+      const now = Date.now();
+      const keep = new Set<string>();
+      for (const x of coverDone) if (x.voicePath) keep.add(resolve(x.voicePath));
+      if (job && job.voicePath) keep.add(resolve(job.voicePath));
+      const entries = await readdir(outDir, { withFileTypes: true }).catch(() => []);
+      const files: { p: string; m: number; size: number }[] = [];
+      for (const d of entries) {
+        const p = join(outDir, d.name);
+        try {
+          const st = await stat(p);
+          if (d.isDirectory()) {
+            if (/_work$/.test(d.name) && now - st.mtimeMs > 24 * 3600 * 1000) await rm(p, { recursive: true, force: true });
+            continue;
+          }
+          if (d.isFile()) files.push({ p, m: st.mtimeMs, size: st.size });
+        } catch { /* 刚好被删了就跳过 */ }
+      }
+      files.sort((a, b) => b.m - a.m);
+      let kept = 0, bytes = 0;
+      for (const f of files) {
+        const pinned = keep.has(resolve(f.p)) || now - f.m < 30 * 60 * 1000;
+        if (!pinned && (kept >= OUT_KEEP_FILES || bytes + f.size > OUT_KEEP_BYTES)) {
+          await rm(f.p, { force: true }).catch(() => undefined);
+          continue;
+        }
+        kept++;
+        bytes += f.size;
+      }
+      const subs = await readdir(dubDir, { withFileTypes: true }).catch(() => []);
+      const dirs: { p: string; m: number }[] = [];
+      for (const d of subs) {
+        if (!d.isDirectory()) continue;
+        const p = join(dubDir, d.name);
+        try { dirs.push({ p, m: (await stat(p)).mtimeMs }); } catch { /* ignore */ }
+      }
+      dirs.sort((a, b) => b.m - a.m);
+      let keptDirs = 0;
+      for (const d of dirs) {
+        if (keptDirs < CACHE_KEEP_DIRS || now - d.m < 10 * 60 * 1000) { keptDirs++; continue; }
+        await rm(d.p, { recursive: true, force: true }).catch(() => undefined);
+      }
+    } catch {
+      /* 清理失败不影响任务 */
+    } finally {
+      pruning = false;
+    }
+  }
+  // 成品 / 缓存的占用（页面显示用；5 秒内读一次就复用）
+  let spaceCache: { at: number; v: any } | null = null;
+  async function coverSpace(own: any): Promise<any> {
+    if (spaceCache && Date.now() - spaceCache.at < 5000) return spaceCache.v;
+    const sp: any = {
+      out_files: 0, out_mb: 0, cache_dirs: 0, cache_mb: 0,
+      keep_out_files: OUT_KEEP_FILES, keep_out_mb: Math.round(OUT_KEEP_BYTES / 1048576),
+      keep_cache_dirs: CACHE_KEEP_DIRS, history_max: HISTORY_MAX,
+    };
+    try {
+      const outDir = own?.cover?.out_dir || join(OWN_DATA, "cover", "out");
+      let ob = 0;
+      for (const d of await readdir(outDir, { withFileTypes: true }).catch(() => [])) {
+        if (!d.isFile()) continue;
+        try { ob += (await stat(join(outDir, d.name))).size; sp.out_files++; } catch { /* ignore */ }
+      }
+      sp.out_mb = Math.round(ob / 1048576 * 10) / 10;
+      const dubDir = join(OWN_DATA, "cover", "cache", "dub");
+      let cb = 0;
+      for (const d of await readdir(dubDir, { withFileTypes: true }).catch(() => [])) {
+        if (!d.isDirectory()) continue;
+        sp.cache_dirs++;
+        try {
+          for (const f of await readdir(join(dubDir, d.name), { withFileTypes: true })) {
+            if (f.isFile()) cb += (await stat(join(dubDir, d.name, f.name))).size;
+          }
+        } catch { /* ignore */ }
+      }
+      sp.cache_mb = Math.round(cb / 1048576 * 10) / 10;
+    } catch { /* ignore */ }
+    spaceCache = { at: Date.now(), v: sp };
+    return sp;
+  }
   try {
     if (existsSync(DONE_FILE)) {
       const arr = JSON.parse(readFileSync(DONE_FILE, "utf8"));
       if (Array.isArray(arr)) {
-        coverDone = arr.slice(0, 20).map((x: any) => ({
+        coverDone = arr.slice(0, HISTORY_MAX).map((x: any) => ({
           id: String(x.id || ""), song: String(x.song || ""),
           args: x.args && typeof x.args === "object" ? x.args : { song: String(x.song || "") },
           status: (x.status === "done" || x.status === "cancelled" || x.status === "error" ? x.status : "error") as QueueItem["status"],
@@ -233,15 +333,16 @@ export function apply(ctx: Context): void {
   } catch {
     coverDone = [];
   }
+  void pruneCoverData();
 
   // 任务进度 / 取消 / 中断恢复：翻唱任务（页面和工具两条路）都记在 job 里，并落盘到 cover/job.json，
   // 脚本 stdout 的「[阶段] 消息」用来更新当前阶段和百分比；插件重载后捡回来的 running 任务标成 interrupted。
   const JOB_FILE = join(OWN_DATA, "cover", "job.json");
   const STAGE_TEXT: Record<string, string> = {
-    cache: "命中缓存", vram: "腾显存", prep: "准备音频", separate: "分离人声与伴奏",
+    check: "检查人声歌词", cache: "命中缓存", vram: "腾显存", prep: "准备音频", separate: "分离人声与伴奏",
     convert: "换音色", mix: "混音", done: "完成", error: "出错",
   };
-  const STAGE_PCT: Record<string, number> = { prep: 5, separate: 18, convert: 45, mix: 82, done: 100 };
+  const STAGE_PCT: Record<string, number> = { check: 4, prep: 5, separate: 18, convert: 45, mix: 82, done: 100 };
   const detectStage = (line: string): string => {
     let hit = "";
     for (const m of line.matchAll(/\[([a-z_]+)\]\s+/g)) if (STAGE_TEXT[m[1]]) hit = m[1];
@@ -525,6 +626,7 @@ export function apply(ctx: Context): void {
       job: publicJob(),
       queue: publicQueue(),
       done: publicDone(),
+      space: await coverSpace(own),
       switching,
       parent_config: { exists: Boolean(parent), path: PARENT_CONFIG_FILE, error: parentError },
       paths: { own_data: OWN_DATA, parent_config: PARENT_CONFIG_FILE, scripts: join(HERE, "scripts"), views: join(HERE, "views") },

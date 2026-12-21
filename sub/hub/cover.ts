@@ -559,8 +559,38 @@ function asSong(fetched: { path: string; size?: number }, query: string): SongRo
 // ── 歌词检测 ────────────────────────────────────────────
 
 const lyricCache = new Map<string, boolean | null>();
+const LYRIC_CACHE_FILE = join(OWN_DATA, "cover", "lyric-cache.json");
+let lyricCacheLoaded = false;
 
-export async function checkHasLyrics(s: ResolvedCover, parentCfg: any, path: string): Promise<boolean | null> {
+/** 歌词检测结果存盘（path|mtime → 有没有人声），插件重载后不用每首歌再跑一遍 demucs + whisper。 */
+async function loadLyricCache(): Promise<void> {
+  if (lyricCacheLoaded) return;
+  lyricCacheLoaded = true;
+  try {
+    const raw = JSON.parse(await readFile(LYRIC_CACHE_FILE, "utf8"));
+    for (const [k, v] of Object.entries(raw || {})) {
+      if (v === true || v === false) lyricCache.set(k, v);
+    }
+  } catch {
+    /* 第一次还没有这个文件，或者坏了：当空缓存 */
+  }
+}
+
+async function saveLyricCache(): Promise<void> {
+  try {
+    await ensureOwnData();
+    await mkdir(dirname(LYRIC_CACHE_FILE), { recursive: true });
+    const obj: Record<string, boolean> = {};
+    for (const [k, v] of lyricCache) if (v === true || v === false) obj[k] = v;
+    await writeFile(LYRIC_CACHE_FILE, JSON.stringify(obj), "utf8");
+  } catch {
+    /* 缓存写失败不影响检测本身 */
+  }
+}
+
+export async function checkHasLyrics(
+  s: ResolvedCover, parentCfg: any, path: string, log?: (msg: string) => void,
+): Promise<boolean | null> {
   let key: string;
   try {
     const info = await stat(path);
@@ -568,26 +598,34 @@ export async function checkHasLyrics(s: ResolvedCover, parentCfg: any, path: str
   } catch {
     return null;
   }
+  await loadLyricCache();
   if (lyricCache.has(key)) return lyricCache.get(key) ?? null;
   let res: boolean | null = null;
   if (existsSync(s.lyricScript) && existsSync(s.asrPython)) {
-    const run = await runProcess(s.asrPython, ["-u", s.lyricScript, path, "--max-sec", "120"], {
+    const t0 = Date.now();
+    log?.(`[check] 检查《${basename(path)}》有没有人声歌词（demucs + whisper，约半分钟）…`);
+    const run = await runProcess(s.asrPython, ["-u", s.lyricScript, path, "--max-sec", "45"], {
       env: childEnv(s, parentCfg),
       timeoutMs: 240_000,
     });
+    let why = "";
     const lines = run.output.split(/\r?\n/).map((x) => x.trim()).reverse();
     for (const line of lines) {
       if (!line.startsWith("{")) continue;
       try {
         const j = JSON.parse(line);
         if (j.has_lyrics !== null && j.has_lyrics !== undefined) res = Boolean(j.has_lyrics);
+        if (j.reason) why = String(j.reason);
+        if (j.error) why = String(j.error);
       } catch {
         /* 不是 JSON 行 */
       }
       break;
     }
+    log?.(`[check] 《${basename(path)}》人声歌词检测：${res === null ? "没跑成（按有人声继续）" : res ? "有人声" : "没检出歌词"}${why ? `（${why}）` : ""}，用时 ${((Date.now() - t0) / 1000).toFixed(0)} 秒`);
   }
   lyricCache.set(key, res);
+  if (res !== null) void saveLyricCache();
   return res;
 }
 
@@ -1172,7 +1210,7 @@ export class CoverService {
     const { song, cands } = findSong(songQ, rows);
     const okLocal = async (c: SongRow): Promise<boolean> => {
       if (isInstrumental(c.stem)) return false;
-      return (await checkHasLyrics(s, parent, c.path)) !== false;
+      return (await checkHasLyrics(s, parent, c.path, (m) => this.log(m))) !== false;
     };
     if (song && await okLocal(song)) return { song, err: "" };
     if (song) {
