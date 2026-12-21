@@ -169,6 +169,7 @@ export type ResolvedCover = {
   autoF0Adjust: boolean;
   dereverb: number;
   keepBacking: boolean;
+  preprocess: boolean;
   autoDownload: boolean;
   downloadSource: string;
   ffmpeg: string;
@@ -266,6 +267,7 @@ export function resolveCover(own: OwnConfig, parentCfg: any): ResolvedCover {
     autoF0Adjust: c.auto_f0_adjust,
     dereverb: c.dereverb,
     keepBacking: c.keep_backing === true,
+    preprocess: c.preprocess === true,
     autoDownload: c.auto_download !== false,
     downloadSource: ["auto", "bili", "gd"].includes(String(c.download_source || "").toLowerCase()) ? String(c.download_source).toLowerCase() : "auto",
     ffmpeg: c.ffmpeg || process.env.WHALELIFE_FFMPEG || "ffmpeg",
@@ -1160,6 +1162,7 @@ export class CoverService {
         autoF0Adjust: s.autoF0Adjust,
         dereverb: s.dereverb,
         keepBacking: s.keepBacking,
+        preprocess: s.preprocess,
         audioSeparatorOk: audioSeparatorAvailable(s.python),
       },
       gsvUrl: s.gsvUrl,
@@ -1340,6 +1343,7 @@ export class CoverService {
         ...(chorus ? ["--chorus", "--chorus-seconds", String(chorusSec)] : clipSec || clipStart ? ["--start", String(clipStart), "--duration", String(clipSec)] : []),
         ...(remixOnly ? ["--remix-only"] : []),
         ...(s.keepBacking ? ["--keep-backing"] : []),
+        ...(s.preprocess ? ["--preprocess"] : []),
       ], {
         env: childEnv(s, parent),
         timeoutMs: s.waitMs,

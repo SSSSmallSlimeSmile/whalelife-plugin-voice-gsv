@@ -269,6 +269,7 @@ audio{width:100%;margin-top:8px}
         <div class="opts">
           <label class="optcard"><input type="checkbox" id="cv-remix"><div><b>只重混音</b><small>复用上次唱好的干声和伴奏，不重新分离 / 换声 / 合成；改了混音参数（人声相对伴奏的响度）后想快速重出成品时勾。</small></div></label>
           <label class="optcard"><input type="checkbox" id="cv-keepbacking" disabled><div><b>和声保留</b><small>把和声从人声里拆出来原样保留（不换声），和声不会被染成同一把嗓子；需要 audio_separator，额外耗时十几秒到几十秒、内存占用更高。</small></div></label>
+          <label class="optcard"><input type="checkbox" id="cv-preprocess"><div><b>干声预处理</b><small>换声前把干声洗干净：去和声（和声丢掉不进换声，需要 audio_separator）→ 去混响（上面没填强度时用 0.5）→ 降噪 0.6。额外耗时十几到几十秒、内存占用更高。</small></div></label>
         </div>
         <p class="hub-hint" id="cv-kb-info"></p>
         <div class="row">
@@ -592,6 +593,7 @@ audio{width:100%;margin-top:8px}
       setc("cv-f0", cp.f0Condition);
       setc("cv-autof0", cp.autoF0Adjust);
       setc("cv-autoalign", cp.autoAlign);
+      setc("cv-preprocess", cp.preprocess);
       var kbEl = $("cv-keepbacking");
       var kbOk = !!cp.audioSeparatorOk;
       if (kbEl) { kbEl.disabled = !kbOk; kbEl.checked = kbOk && !!cp.keepBacking; }
@@ -965,7 +967,8 @@ audio{width:100%;margin-top:8px}
         f0_condition: $("cv-f0").checked,
         auto_f0_adjust: $("cv-autof0").checked,
         auto_align: $("cv-autoalign").checked,
-        keep_backing: !!($("cv-keepbacking") && $("cv-keepbacking").checked && !$("cv-keepbacking").disabled)
+        keep_backing: !!($("cv-keepbacking") && $("cv-keepbacking").checked && !$("cv-keepbacking").disabled),
+        preprocess: !!($("cv-preprocess") && $("cv-preprocess").checked)
       } };
       var j = await post("/api/cover/config", body);
       coverCfgDirty = false;
@@ -1258,7 +1261,7 @@ audio{width:100%;margin-top:8px}
   $("ref-player").addEventListener("error", function () { notice("这个参考音放不了：可能不在嗓子允许的 refs 目录里，或不是有效的 wav。", "warn"); });
   $("btn-cv-sing").addEventListener("click", startSing);
   if ($("btn-cv-savecfg")) $("btn-cv-savecfg").addEventListener("click", saveCoverCfg);
-  ["cv-vocal-offset", "cv-normalize", "cv-dereverb", "cv-f0", "cv-autof0", "cv-autoalign", "cv-keepbacking"].forEach(function (id) {
+  ["cv-vocal-offset", "cv-normalize", "cv-dereverb", "cv-f0", "cv-autof0", "cv-autoalign", "cv-keepbacking", "cv-preprocess"].forEach(function (id) {
     var el = $(id);
     if (!el) return;
     var onEdit = function () { coverCfgDirty = true; };

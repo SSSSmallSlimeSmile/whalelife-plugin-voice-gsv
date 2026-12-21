@@ -214,6 +214,27 @@ def dereverb(src, dst, strength=0.5):
         return src
 
 
+def denoise(src, dst, strength=0.6):
+    """轻量降噪：每频点取时间上的第 10 百分位当噪声底，按 strength 谱减（最多压到 0.2）。失败就原样返回 src。"""
+    try:
+        import numpy as np
+        import librosa
+        import soundfile as sf
+        x, sr = sf.read(src, always_2d=True)
+        outs = []
+        for c in range(x.shape[1]):
+            S = librosa.stft(x[:, c].astype('float32'), n_fft=2048, hop_length=512)
+            mag = np.abs(S)
+            noise = np.percentile(mag, 10, axis=1, keepdims=True)
+            gain = np.maximum(1.0 - float(strength) * noise / (mag + 1e-8), 0.2)
+            outs.append(librosa.istft(S * gain, hop_length=512, length=len(x[:, c])))
+        sf.write(dst, np.stack(outs, axis=1).astype('float32'), sr, subtype='PCM_16')
+        return dst
+    except Exception as e:
+        log('prep', '降噪失败，跳过：%s' % e)
+        return src
+
+
 def estimate_lag_ms(orig_path, conv_path, max_ms=400):
     """换声后的人声相对原唱人声有没有时间偏移（毫秒，正 = 换声的比原唱晚）。幅度包络互相关，10ms 一帧。"""
     try:
@@ -321,6 +342,7 @@ def main():
     ap.add_argument('--normalize-lufs', type=float, default=0.0, help='成品响度归一到这么多 LUFS（如 -14；0 = 不归一）')
     ap.add_argument('--auto-align', action='store_true', help='换声后对照原唱人声自动做时间偏移微调')
     ap.add_argument('--keep-backing', action='store_true', help='和声保留：把和声从人声里拆出来单独保留（不换声）再并回伴奏；需要 audio_separator')
+    ap.add_argument('--preprocess', action='store_true', help='干声预处理：换声前依次去和声（丢弃和声，只留主唱）、去混响（未指定强度时用 0.5）、降噪')
     ap.add_argument('--chorus', action='store_true', help='只唱高潮：自动找副歌片段（响度较满 + 旋律重复），自动算起点和时长')
     ap.add_argument('--chorus-seconds', type=float, default=30.0, help='高潮片段取多少秒（默认 30）')
     args = ap.parse_args()
@@ -371,7 +393,7 @@ def main():
                      start=round(args.start, 3), dur=round(args.duration, 3),
                      steps=args.steps, cfg=args.cfg_rate, pitch=args.pitch, sep=args.sep_model,
                      f0=bool(args.f0_condition), af0=bool(args.auto_f0_adjust),
-                     dr=round(float(args.dereverb), 3), kb=bool(args.keep_backing))
+                     dr=round(float(args.dereverb), 3), kb=bool(args.keep_backing), pp=bool(args.preprocess))
     cdir = os.path.join(COVER_CACHE, 'dub', ckey)
     c_vc = os.path.join(cdir, 'vc.wav')
     c_acc = os.path.join(cdir, 'acc.wav')
@@ -430,15 +452,25 @@ def main():
         log('separate', '分离完成，用时 %.1f 秒' % (time.time() - t1))
 
         backing = None
-        if args.keep_backing:
+        if args.keep_backing or args.preprocess:
             lead, bk = split_backing(voc, work)
             if lead:
                 voc = lead
-                backing = bk
+                if args.keep_backing:
+                    backing = bk
+                elif args.preprocess:
+                    log('separate', '干声预处理：和声已去掉，只用主唱轨换声')
 
-        if args.dereverb and float(args.dereverb) > 0:
-            log('convert', '换声前去混响（强度 %.2f）…' % float(args.dereverb))
-            voc = dereverb(voc, os.path.join(work, 'voc_dereverb.wav'), float(args.dereverb))
+        dr = float(args.dereverb)
+        if args.preprocess and dr <= 0:
+            dr = 0.5
+        if dr > 0:
+            log('convert', '换声前去混响（强度 %.2f）…' % dr)
+            voc = dereverb(voc, os.path.join(work, 'voc_dereverb.wav'), dr)
+
+        if args.preprocess:
+            log('convert', '干声预处理：降噪（强度 0.60）…')
+            voc = denoise(voc, os.path.join(work, 'voc_denoise.wav'), 0.6)
 
         acc_db = mean_volume_db(acc)
         if acc_db is not None and acc_db < -50.0:

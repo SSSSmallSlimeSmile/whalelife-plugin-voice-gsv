@@ -43,6 +43,7 @@ export type CoverConfig = {
   auto_f0_adjust: boolean;     // 自动微调音高（默认关）
   dereverb: number;            // 换声前去混响强度 0~1（0 = 关）
   keep_backing: boolean;       // 和声保留：拆出和声不换声（audio_separator，默认关闭）
+  preprocess: boolean;         // 干声预处理：去和声→去混响→降噪（默认关闭）
   keep_out_files: number;      // 自动清理：成品目录 out 最多留几个文件
   keep_out_mb: number;         // 自动清理：成品目录合计上限（MB）
   keep_cache_dirs: number;     // 自动清理：干声缓存 cache/dub 最多留几个目录
@@ -90,6 +91,7 @@ export const COVER_DEFAULTS: CoverConfig = {
   auto_f0_adjust: false,
   dereverb: 0,
   keep_backing: false,
+  preprocess: false,
   keep_out_files: 40,
   keep_out_mb: 600,
   keep_cache_dirs: 24,
@@ -162,6 +164,7 @@ export function normalizeCover(raw: any, base: CoverConfig = COVER_DEFAULTS): Co
     auto_f0_adjust: normBool(r.auto_f0_adjust, base.auto_f0_adjust),
     dereverb: num(r.dereverb, 0, 1, base.dereverb),
     keep_backing: normBool(r.keep_backing, base.keep_backing),
+    preprocess: normBool(r.preprocess, base.preprocess),
     keep_out_files: num(r.keep_out_files, 5, 500, base.keep_out_files, true),
     keep_out_mb: num(r.keep_out_mb, 50, 5000, base.keep_out_mb, true),
     keep_cache_dirs: num(r.keep_cache_dirs, 2, 500, base.keep_cache_dirs, true),
