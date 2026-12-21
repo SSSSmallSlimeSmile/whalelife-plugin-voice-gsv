@@ -348,7 +348,10 @@ def fetch_reference_lyrics(query, lang_code="", asr_text=""):
                 log("adapt", "参考歌词跳过《%s》（%s）书写体系与识别语言 %s 不符" % (name, artist or "未知歌手", lang_code))
                 continue
             rec, prec = _ref_similarity(ref_text, asr_text)
-            if asr_text and (rec < 0.15 or prec < 0.08):
+            # 片段试听时 ASR 只有一句两句，整首原词的 precision 天然很低（recall 仍高），
+            # 所以短文本（二元组 < 30 个）只看召回，长文本仍要求 precision 兜底。
+            _asr_bg = len(_lyric_bigrams(asr_text))
+            if asr_text and (_asr_bg < 30 and rec < 0.4 or _asr_bg >= 30 and (rec < 0.15 or prec < 0.08)):
                 log("adapt", "参考歌词跳过《%s》（%s）与识别文本相似度太低 recall=%.2f precision=%.2f" % (name, artist or "未知歌手", rec, prec))
                 continue
             score = rec + prec
@@ -357,6 +360,64 @@ def fetch_reference_lyrics(query, lang_code="", asr_text=""):
         return best[1] if best else None
     except Exception:
         return None
+
+
+def align_ref_lines_to_units(units, ref_text):
+    """把联网找到的原歌词对齐到各单元：整行 + 行内按空格切出的短句都当候选，
+    每个单元挑二元组最像的一句（rec 优先、precision 兜底）；被别句用过的候选扣一点分，
+    副歌重复句仍能复用。相似度不够的单元不返回，沿用 ASR 识别文本。返回 {unit_i: ref_line}。"""
+    lines = [ln.strip() for ln in str(ref_text or "").splitlines() if ln.strip()]
+    cands = []
+    seen = set()
+    for ln in lines:
+        for x in [ln] + [q.strip() for q in re.split(r"\s+", ln) if q.strip()]:
+            k = _lyric_bigrams(x)
+            if len(k) < 2 or x in seen:
+                continue
+            seen.add(x)
+            cands.append((x, k))
+    out = {}
+    if not cands:
+        return out
+    used = {}
+    for it in units:
+        a = _lyric_bigrams(it.get("orig", ""))
+        if not a:
+            continue
+        best = None
+        for x, b in cands:
+            inter = len(a & b)
+            rec = inter / len(a)
+            prec = inter / len(b)
+            if rec < 0.25 or prec < 0.15:
+                continue
+            score = rec * 0.7 + prec * 0.3 - (0.05 * used.get(x, 0))
+            if best is None or score > best[0]:
+                best = (score, x)
+        if best:
+            used[best[1]] = used.get(best[1], 0) + 1
+            out[int(it["i"])] = best[1]
+    return out
+    for it in units:
+        a = _lyric_bigrams(it.get("orig", ""))
+        if not a:
+            continue
+        best = None
+        for ln in lines:
+            b = _lyric_bigrams(ln)
+            if not b:
+                continue
+            inter = len(a & b)
+            rec = inter / len(a)
+            prec = inter / len(b)
+            if rec < 0.25 or prec < 0.15:
+                continue
+            score = rec * 0.7 + prec * 0.3
+            if best is None or score > best[0]:
+                best = (score, ln)
+        if best:
+            out[int(it["i"])] = best[1]
+    return out
 
 
 # ---------------------------------------------------------------- GSV 逐句 TTS（带缓存与防串词校验）
@@ -2302,6 +2363,27 @@ def main():
             units_per_item, plans = build_units(asr, notes)
             log("notes", "整理出 %d 个译文单元 / %d 个原唱句" % (len(units_per_item), len(plans)))
 
+            # 4.5) 联网核对原歌词（中文歌也找）：拿原词纠正识别听写，找不到退回 ASR
+            title_query = args.title or os.path.splitext(os.path.basename(inp))[0]
+            asr_text = " ".join(it["orig"] for it in units_per_item)
+            ref = None
+            if not args.text and asr_text.strip():
+                log("adapt", "联网核对原歌词（网易云）…")
+                ref = fetch_reference_lyrics(title_query, lang_code, asr_text)
+                if ref:
+                    log("adapt", "找到参考歌词：《%s》 %s（%d 行）" % (ref["title"], ref["artist"], len(ref["text"].splitlines())))
+                    mapped = align_ref_lines_to_units(units_per_item, ref["text"])
+                    n_changed = 0
+                    for it in units_per_item:
+                        r = mapped.get(int(it["i"]))
+                        if r and r != it["orig"]:
+                            it.setdefault("asr", it["orig"])
+                            it["orig"] = r
+                            n_changed += 1
+                    log("adapt", "参考歌词对齐到 %d/%d 句（改动 %d 句）" % (len(mapped), len(units_per_item), n_changed))
+                else:
+                    log("adapt", "没找到可信的参考歌词，沿用识别结果")
+
             # 5) 填词（大模型）：翻译成可唱中文 / 中文原词润色
             zh_by_item = {}
             if args.text:
@@ -2320,16 +2402,6 @@ def main():
                 if not args.no_free:
                     un = free_ollama()
                     log("vram", "先让 Ollama 卸下模型：" + (", ".join(un) if un else "（无模型常驻）"))
-                title_query = args.title or os.path.splitext(os.path.basename(inp))[0]
-                ref = None
-                if not lang_code.startswith("zh"):
-                    log("adapt", "联网核对原歌词（网易云）…")
-                    asr_text = " ".join(it["orig"] for it in units_per_item)
-                    ref = fetch_reference_lyrics(title_query, lang_code, asr_text)
-                    if ref:
-                        log("adapt", "找到参考歌词：《%s》 %s（%d 行）" % (ref["title"], ref["artist"], len(ref["text"].splitlines())))
-                    else:
-                        log("adapt", "没找到可信的参考歌词，直接用识别结果翻译")
                 meta = {"title": (ref or {}).get("title") or title_query, "artist": (ref or {}).get("artist") or "",
                         "ref_text": (ref or {}).get("text") or ""}
                 model = pick_llm_model(args.llm_model or None)
