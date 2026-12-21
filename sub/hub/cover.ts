@@ -300,6 +300,7 @@ export function childEnv(s: ResolvedCover, parentCfg: any, extra: Record<string,
     WHALELIFE_GSV_URL: s.gsvUrl,
     WHALELIFE_GSV_BUSY_FILE: BUSY_FILE,
     WHALELIFE_ZH_CACHE: join(OWN_DATA, "zh_cache"),
+    WHALELIFE_COVER_CACHE: join(OWN_DATA, "cover", "cache"),
     WHALELIFE_PINYIN_MAP: s.pinyinMap,
     WHALELIFE_WHISPER_ROOT: s.whisperRoot,
     ...(s.asrSite ? { WHALELIFE_ASR_SITE: s.asrSite } : {}),
@@ -1101,9 +1102,10 @@ export class CoverService {
       const pitch = clampInt(args?.pitch, -12, 12, 0);
       const steps = clampInt(args?.steps, 10, 60, 30);
       const { start: clipStart, preview: clipSec } = clipParams(args);
+      const remixOnly = Boolean(args?.remix_only);
       const voiceStem = basename(refName, extname(refName));
       const safeSong = song.stem.replace(/[^\w\u4e00-\u9fff.-]+/g, "_").slice(0, 60);
-      const outPath = join(s.outDir, `${safeSong}_${voiceStem}${clipSec ? "_片段" : ""}.wav`);
+      const outPath = join(s.outDir, `${safeSong}_${voiceStem}${clipSec ? "_片段" : ""}${remixOnly ? "_重混" : ""}.wav`);
       this.log(`[voice-hub] 开始翻唱 ${song.path} -> ${outPath} (${refName})`);
       const started = Date.now();
       const run = await runProcess(s.python, [
@@ -1115,6 +1117,7 @@ export class CoverService {
         "--pitch", String(pitch),
         "--vocal-offset-db", String(s.vocalOffsetDb),
         ...(clipSec || clipStart ? ["--start", String(clipStart), "--duration", String(clipSec)] : []),
+        ...(remixOnly ? ["--remix-only"] : []),
       ], {
         env: childEnv(s, parent),
         timeoutMs: s.waitMs,
@@ -1164,8 +1167,9 @@ export class CoverService {
       const polish = args?.polish === undefined || args?.polish === null ? true : Boolean(args.polish);
       const lyricsArg = String(args?.lyrics ?? "").trim();
       const { start: clipStart, preview: clipSec } = clipParams(args);
+      const remixOnly = Boolean(args?.remix_only);
       const safeSong = song.stem.replace(/[^\w\u4e00-\u9fff.-]+/g, "_").slice(0, 60);
-      const outPath = join(s.outDir, `${safeSong}_中文翻唱_${voiceId}${clipSec ? "_片段" : ""}.wav`);
+      const outPath = join(s.outDir, `${safeSong}_中文翻唱_${voiceId}${clipSec ? "_片段" : ""}${remixOnly ? "_重混" : ""}.wav`);
       const draftOnly = Boolean(args?.preview_lyrics);
       const draftPath = join(s.outDir, "drafts", `${safeSong}_${voiceId}${clipSec ? `_${clipStart}_${clipSec}` : ""}_draft.json`);
 
@@ -1192,6 +1196,7 @@ export class CoverService {
       if (lyricsArg) cmd.push("--text", lyricsArg);
       else if (!polish) cmd.push("--no-polish");
       if (clipSec || clipStart) cmd.push("--start", String(clipStart), "--duration", String(clipSec));
+      if (remixOnly) cmd.push("--remix-only");
       this.log(`[voice-hub] 开始中文翻唱 ${song.path} -> ${outPath} (${voiceLabel}, polish=${polish})`);
       const started = Date.now();
       const run = await runProcess(s.python, cmd, {

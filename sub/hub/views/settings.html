@@ -209,6 +209,7 @@ audio{width:100%;margin-top:8px}
           </div>
           <p class="hint" id="cv-llm-follow-hint"></p>
         </div>
+        <label class="check"><input type="checkbox" id="cv-remix"><span>只重混音 <em>复用上次唱好的干声和伴奏，不重新分离/换声/合成；改了混音参数（人声相对伴奏的响度）后想快速重出成品时勾</em></span></label>
         <div class="row">
           <button class="btn primary" id="btn-cv-sing" type="button">开始翻唱</button>
           <button class="btn" id="btn-cv-download" type="button">只下载歌曲</button>
@@ -599,6 +600,7 @@ audio{width:100%;margin-top:8px}
     if (!song) { notice("先填歌名。", "warn"); return; }
     var mode = $("cv-mode").value;
     var body = { song: song, mode: mode, voice: $("cv-voice").value, pitch: Number($("cv-pitch").value) || 0 };
+    if ($("cv-remix").checked) body.remix_only = true;
     var _pv = Number($("cv-preview").value) || 0;
     if (_pv > 0) { body.preview_seconds = _pv; body.start_seconds = Number($("cv-start").value) || 0; }
     if (mode === "zh") {

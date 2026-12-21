@@ -9,6 +9,7 @@
 每一步都会往 stdout 打一行 [stage] 进度（AstrBot 插件读它判断阶段）。
 """
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -61,6 +62,22 @@ FFMPEG = os.environ.get('WHALELIFE_FFMPEG') or 'ffmpeg'
 OLLAMA = (os.environ.get('WHALELIFE_SING_OLLAMA') or 'http://127.0.0.1:11434').rstrip('/')
 AUDIO_EXTS = {'.mp3', '.wav', '.flac', '.m4a', '.ogg', '.aac', '.wma', '.opus', '.ape'}
 ACC_KEYS = ('伴奏', 'instrumental', 'off vocal', 'offvocal', 'off-vocal', 'karaoke')
+
+COVER_CACHE = os.environ.get('WHALELIFE_COVER_CACHE') or os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'data', 'cover', 'cache')
+
+
+def file_sig(path):
+    try:
+        st = os.stat(path)
+        return [os.path.normcase(os.path.abspath(path)), st.st_size, int(st.st_mtime)]
+    except OSError:
+        return [os.path.normcase(os.path.abspath(path)), 0, 0]
+
+
+def reuse_key(**parts):
+    payload = json.dumps(parts, ensure_ascii=False, sort_keys=True)
+    return hashlib.sha1(payload.encode('utf-8')).hexdigest()[:16]
+
 
 
 def log(stage, msg):
@@ -184,6 +201,7 @@ def main():
     ap.add_argument('--duration', type=float, default=0.0, help='只取这么多秒（秒），0 = 整首')
     ap.add_argument('--sep-model', default='htdemucs')
     ap.add_argument('--no-free', action='store_true')
+    ap.add_argument('--remix-only', action='store_true', help='只重混音：不分离、不换声，用上次缓存的干声和伴奏重新混（只改混音参数时用）')
     args = ap.parse_args()
 
     t0 = time.time()
@@ -198,82 +216,121 @@ def main():
     work = os.path.abspath(args.work_dir) if args.work_dir else os.path.splitext(out)[0] + '_work'
     os.makedirs(work, exist_ok=True)
 
-    if not args.no_free:
-        names = free_ollama()
-        log('vram', '已让 Ollama 卸下显存：' + (', '.join(names) if names else '（无模型常驻）'))
-
-    # 1. 规整成 44.1k 立体声 wav
-    src_wav = os.path.join(work, 'source.wav')
-    if args.start > 0 or args.duration > 0:
-        log('prep', '转码并截取片段：从 %.1f 秒起，取 %.1f 秒' % (args.start, args.duration))
-        to_wav(inp, src_wav, 2, args.start, args.duration)
-    elif os.path.normcase(os.path.abspath(inp)) != os.path.normcase(os.path.abspath(src_wav)):
-        log('prep', '转码为 44.1kHz 立体声 WAV…')
-        to_wav(inp, src_wav, 2)
+    # 干声缓存：同一首歌 + 同一参考音 + 同样的换声参数 → 复用上次换好的干声和伴奏，跳过分离与换声（改混音参数直接重混）
+    ckey = reuse_key(kind='cover', inp=file_sig(inp), ref=file_sig(ref),
+                     start=round(args.start, 3), dur=round(args.duration, 3),
+                     steps=args.steps, cfg=args.cfg_rate, pitch=args.pitch, sep=args.sep_model)
+    cdir = os.path.join(COVER_CACHE, 'dub', ckey)
+    c_vc = os.path.join(cdir, 'vc.wav')
+    c_acc = os.path.join(cdir, 'acc.wav')
+    cached = os.path.isfile(c_vc) and os.path.isfile(c_acc)
+    if args.remix_only and not cached:
+        raise SystemExit('没有可复用的干声缓存（同一首歌、音色、移调、步数、片段要先完整唱过一次）；先去掉 remix_only 跑一次')
+    voc = None
+    vc_wav = None
+    acc = None
+    no_acc = False
+    dur = 0.0
+    if cached:
+        log('cache', '命中干声缓存：复用上次换好的干声和伴奏（跳过转码、分离、换声）')
+        vc_wav = c_vc
+        acc = c_acc
+        dur = duration_of(c_acc)
+        try:
+            no_acc = bool(json.load(open(os.path.join(cdir, 'meta.json'), encoding='utf-8')).get('no_acc'))
+        except Exception:
+            no_acc = False
     else:
-        log('prep', '输入就是工作目录里的 source.wav，跳过转码')
-    dur = duration_of(src_wav)
-    log('prep', '音频时长 %.1f 秒' % dur)
+        if not args.no_free:
+            names = free_ollama()
+            log('vram', '已让 Ollama 卸下显存：' + (', '.join(names) if names else '（无模型常驻）'))
 
-    # 2. demucs 分离
-    sep_dir = os.path.join(work, 'sep')
-    log('separate', 'demucs 分离人声与伴奏（模型 %s）…' % args.sep_model)
-    t1 = time.time()
-    sep_env = dict(os.environ)
-    sep_env.update({'HF_HUB_OFFLINE': '1', 'TRANSFORMERS_OFFLINE': '1', 'PYTHONIOENCODING': 'utf-8'})
-    code, so, se = run([SEEDVC_PY, '-m', 'demucs', '-n', args.sep_model, '--two-stems', 'vocals',
-                        '-o', sep_dir, src_wav], cwd=SEEDVC_ROOT, timeout=3600, env=sep_env)
-    if code != 0:
-        raise RuntimeError('demucs 分离失败：' + (se or so)[-500:])
-    stem = os.path.splitext(os.path.basename(src_wav))[0]
-    voc = os.path.join(sep_dir, args.sep_model, stem, 'vocals.wav')
-    acc = os.path.join(sep_dir, args.sep_model, stem, 'no_vocals.wav')
-    if not (os.path.isfile(voc) and os.path.isfile(acc)):
-        raise RuntimeError('demucs 没有产出 vocals.wav / no_vocals.wav')
-    log('separate', '分离完成，用时 %.1f 秒' % (time.time() - t1))
-
-    acc_db = mean_volume_db(acc)
-    if acc_db is not None and acc_db < -50.0:
-        alt = find_accompaniment(inp)
-        if alt:
-            log('separate', '原曲里没检出伴奏，改用同目录的伴奏文件：%s' % os.path.basename(alt))
-            to_wav(alt, acc, 2, args.start, args.duration)
+        # 1. 规整成 44.1k 立体声 wav
+        src_wav = os.path.join(work, 'source.wav')
+        if args.start > 0 or args.duration > 0:
+            log('prep', '转码并截取片段：从 %.1f 秒起，取 %.1f 秒' % (args.start, args.duration))
+            to_wav(inp, src_wav, 2, args.start, args.duration)
+        elif os.path.normcase(os.path.abspath(inp)) != os.path.normcase(os.path.abspath(src_wav)):
+            log('prep', '转码为 44.1kHz 立体声 WAV…')
+            to_wav(inp, src_wav, 2)
         else:
-            log('separate', '注意：这首歌是清唱素材，没检测到伴奏（伴奏轨 mean_volume %.1f dB），成品只会有人声。' % acc_db)
-            print('NO_ACCOMPANIMENT', flush=True)
-    acc_db = mean_volume_db(acc)
+            log('prep', '输入就是工作目录里的 source.wav，跳过转码')
+        dur = duration_of(src_wav)
+        log('prep', '音频时长 %.1f 秒' % dur)
 
-    # 3. Seed-VC 换音色
-    vc_dir = os.path.join(work, 'vc')
-    os.makedirs(vc_dir, exist_ok=True)
-    log('convert', 'Seed-VC 换音色（steps=%d, cfg=%.2f, pitch=%d）…' % (args.steps, args.cfg_rate, args.pitch))
-    t2 = time.time()
-    env = dict(os.environ)
-    env.update({'HF_HUB_OFFLINE': '1', 'TRANSFORMERS_OFFLINE': '1',
-                'PYTHONIOENCODING': 'utf-8', 'PYTHONUTF8': '1'})
-    code, so, se = run([SEEDVC_PY, SEEDVC_RUNNER,
-                        '--source', voc, '--target', ref, '--output', vc_dir,
-                        '--diffusion-steps', str(args.steps),
-                        '--length-adjust', '1.0',
-                        '--inference-cfg-rate', str(args.cfg_rate),
-                        '--f0-condition', 'True', '--auto-f0-adjust', 'False',
-                        '--semi-tone-shift', str(args.pitch), '--fp16', 'True'],
-                       cwd=SEEDVC_ROOT, timeout=3600, env=env)
-    if code != 0:
-        raise RuntimeError('Seed-VC 失败（退出码 %d）：%s' % (code, (se or so)[-600:]))
-    m = re.search(r'^Saved:\s*(.+\.wav)\s*$', so, re.M)
-    if not m:
-        raise RuntimeError('Seed-VC 没返回输出路径：' + so[-300:])
-    vc_wav = m.group(1).strip()
-    if not os.path.isfile(vc_wav):
-        raise RuntimeError('Seed-VC 输出文件不存在：' + vc_wav)
-    log('convert', '换音色完成，用时 %.1f 秒' % (time.time() - t2))
+        # 2. demucs 分离
+        sep_dir = os.path.join(work, 'sep')
+        log('separate', 'demucs 分离人声与伴奏（模型 %s）…' % args.sep_model)
+        t1 = time.time()
+        sep_env = dict(os.environ)
+        sep_env.update({'HF_HUB_OFFLINE': '1', 'TRANSFORMERS_OFFLINE': '1', 'PYTHONIOENCODING': 'utf-8'})
+        code, so, se = run([SEEDVC_PY, '-m', 'demucs', '-n', args.sep_model, '--two-stems', 'vocals',
+                            '-o', sep_dir, src_wav], cwd=SEEDVC_ROOT, timeout=3600, env=sep_env)
+        if code != 0:
+            raise RuntimeError('demucs 分离失败：' + (se or so)[-500:])
+        stem = os.path.splitext(os.path.basename(src_wav))[0]
+        voc = os.path.join(sep_dir, args.sep_model, stem, 'vocals.wav')
+        acc = os.path.join(sep_dir, args.sep_model, stem, 'no_vocals.wav')
+        if not (os.path.isfile(voc) and os.path.isfile(acc)):
+            raise RuntimeError('demucs 没有产出 vocals.wav / no_vocals.wav')
+        log('separate', '分离完成，用时 %.1f 秒' % (time.time() - t1))
+
+        acc_db = mean_volume_db(acc)
+        if acc_db is not None and acc_db < -50.0:
+            alt = find_accompaniment(inp)
+            if alt:
+                log('separate', '原曲里没检出伴奏，改用同目录的伴奏文件：%s' % os.path.basename(alt))
+                to_wav(alt, acc, 2, args.start, args.duration)
+            else:
+                no_acc = True
+                log('separate', '注意：这首歌是清唱素材，没检测到伴奏（伴奏轨 mean_volume %.1f dB），成品只会有人声。' % acc_db)
+        acc_db = mean_volume_db(acc)
+
+        # 3. Seed-VC 换音色
+        vc_dir = os.path.join(work, 'vc')
+        os.makedirs(vc_dir, exist_ok=True)
+        log('convert', 'Seed-VC 换音色（steps=%d, cfg=%.2f, pitch=%d）…' % (args.steps, args.cfg_rate, args.pitch))
+        t2 = time.time()
+        env = dict(os.environ)
+        env.update({'HF_HUB_OFFLINE': '1', 'TRANSFORMERS_OFFLINE': '1',
+                    'PYTHONIOENCODING': 'utf-8', 'PYTHONUTF8': '1'})
+        code, so, se = run([SEEDVC_PY, SEEDVC_RUNNER,
+                            '--source', voc, '--target', ref, '--output', vc_dir,
+                            '--diffusion-steps', str(args.steps),
+                            '--length-adjust', '1.0',
+                            '--inference-cfg-rate', str(args.cfg_rate),
+                            '--f0-condition', 'True', '--auto-f0-adjust', 'False',
+                            '--semi-tone-shift', str(args.pitch), '--fp16', 'True'],
+                           cwd=SEEDVC_ROOT, timeout=3600, env=env)
+        if code != 0:
+            raise RuntimeError('Seed-VC 失败（退出码 %d）：%s' % (code, (se or so)[-600:]))
+        m = re.search(r'^Saved:\s*(.+\.wav)\s*$', so, re.M)
+        if not m:
+            raise RuntimeError('Seed-VC 没返回输出路径：' + so[-300:])
+        vc_wav = m.group(1).strip()
+        if not os.path.isfile(vc_wav):
+            raise RuntimeError('Seed-VC 输出文件不存在：' + vc_wav)
+        log('convert', '换音色完成，用时 %.1f 秒' % (time.time() - t2))
+
+        # 写干声缓存（换好的干声 + 伴奏），下次同参数可直接重混
+        try:
+            os.makedirs(cdir, exist_ok=True)
+            shutil.copyfile(vc_wav, c_vc + '.tmp')
+            os.replace(c_vc + '.tmp', c_vc)
+            shutil.copyfile(acc, c_acc + '.tmp')
+            os.replace(c_acc + '.tmp', c_acc)
+            json.dump({'no_acc': bool(no_acc), 'dur': dur, 'steps': args.steps, 'cfg': args.cfg_rate,
+                       'pitch': args.pitch, 'start': args.start, 'duration': args.duration},
+                      open(os.path.join(cdir, 'meta.json'), 'w', encoding='utf-8'), ensure_ascii=False)
+            log('cache', '干声已缓存（改混音参数可直接重混）：%s' % ckey)
+        except Exception as exc:
+            log('cache', '干声缓存写失败（不影响成品）：%s' % exc)
 
     # 4. 混回伴奏（以伴奏响度为准，人声落在 acc + vocal_offset_db：默认 -2 LU，人声靠前不被伴奏埋）
     log('mix', '把新的人声混回伴奏…')
     t3 = time.time()
     # 用带门限的积分响度（LUFS）对齐：人声落在 acc + offset_db
-    voc_db = loudness_lufs(voc)
+    voc_db = loudness_lufs(voc) if voc else None
     vc_db = loudness_lufs(vc_wav)
     acc_db = loudness_lufs(acc)
     offset_db = max(-12.0, min(0.0, float(args.vocal_offset_db)))
@@ -310,6 +367,8 @@ def main():
 
     size = os.path.getsize(out)
     log('done', '成品：%s（%.1f MB，总用时 %.1f 秒）' % (out, size / 1048576.0, time.time() - t0))
+    if no_acc:
+        print('NO_ACCOMPANIMENT', flush=True)
     print('OUTPUT: ' + out, flush=True)
 
 

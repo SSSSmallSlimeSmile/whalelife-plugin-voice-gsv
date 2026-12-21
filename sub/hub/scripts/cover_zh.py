@@ -76,6 +76,25 @@ GSV_URL = (os.environ.get("WHALELIFE_GSV_URL") or "http://127.0.0.1:9880").rstri
 ASTRBOT_PY = os.environ.get("WHALELIFE_ASTRBOT_PY") or "python"
 ASR_SCRIPT = os.path.join(HERE, "zh_asr.py")
 CACHE_ROOT = os.environ.get("WHALELIFE_ZH_CACHE") or os.path.join(HERE, "zh_cache")
+
+COVER_CACHE = os.environ.get("WHALELIFE_COVER_CACHE") or os.path.join(os.path.dirname(HERE), "data", "cover", "cache")
+
+
+def file_sig(path):
+    try:
+        st = os.stat(path)
+        return [os.path.normcase(os.path.abspath(path)), st.st_size, int(st.st_mtime)]
+    except OSError:
+        return [os.path.normcase(os.path.abspath(path)), 0, 0]
+
+
+def zh_cache_key(inp, voice_id, pitch, steps, sing_mode, start, duration, units_zh):
+    payload = json.dumps({"kind": "zh_cover", "inp": file_sig(inp), "voice": voice_id, "pitch": pitch,
+                          "steps": steps, "mode": sing_mode, "start": round(float(start), 3),
+                          "dur": round(float(duration), 3),
+                          "lyrics": hashlib.sha1(json.dumps(units_zh, ensure_ascii=False).encode("utf-8")).hexdigest()[:16]},
+                         ensure_ascii=False, sort_keys=True)
+    return hashlib.sha1(payload.encode("utf-8")).hexdigest()[:16]
 TTS_CACHE = os.path.join(CACHE_ROOT, "tts")
 SYLL_CACHE = os.path.join(CACHE_ROOT, "syllables")
 PINYIN_MAP_PATH = os.environ.get("WHALELIFE_PINYIN_MAP") or os.path.join(HERE, "..", "assets", "pinyin_map.json")
@@ -2106,6 +2125,7 @@ def main():
     ap.add_argument("--lyrics-json", default="", help="跳过识别/填词，直接用之前存好的 units 文件（调试用）")
     ap.add_argument("--lyrics-draft", default="", help="歌词草稿 JSON 路径：先出词停在这儿给人看/改，下次带同一路径再合成")
     ap.add_argument("--draft-only", action="store_true", help="只做到歌词草稿就停（写出 --lyrics-draft 后退出）")
+    ap.add_argument("--remix-only", action="store_true", help="只重混音：跳过转码、分离、识别和合成，用上次合成好的中文干声和伴奏重新混（只改混音参数时用）")
     ap.add_argument("--text", default="", help="直接指定每句中文歌词，用 | 分隔（调试用）")
     ap.add_argument("--start", type=float, default=0.0, help="片段起点（秒），0 = 从头")
     ap.add_argument("--duration", type=float, default=0.0, help="只取这么多秒（秒），0 = 整首")
@@ -2131,369 +2151,428 @@ def main():
     offset_db = max(-12.0, min(0.0, float(args.vocal_offset_db)))
     steps = max(4, min(32, int(args.steps)))
 
-    # 1) 转码
-    src_wav = os.path.join(work, "source.wav")
-    if args.start > 0 or args.duration > 0:
-        log("prep", "转码并截取片段：从 %.1f 秒起，取 %.1f 秒" % (args.start, args.duration))
-        to_wav(inp, src_wav, 2, args.start, args.duration)
-    elif os.path.normcase(os.path.abspath(inp)) != os.path.normcase(os.path.abspath(src_wav)):
-        log("prep", "转码为 44.1kHz 立体声 WAV…")
-        to_wav(inp, src_wav, 2)
-    else:
-        log("prep", "输入就是工作目录里的 source.wav，跳过转码")
-    dur = duration_of(src_wav)
-    log("prep", "音频时长 %.1f 秒" % dur)
-
-    # 2) demucs 分离（中文翻唱需要伴奏轨和原唱人声轨）
-    sep_dir = os.path.join(work, "sep")
-    voc = os.path.join(sep_dir, args.sep_model, "source", "vocals.wav")
-    acc = os.path.join(sep_dir, args.sep_model, "source", "no_vocals.wav")
-    need_sep = not (os.path.isfile(voc) and os.path.isfile(acc))
-    if need_sep:
-        log("separate", "demucs 分离人声与伴奏（模型 %s）…" % args.sep_model)
-        t1 = time.time()
-        sep_env = dict(os.environ)
-        sep_env.update({"HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1", "PYTHONIOENCODING": "utf-8"})
-        code, so, se = run([SEEDVC_PY, "-m", "demucs", "-n", args.sep_model, "--two-stems", "vocals",
-                            "-o", sep_dir, src_wav], cwd=SEEDVC_ROOT, timeout=3600, env=sep_env)
-        if code != 0:
-            raise RuntimeError("demucs 分离失败：" + (se or so)[-500:])
-        log("separate", "分离完成，用时 %.1f 秒" % (time.time() - t1))
-    else:
-        log("separate", "复用已有分离结果")
-
-    no_acc = False
-    acc_db_mean = mean_volume_db(acc)
-    if args.accompaniment and os.path.isfile(args.accompaniment):
-        to_wav(args.accompaniment, acc, 2)
-        log("separate", "使用指定伴奏：%s" % os.path.basename(args.accompaniment))
-    elif acc_db_mean is None or acc_db_mean < -50.0:
-        alt = find_accompaniment(inp)
-        if alt:
-            to_wav(alt, acc, 2, args.start, args.duration)
-            log("separate", "原曲里没检出伴奏，改用同目录伴奏文件：%s" % os.path.basename(alt))
-        else:
-            no_acc = True
-            log("separate", "注意：这首歌是清唱素材，没有伴奏，成品只有中文人声。")
-
-    jobs = []  # {"zh","orig","s","e"}
-    lang_code = "ja"
-    if args.lyrics_json:
-        # 调试/重跑：直接复用之前存好的逐句任务（work/zh_jobs.json），跳过 ASR、断句和填词
-        lj = json.load(open(args.lyrics_json, encoding="utf-8"))
-        for j in lj if isinstance(lj, list) else []:
-            zh = _clean_zh(j.get("zh", ""))
-            if zh:
-                jobs.append({"zh": zh, "orig": str(j.get("orig") or ""), "s": float(j["s"]), "e": float(j["e"])})
-        log("lyrics", "复用已有逐句歌词：%s（%d 句）" % (args.lyrics_json, len(jobs)))
-    elif args.lyrics_draft and os.path.isfile(args.lyrics_draft) and not args.draft_only:
-        # 用上一轮存下的歌词草稿（zh 可能被人改过），跳过 ASR/断句/填词
-        dj = json.load(open(args.lyrics_draft, encoding="utf-8"))
-        units_per_item = dj.get("units") or []
-        plans = dj.get("plans") or []
-        lang_code = str(dj.get("lang") or "ja")
-        if not units_per_item or len(units_per_item) != len(plans):
-            raise RuntimeError("歌词草稿内容不对：" + args.lyrics_draft)
-        zh_by_item = {int(u["i"]): _clean_zh(u.get("zh", "")) for u in units_per_item}
-        log("lyrics", "使用歌词草稿：%s（%d 句）" % (args.lyrics_draft, len(units_per_item)))
-        if args.text:
-            parts = [p for p in re.split(r"[|｜\n]+", args.text) if _clean_zh(p)]
-            for k, it in enumerate(units_per_item):
-                zh_by_item[it["i"]] = _clean_zh(parts[k]) if k < len(parts) else ""
-            log("lyrics", "按传入的中文歌词覆盖 %d 句" % len(parts))
-    else:
-        # 3) 识别原歌词（带时间戳）
-        asr_json = os.path.join(work, "asr.json")
-        asr = None
-        if os.path.isfile(asr_json):
-            try:
-                asr = json.load(open(asr_json, encoding="utf-8"))
-            except Exception:
-                asr = None
-        if asr is None:
-            log("asr", "识别原唱人声里的歌词…")
-            t1 = time.time()
-            env = dict(os.environ)
-            env.update({"PYTHONIOENCODING": "utf-8", "PYTHONUTF8": "1", "HF_HUB_OFFLINE": "1"})
-            code, so, se = run([ASTRBOT_PY, ASR_SCRIPT, voc, asr_json, "--lang", str(args.lang or "auto")], timeout=1800, env=env)
-            if code != 0 or not os.path.isfile(asr_json):
-                raise RuntimeError("歌词识别失败：" + (se or so)[-400:])
-            asr = json.load(open(asr_json, encoding="utf-8"))
-        lang_code = str(asr.get("lang") or "ja").lower()
-        log("asr", "原歌词语言：%s，%d 个片段" % (lang_code, len(asr.get("segments") or [])))
-        for s in asr.get("segments") or []:
-            log("asr", "  [%5.1f-%5.1f] %s" % (s["s"], s["e"], s["t"]))
-
-        # 4) 断句 + 原唱旋律
-        notes = None
-        notes_json = os.path.join(work, "notes.json")
-        if os.path.isfile(notes_json):
-            try:
-                notes = json.load(open(notes_json, encoding="utf-8"))
-            except Exception:
-                notes = None
-        if notes is None:
-            log("notes", "分析原唱旋律与断句…")
-            t1 = time.time()
-            notes = extract_notes(voc)
-            json.dump(notes, open(notes_json, "w", encoding="utf-8"), ensure_ascii=False)
-            log("notes", "检出 %d 个旋律音节，用时 %.1f 秒" % (len(notes), time.time() - t1))
-        units_per_item, plans = build_units(asr, notes)
-        log("notes", "整理出 %d 个译文单元 / %d 个原唱句" % (len(units_per_item), len(plans)))
-
-        # 5) 填词（大模型）：翻译成可唱中文 / 中文原词润色
-        zh_by_item = {}
-        if args.text:
-            parts = [p for p in re.split(r"[|｜\n]+", args.text) if _clean_zh(p)]
-            for k, it in enumerate(units_per_item):
-                zh_by_item[it["i"]] = _clean_zh(parts[k]) if k < len(parts) else ""
-        elif args.no_llm:
-            for it in units_per_item:
-                zh_by_item[it["i"]] = _clean_zh(it["orig"]) if lang_code.startswith("zh") else ""
-        elif args.no_polish and lang_code.startswith("zh"):
-            # 不润色且原词就是中文：直接用识别到的原词
-            for it in units_per_item:
-                zh_by_item[it["i"]] = _clean_zh(it["orig"])
-            log("adapt", "不润色：直接使用原中文歌词（%d 句）" % len(zh_by_item))
-        else:
-            if not args.no_free:
-                un = free_ollama()
-                log("vram", "先让 Ollama 卸下模型：" + (", ".join(un) if un else "（无模型常驻）"))
-            title_query = args.title or os.path.splitext(os.path.basename(inp))[0]
-            ref = None
-            if not lang_code.startswith("zh"):
-                log("adapt", "联网核对原歌词（网易云）…")
-                asr_text = " ".join(it["orig"] for it in units_per_item)
-                ref = fetch_reference_lyrics(title_query, lang_code, asr_text)
-                if ref:
-                    log("adapt", "找到参考歌词：《%s》 %s（%d 行）" % (ref["title"], ref["artist"], len(ref["text"].splitlines())))
-                else:
-                    log("adapt", "没找到可信的参考歌词，直接用识别结果翻译")
-            meta = {"title": (ref or {}).get("title") or title_query, "artist": (ref or {}).get("artist") or "",
-                    "ref_text": (ref or {}).get("text") or ""}
-            model = pick_llm_model(args.llm_model or None)
-            if not model:
-                raise RuntimeError("本机 Ollama 里没有能对话的模型（只有 embedding 模型或一个都没有），中文翻唱改词用不了；先 ollama pull qwen2.5:7b 之类，或直接传 lyrics / 不润色")
-            log("adapt", "用本地大模型 %s 改写中文歌词（%s%s）…" % (
-                model, "润色原词" if lang_code.startswith("zh") else "翻译",
-                "" if not args.no_polish else "，不润色"))
-            t1 = time.time()
-            zh_by_item = adapt_lyrics(units_per_item, meta, model, lang_code, polish=not args.no_polish)
-            log("adapt", "填词完成，用时 %.1f 秒" % (time.time() - t1))
-            if not args.no_free:
-                free_ollama()
-                time.sleep(1.5)
-
-        if args.lyrics_draft:
-            # 写出歌词草稿（含旋律备注 notes 的计划），供人过目/修改后再合成
-            _draft = {"version": 1, "lang": lang_code, "units": [
-                {"i": it["i"], "orig": it["orig"], "zh": zh_by_item.get(it["i"], ""), "n": it.get("n", 0)}
-                for it in units_per_item], "plans": plans}
-            os.makedirs(os.path.dirname(os.path.abspath(args.lyrics_draft)), exist_ok=True)
-            json.dump(_draft, open(args.lyrics_draft, "w", encoding="utf-8"), ensure_ascii=False)
-            for it in units_per_item:
-                log("draft", "  [%2d] %s  ←  %s" % (it["i"] + 1, zh_by_item.get(it["i"], ""), it["orig"]))
-            print("DRAFT: " + os.path.abspath(args.lyrics_draft), flush=True)
-            log("draft", "歌词草稿已写出（%d 句）" % len(units_per_item))
-            if args.draft_only:
-                log("draft", "只出词不合成：改好歌词后带同一个 --lyrics-draft 再跑一次（可用 --text 覆盖）")
-                return
-
-    # 6) 组装渲染任务：每项 → 若干 (中文句子, 时间窗, 该句的音符)
-    for it, plan in zip(units_per_item, plans):
-        zh = zh_by_item.get(it["i"], "")
-        if plan["kind"] == "unit":
-            sub = merge_tiny_notes(plan["sub"])
-            if zh and sub:
-                jobs.append({"zh": zh, "orig": it["orig"], "s": sub[0]["start"], "e": sub[-1]["end"],
-                             "notes": sub})
-        else:
-            subs = plan["subs"]
-            if not zh:
-                continue
-            if len(subs) == 1:
-                sub0 = merge_tiny_notes(subs[0])
-                if sub0:
-                    jobs.append({"zh": zh, "orig": it["orig"], "s": sub0[0]["start"], "e": sub0[-1]["end"],
-                                 "notes": sub0})
-            else:
-                weights = [sum(x["dur"] for x in sub) for sub in subs]
-                parts = allocate_chars(zh, weights)
-                for part, sub in zip(parts, subs):
-                    sub = merge_tiny_notes(sub)
-                    if part and sub:
-                        jobs.append({"zh": part, "orig": it["orig"], "s": sub[0]["start"], "e": sub[-1]["end"],
-                                     "notes": sub})
-    jobs.sort(key=lambda j: j["s"])
-    for j in jobs:
-        log("adapt", "  [%5.1f-%5.1f] %s  ←  %s" % (j["s"], j["e"], j["zh"], j["orig"]))
-    if not jobs:
-        raise RuntimeError("这首歌没识别到人声歌词（疑似纯音乐/伴奏/无人声，唱不了），没有可演唱的中文歌词")
-
-    # 7) 用嗓子音色按原旋律唱中文
     sing_mode = getattr(args, "sing_mode", "warp")
-    log("sing", "整理逐字演唱任务（拼音 → 同音字 → 对齐音符），唱法=%s…" % sing_mode)
-    t1 = time.time()
-    n_plan = 0
-    need_sylls = []
-    for j in jobs:
-        ns = j.get("notes") or []
-        j["sylls"] = line_syllable_texts(j["zh"]) if ns else []
-        j["plan"] = align_syllables_to_notes([s[0] for s in j["sylls"]], ns) if (j["sylls"] and ns) else []
-        if j["plan"]:
-            n_plan += 1
-            need_sylls.extend(cands[0] for _, cands in j["sylls"] if cands)
-    log("sing", "%d/%d 句能逐字对上音符，不重复音节 %d 个，整理用时 %.1f 秒" % (
-        n_plan, len(jobs), len(set(need_sylls)), time.time() - t1))
-    syll_audio = (syllable_tts_batch(need_sylls, voice_id, steps)
-                  if (sing_mode == "syllable" and need_sylls) else {})
-    warp_tts, warp_bounds = {}, {}
-    if sing_mode == "warp":
-        log("sing", "逐句取整句 TTS（带缓存）…")
-        t1 = time.time()
-        ok_map = {}
-        for k, j in enumerate(jobs):
-            try:
-                warp_tts[k] = gsv_tts(j["zh"], voice_id, steps)
-                ok_map[k] = True
-            except Exception as exc:  # noqa: BLE001
-                log("sing", "  (%d/%d) TTS 失败：%s ← %s" % (k + 1, len(jobs), str(exc)[:90], j["zh"]))
-                warp_tts[k] = None
-                ok_map[k] = False
-        log("sing", "整句 TTS 就绪 %d/%d，用时 %.1f 秒" % (sum(ok_map.values()), len(jobs), time.time() - t1))
-        warp_bounds = ensure_syll_bounds(jobs, ok_map, voice_id, steps, work)
-        # 用 TTS 每字自然时长作为权重重新对齐音符，避免有的字被拉 5 倍有的被压 0.3 倍
-        n_w = 0
-        for k, j in enumerate(jobs):
-            ns = j.get("notes") or []
-            b = warp_bounds.get(k)
-            w = None
-            if b and len(b) == len(j["sylls"]):
-                ds = [max(0.02, float(e) - float(s)) for s, e in b]
-                md = float(np.median(ds))
-                w = [min(max(d, 0.55 * md), 1.75 * md) for d in ds]
-            plan = align_syllables_to_notes([s[0] for s in j["sylls"]], ns, weights=w) if (j["sylls"] and ns) else []
-            j["plan"] = plan
-            if plan:
-                n_w += 1
-        log("sing", "按 TTS 音节时长重新对齐音符：%d/%d 句可逐字唱，用时 %.1f 秒" % (n_w, len(jobs), time.time() - t1))
-    sm, t_src, voiced_src = None, None, None
-    track = np.zeros(int(round((dur + 0.5) * SR)), dtype=np.float64)
-    t_sing = time.time()
-    ok_jobs = 0
-    miss_sylls = 0
-    for k, j in enumerate(jobs):
-        span_s = max(0.0, min(dur - 0.1, j["s"]))
-        span_e = min(dur + 0.4, max(span_s + 0.3, j["e"]))
-        next_s = jobs[k + 1]["s"] if k + 1 < len(jobs) else dur + 0.4
-        max_dur = max(0.45, min(span_e, next_s - 0.05) - span_s)
-        ts = time.time()
-        plan = j.get("plan") or []
-        done = 0
-        if plan and sing_mode == "warp":
-            y = None
-            b = warp_bounds.get(k)
-            tx = warp_tts.get(k)
-            if tx is not None and b:
+    reused_sing = False
+    zh_voc_44 = ""
+    jobs = []
+    no_acc = False
+    acc = ""
+    dur = 0.0
+    if not args.text and args.lyrics_draft and os.path.isfile(args.lyrics_draft):
+        # 歌词草稿在（上次出过词/唱过）：先按草稿查中文干声缓存，命中就只重混音（跳过转码、分离、识别、合成）
+        try:
+            _dj0 = json.load(open(args.lyrics_draft, encoding="utf-8"))
+            _us = _dj0.get("units") or []
+            _uz = [[int(u.get("i", k)), _clean_zh(u.get("zh", ""))] for k, u in enumerate(_us)]
+        except Exception:
+            _us, _uz = [], []
+        if _uz:
+            _ck0 = zh_cache_key(inp, voice_id, pitch, steps, sing_mode, args.start, args.duration, _uz)
+            _cd0 = os.path.join(COVER_CACHE, "zh", _ck0)
+            _cv0 = os.path.join(_cd0, "zh_voc_44.wav")
+            _ca0 = os.path.join(_cd0, "acc.wav")
+            if os.path.isfile(_cv0) and os.path.isfile(_ca0):
+                reused_sing = True
+                zh_voc_44 = _cv0
+                acc = _ca0
+                dur = duration_of(_ca0)
                 try:
-                    y = render_warped_line(tx, _refine_syll_bounds(tx, b), plan, pitch=pitch)
-                except Exception as exc:  # noqa: BLE001
-                    log("sing", "  (%d/%d) 逐字对齐唱法异常：%s" % (k + 1, len(jobs), str(exc)[:100]))
-                    y = None
-            if y is not None:
-                first = min(float(sg["start"]) for it in plan for sg in it["segs"])
-                o = int(round(first * SR))
-                n = min(len(y), len(track) - o)
-                if n > 0 and o >= 0:
-                    track[o:o + n] += y[:n]
-                    done = len(plan)
-        if plan and done == 0 and sing_mode == "hybrid":
-            # 混合唱法：一句 TTS 的咬字原样保留，帧级把基频换成逐字音符平台
+                    no_acc = bool(json.load(open(os.path.join(_cd0, "meta.json"), encoding="utf-8")).get("no_acc"))
+                except Exception:
+                    no_acc = False
+                jobs = [{"zh": _clean_zh(u.get("zh", "")), "orig": str(u.get("orig") or ""), "s": 0.0, "e": 0.0} for u in _us]
+                log("cache", "命中中文干声缓存（同歌词/音色/移调/步数/片段）：跳过转码、分离、识别和合成，只重混音")
+    if args.remix_only and not reused_sing:
+        raise SystemExit("没有可复用的中文干声缓存（同歌词、音色、移调、步数、片段要先完整唱过一次）；先去掉 remix_only 跑一次")
+
+    if not reused_sing:
+        # 1) 转码
+        src_wav = os.path.join(work, "source.wav")
+        if args.start > 0 or args.duration > 0:
+            log("prep", "转码并截取片段：从 %.1f 秒起，取 %.1f 秒" % (args.start, args.duration))
+            to_wav(inp, src_wav, 2, args.start, args.duration)
+        elif os.path.normcase(os.path.abspath(inp)) != os.path.normcase(os.path.abspath(src_wav)):
+            log("prep", "转码为 44.1kHz 立体声 WAV…")
+            to_wav(inp, src_wav, 2)
+        else:
+            log("prep", "输入就是工作目录里的 source.wav，跳过转码")
+        dur = duration_of(src_wav)
+        log("prep", "音频时长 %.1f 秒" % dur)
+
+        # 2) demucs 分离（中文翻唱需要伴奏轨和原唱人声轨）
+        sep_dir = os.path.join(work, "sep")
+        voc = os.path.join(sep_dir, args.sep_model, "source", "vocals.wav")
+        acc = os.path.join(sep_dir, args.sep_model, "source", "no_vocals.wav")
+        need_sep = not (os.path.isfile(voc) and os.path.isfile(acc))
+        if need_sep:
+            log("separate", "demucs 分离人声与伴奏（模型 %s）…" % args.sep_model)
+            t1 = time.time()
+            sep_env = dict(os.environ)
+            sep_env.update({"HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1", "PYTHONIOENCODING": "utf-8"})
+            code, so, se = run([SEEDVC_PY, "-m", "demucs", "-n", args.sep_model, "--two-stems", "vocals",
+                                "-o", sep_dir, src_wav], cwd=SEEDVC_ROOT, timeout=3600, env=sep_env)
+            if code != 0:
+                raise RuntimeError("demucs 分离失败：" + (se or so)[-500:])
+            log("separate", "分离完成，用时 %.1f 秒" % (time.time() - t1))
+        else:
+            log("separate", "复用已有分离结果")
+
+        no_acc = False
+        acc_db_mean = mean_volume_db(acc)
+        if args.accompaniment and os.path.isfile(args.accompaniment):
+            to_wav(args.accompaniment, acc, 2)
+            log("separate", "使用指定伴奏：%s" % os.path.basename(args.accompaniment))
+        elif acc_db_mean is None or acc_db_mean < -50.0:
+            alt = find_accompaniment(inp)
+            if alt:
+                to_wav(alt, acc, 2, args.start, args.duration)
+                log("separate", "原曲里没检出伴奏，改用同目录伴奏文件：%s" % os.path.basename(alt))
+            else:
+                no_acc = True
+                log("separate", "注意：这首歌是清唱素材，没有伴奏，成品只有中文人声。")
+
+        jobs = []  # {"zh","orig","s","e"}
+        lang_code = "ja"
+        if args.lyrics_json:
+            # 调试/重跑：直接复用之前存好的逐句任务（work/zh_jobs.json），跳过 ASR、断句和填词
+            lj = json.load(open(args.lyrics_json, encoding="utf-8"))
+            for j in lj if isinstance(lj, list) else []:
+                zh = _clean_zh(j.get("zh", ""))
+                if zh:
+                    jobs.append({"zh": zh, "orig": str(j.get("orig") or ""), "s": float(j["s"]), "e": float(j["e"])})
+            log("lyrics", "复用已有逐句歌词：%s（%d 句）" % (args.lyrics_json, len(jobs)))
+        elif args.lyrics_draft and os.path.isfile(args.lyrics_draft) and not args.draft_only:
+            # 用上一轮存下的歌词草稿（zh 可能被人改过），跳过 ASR/断句/填词
+            dj = json.load(open(args.lyrics_draft, encoding="utf-8"))
+            units_per_item = dj.get("units") or []
+            plans = dj.get("plans") or []
+            lang_code = str(dj.get("lang") or "ja")
+            if not units_per_item or len(units_per_item) != len(plans):
+                raise RuntimeError("歌词草稿内容不对：" + args.lyrics_draft)
+            zh_by_item = {int(u["i"]): _clean_zh(u.get("zh", "")) for u in units_per_item}
+            log("lyrics", "使用歌词草稿：%s（%d 句）" % (args.lyrics_draft, len(units_per_item)))
+            if args.text:
+                parts = [p for p in re.split(r"[|｜\n]+", args.text) if _clean_zh(p)]
+                for k, it in enumerate(units_per_item):
+                    zh_by_item[it["i"]] = _clean_zh(parts[k]) if k < len(parts) else ""
+                log("lyrics", "按传入的中文歌词覆盖 %d 句" % len(parts))
             try:
-                tts_x = gsv_tts(j["zh"], voice_id, steps)
-                y = render_hybrid_line(tts_x, span_s, span_e, plan, pitch=pitch, max_dur=max_dur)
-            except Exception as exc:
-                log("sing", "  (%d/%d) 混合唱法异常：%s" % (k + 1, len(jobs), str(exc)[:80]))
-                y = None
-            if y is not None:
-                o = int(round(span_s * SR))
-                n = min(len(y), len(track) - o)
-                if n > 0:
-                    track[o:o + n] += y[:n]
-                    done = len(plan)
-        if plan and done == 0 and sing_mode == "syllable":
-            for item in plan:
-                segs = item["segs"]
-                cands = j["sylls"][item["i"]][1]
-                y = None
-                hz = cands[0] if cands else ""
-                for cnd in cands:
-                    x = syll_audio.get(cnd)
-                    if x is None:
-                        # 主选同音字合成失败/无效（嗓子只出气声）：按备选顺次试，成功就缓存复用
-                        try:
-                            x = gsv_tts(cnd, voice_id, steps, cache_dir=SYLL_CACHE,
-                                        min_dur=SYLL_MIN_DUR, max_dur=SYLL_MAX_DUR, validator=_syllable_valid,
-                                        attempts=2)
-                            syll_audio[cnd] = x
-                        except Exception:
-                            x = None
-                    if x is None:
-                        continue
-                    try:
-                        y = sing_syllable(x, segs, pitch=pitch)
-                    except Exception as exc:
-                        log("sing", "  (%d/%d) 音节 %s 合成异常：%s" % (k + 1, len(jobs), cnd, str(exc)[:80]))
-                        y = None
-                    if y is not None:
-                        hz = cnd
-                        break
-                if y is None:
-                    miss_sylls += 1
+                for u in dj.get("units") or []:
+                    u["zh"] = zh_by_item.get(int(u.get("i", -1)), u.get("zh", ""))
+                json.dump(dj, open(args.lyrics_draft, "w", encoding="utf-8"), ensure_ascii=False)
+            except Exception:
+                pass
+        else:
+            # 3) 识别原歌词（带时间戳）
+            asr_json = os.path.join(work, "asr.json")
+            asr = None
+            if os.path.isfile(asr_json):
+                try:
+                    asr = json.load(open(asr_json, encoding="utf-8"))
+                except Exception:
+                    asr = None
+            if asr is None:
+                log("asr", "识别原唱人声里的歌词…")
+                t1 = time.time()
+                env = dict(os.environ)
+                env.update({"PYTHONIOENCODING": "utf-8", "PYTHONUTF8": "1", "HF_HUB_OFFLINE": "1"})
+                code, so, se = run([ASTRBOT_PY, ASR_SCRIPT, voc, asr_json, "--lang", str(args.lang or "auto")], timeout=1800, env=env)
+                if code != 0 or not os.path.isfile(asr_json):
+                    raise RuntimeError("歌词识别失败：" + (se or so)[-400:])
+                asr = json.load(open(asr_json, encoding="utf-8"))
+            lang_code = str(asr.get("lang") or "ja").lower()
+            log("asr", "原歌词语言：%s，%d 个片段" % (lang_code, len(asr.get("segments") or [])))
+            for s in asr.get("segments") or []:
+                log("asr", "  [%5.1f-%5.1f] %s" % (s["s"], s["e"], s["t"]))
+
+            # 4) 断句 + 原唱旋律
+            notes = None
+            notes_json = os.path.join(work, "notes.json")
+            if os.path.isfile(notes_json):
+                try:
+                    notes = json.load(open(notes_json, encoding="utf-8"))
+                except Exception:
+                    notes = None
+            if notes is None:
+                log("notes", "分析原唱旋律与断句…")
+                t1 = time.time()
+                notes = extract_notes(voc)
+                json.dump(notes, open(notes_json, "w", encoding="utf-8"), ensure_ascii=False)
+                log("notes", "检出 %d 个旋律音节，用时 %.1f 秒" % (len(notes), time.time() - t1))
+            units_per_item, plans = build_units(asr, notes)
+            log("notes", "整理出 %d 个译文单元 / %d 个原唱句" % (len(units_per_item), len(plans)))
+
+            # 5) 填词（大模型）：翻译成可唱中文 / 中文原词润色
+            zh_by_item = {}
+            if args.text:
+                parts = [p for p in re.split(r"[|｜\n]+", args.text) if _clean_zh(p)]
+                for k, it in enumerate(units_per_item):
+                    zh_by_item[it["i"]] = _clean_zh(parts[k]) if k < len(parts) else ""
+            elif args.no_llm:
+                for it in units_per_item:
+                    zh_by_item[it["i"]] = _clean_zh(it["orig"]) if lang_code.startswith("zh") else ""
+            elif args.no_polish and lang_code.startswith("zh"):
+                # 不润色且原词就是中文：直接用识别到的原词
+                for it in units_per_item:
+                    zh_by_item[it["i"]] = _clean_zh(it["orig"])
+                log("adapt", "不润色：直接使用原中文歌词（%d 句）" % len(zh_by_item))
+            else:
+                if not args.no_free:
+                    un = free_ollama()
+                    log("vram", "先让 Ollama 卸下模型：" + (", ".join(un) if un else "（无模型常驻）"))
+                title_query = args.title or os.path.splitext(os.path.basename(inp))[0]
+                ref = None
+                if not lang_code.startswith("zh"):
+                    log("adapt", "联网核对原歌词（网易云）…")
+                    asr_text = " ".join(it["orig"] for it in units_per_item)
+                    ref = fetch_reference_lyrics(title_query, lang_code, asr_text)
+                    if ref:
+                        log("adapt", "找到参考歌词：《%s》 %s（%d 行）" % (ref["title"], ref["artist"], len(ref["text"].splitlines())))
+                    else:
+                        log("adapt", "没找到可信的参考歌词，直接用识别结果翻译")
+                meta = {"title": (ref or {}).get("title") or title_query, "artist": (ref or {}).get("artist") or "",
+                        "ref_text": (ref or {}).get("text") or ""}
+                model = pick_llm_model(args.llm_model or None)
+                if not model:
+                    raise RuntimeError("本机 Ollama 里没有能对话的模型（只有 embedding 模型或一个都没有），中文翻唱改词用不了；先 ollama pull qwen2.5:7b 之类，或直接传 lyrics / 不润色")
+                log("adapt", "用本地大模型 %s 改写中文歌词（%s%s）…" % (
+                    model, "润色原词" if lang_code.startswith("zh") else "翻译",
+                    "" if not args.no_polish else "，不润色"))
+                t1 = time.time()
+                zh_by_item = adapt_lyrics(units_per_item, meta, model, lang_code, polish=not args.no_polish)
+                log("adapt", "填词完成，用时 %.1f 秒" % (time.time() - t1))
+                if not args.no_free:
+                    free_ollama()
+                    time.sleep(1.5)
+
+            if args.lyrics_draft:
+                # 写出歌词草稿（含旋律备注 notes 的计划），供人过目/修改后再合成
+                _draft = {"version": 1, "lang": lang_code, "units": [
+                    {"i": it["i"], "orig": it["orig"], "zh": zh_by_item.get(it["i"], ""), "n": it.get("n", 0)}
+                    for it in units_per_item], "plans": plans}
+                os.makedirs(os.path.dirname(os.path.abspath(args.lyrics_draft)), exist_ok=True)
+                json.dump(_draft, open(args.lyrics_draft, "w", encoding="utf-8"), ensure_ascii=False)
+                for it in units_per_item:
+                    log("draft", "  [%2d] %s  ←  %s" % (it["i"] + 1, zh_by_item.get(it["i"], ""), it["orig"]))
+                print("DRAFT: " + os.path.abspath(args.lyrics_draft), flush=True)
+                log("draft", "歌词草稿已写出（%d 句）" % len(units_per_item))
+                if args.draft_only:
+                    log("draft", "只出词不合成：改好歌词后带同一个 --lyrics-draft 再跑一次（可用 --text 覆盖）")
+                    return
+
+        # 6) 组装渲染任务：每项 → 若干 (中文句子, 时间窗, 该句的音符)
+        for it, plan in zip(units_per_item, plans):
+            zh = zh_by_item.get(it["i"], "")
+            if plan["kind"] == "unit":
+                sub = merge_tiny_notes(plan["sub"])
+                if zh and sub:
+                    jobs.append({"zh": zh, "orig": it["orig"], "s": sub[0]["start"], "e": sub[-1]["end"],
+                                 "notes": sub})
+            else:
+                subs = plan["subs"]
+                if not zh:
                     continue
-                o = int(round(float(segs[0]["start"]) * SR))
-                n = min(len(y), len(track) - o)
-                if n > 0 and o >= 0:
-                    track[o:o + n] += y[:n]
-                    done += 1
-        if done == 0:
-            # 兜底（调试用的 --lyrics-json、对不齐等）：退回整句 TTS 微调旧方案
-            if sm is None:
-                log("sing", "分析原唱旋律轮廓…")
-                sm, t_src, voiced_src = orig_f0_contour(voc)
-            try:
-                tts_x = gsv_tts(j["zh"], voice_id, steps)
-                y = render_sung_line(tts_x, span_s, span_e, sm, t_src, voiced_src, pitch=pitch, max_dur=max_dur)
-            except Exception as exc:
-                log("sing", "  (%d/%d) 整句兜底失败：%s ← %s" % (k + 1, len(jobs), str(exc)[:100], j["zh"]))
+                if len(subs) == 1:
+                    sub0 = merge_tiny_notes(subs[0])
+                    if sub0:
+                        jobs.append({"zh": zh, "orig": it["orig"], "s": sub0[0]["start"], "e": sub0[-1]["end"],
+                                     "notes": sub0})
+                else:
+                    weights = [sum(x["dur"] for x in sub) for sub in subs]
+                    parts = allocate_chars(zh, weights)
+                    for part, sub in zip(parts, subs):
+                        sub = merge_tiny_notes(sub)
+                        if part and sub:
+                            jobs.append({"zh": part, "orig": it["orig"], "s": sub[0]["start"], "e": sub[-1]["end"],
+                                         "notes": sub})
+        jobs.sort(key=lambda j: j["s"])
+        for j in jobs:
+            log("adapt", "  [%5.1f-%5.1f] %s  ←  %s" % (j["s"], j["e"], j["zh"], j["orig"]))
+        if not jobs:
+            raise RuntimeError("这首歌没识别到人声歌词（疑似纯音乐/伴奏/无人声，唱不了），没有可演唱的中文歌词")
+
+        # 7) 用嗓子音色按原旋律唱中文
+        sing_mode = getattr(args, "sing_mode", "warp")
+        log("sing", "整理逐字演唱任务（拼音 → 同音字 → 对齐音符），唱法=%s…" % sing_mode)
+        t1 = time.time()
+        n_plan = 0
+        need_sylls = []
+        for j in jobs:
+            ns = j.get("notes") or []
+            j["sylls"] = line_syllable_texts(j["zh"]) if ns else []
+            j["plan"] = align_syllables_to_notes([s[0] for s in j["sylls"]], ns) if (j["sylls"] and ns) else []
+            if j["plan"]:
+                n_plan += 1
+                need_sylls.extend(cands[0] for _, cands in j["sylls"] if cands)
+        log("sing", "%d/%d 句能逐字对上音符，不重复音节 %d 个，整理用时 %.1f 秒" % (
+            n_plan, len(jobs), len(set(need_sylls)), time.time() - t1))
+        syll_audio = (syllable_tts_batch(need_sylls, voice_id, steps)
+                      if (sing_mode == "syllable" and need_sylls) else {})
+        warp_tts, warp_bounds = {}, {}
+        if sing_mode == "warp":
+            log("sing", "逐句取整句 TTS（带缓存）…")
+            t1 = time.time()
+            ok_map = {}
+            for k, j in enumerate(jobs):
+                try:
+                    warp_tts[k] = gsv_tts(j["zh"], voice_id, steps)
+                    ok_map[k] = True
+                except Exception as exc:  # noqa: BLE001
+                    log("sing", "  (%d/%d) TTS 失败：%s ← %s" % (k + 1, len(jobs), str(exc)[:90], j["zh"]))
+                    warp_tts[k] = None
+                    ok_map[k] = False
+            log("sing", "整句 TTS 就绪 %d/%d，用时 %.1f 秒" % (sum(ok_map.values()), len(jobs), time.time() - t1))
+            warp_bounds = ensure_syll_bounds(jobs, ok_map, voice_id, steps, work)
+            # 用 TTS 每字自然时长作为权重重新对齐音符，避免有的字被拉 5 倍有的被压 0.3 倍
+            n_w = 0
+            for k, j in enumerate(jobs):
+                ns = j.get("notes") or []
+                b = warp_bounds.get(k)
+                w = None
+                if b and len(b) == len(j["sylls"]):
+                    ds = [max(0.02, float(e) - float(s)) for s, e in b]
+                    md = float(np.median(ds))
+                    w = [min(max(d, 0.55 * md), 1.75 * md) for d in ds]
+                plan = align_syllables_to_notes([s[0] for s in j["sylls"]], ns, weights=w) if (j["sylls"] and ns) else []
+                j["plan"] = plan
+                if plan:
+                    n_w += 1
+            log("sing", "按 TTS 音节时长重新对齐音符：%d/%d 句可逐字唱，用时 %.1f 秒" % (n_w, len(jobs), time.time() - t1))
+        sm, t_src, voiced_src = None, None, None
+        track = np.zeros(int(round((dur + 0.5) * SR)), dtype=np.float64)
+        t_sing = time.time()
+        ok_jobs = 0
+        miss_sylls = 0
+        for k, j in enumerate(jobs):
+            span_s = max(0.0, min(dur - 0.1, j["s"]))
+            span_e = min(dur + 0.4, max(span_s + 0.3, j["e"]))
+            next_s = jobs[k + 1]["s"] if k + 1 < len(jobs) else dur + 0.4
+            max_dur = max(0.45, min(span_e, next_s - 0.05) - span_s)
+            ts = time.time()
+            plan = j.get("plan") or []
+            done = 0
+            if plan and sing_mode == "warp":
                 y = None
-            if y is not None:
-                o = int(round(span_s * SR))
-                n = min(len(y), len(track) - o)
-                if n > 0:
-                    track[o:o + n] += y[:n]
-                    done = 1
-        if done:
-            ok_jobs += 1
-        log("sing", "  (%d/%d) %s  %s  %d/%d 字  用时 %.1f 秒" % (
-            k + 1, len(jobs), j["zh"], "%.1f-%.1f 秒" % (span_s, span_e), done,
-            len(plan) if plan else 1, time.time() - ts))
-    if missed := miss_sylls:
-        log("sing", "注意：有 %d 个音节没唱出来（TTS 失败或无浊音）" % missed)
-    log("sing", "中文人声合成完成：%d/%d 句，用时 %.1f 秒" % (ok_jobs, len(jobs), time.time() - t_sing))
-    if ok_jobs == 0:
-        raise RuntimeError("所有句子都合成失败")
-    track = track[:int(round(dur * SR))]
-    pk = float(np.max(np.abs(track)) + 1e-9)
-    if pk > 0.97:
-        track *= 0.97 / pk
-    zh_voc = os.path.join(work, "zh_voc.wav")
-    sf.write(zh_voc, track.astype(np.float32), SR)
-    zh_voc_44 = os.path.join(work, "zh_voc_44.wav")
-    code, so, se = run([FFMPEG, "-y", "-hide_banner", "-loglevel", "error", "-i", zh_voc,
-                        "-af", "aresample=44100,apad", "-ac", "2", "-t", "%.3f" % dur, zh_voc_44], timeout=600)
-    if code != 0:
-        raise RuntimeError("中文人声转码失败：" + (se or so)[-300:])
+                b = warp_bounds.get(k)
+                tx = warp_tts.get(k)
+                if tx is not None and b:
+                    try:
+                        y = render_warped_line(tx, _refine_syll_bounds(tx, b), plan, pitch=pitch)
+                    except Exception as exc:  # noqa: BLE001
+                        log("sing", "  (%d/%d) 逐字对齐唱法异常：%s" % (k + 1, len(jobs), str(exc)[:100]))
+                        y = None
+                if y is not None:
+                    first = min(float(sg["start"]) for it in plan for sg in it["segs"])
+                    o = int(round(first * SR))
+                    n = min(len(y), len(track) - o)
+                    if n > 0 and o >= 0:
+                        track[o:o + n] += y[:n]
+                        done = len(plan)
+            if plan and done == 0 and sing_mode == "hybrid":
+                # 混合唱法：一句 TTS 的咬字原样保留，帧级把基频换成逐字音符平台
+                try:
+                    tts_x = gsv_tts(j["zh"], voice_id, steps)
+                    y = render_hybrid_line(tts_x, span_s, span_e, plan, pitch=pitch, max_dur=max_dur)
+                except Exception as exc:
+                    log("sing", "  (%d/%d) 混合唱法异常：%s" % (k + 1, len(jobs), str(exc)[:80]))
+                    y = None
+                if y is not None:
+                    o = int(round(span_s * SR))
+                    n = min(len(y), len(track) - o)
+                    if n > 0:
+                        track[o:o + n] += y[:n]
+                        done = len(plan)
+            if plan and done == 0 and sing_mode == "syllable":
+                for item in plan:
+                    segs = item["segs"]
+                    cands = j["sylls"][item["i"]][1]
+                    y = None
+                    hz = cands[0] if cands else ""
+                    for cnd in cands:
+                        x = syll_audio.get(cnd)
+                        if x is None:
+                            # 主选同音字合成失败/无效（嗓子只出气声）：按备选顺次试，成功就缓存复用
+                            try:
+                                x = gsv_tts(cnd, voice_id, steps, cache_dir=SYLL_CACHE,
+                                            min_dur=SYLL_MIN_DUR, max_dur=SYLL_MAX_DUR, validator=_syllable_valid,
+                                            attempts=2)
+                                syll_audio[cnd] = x
+                            except Exception:
+                                x = None
+                        if x is None:
+                            continue
+                        try:
+                            y = sing_syllable(x, segs, pitch=pitch)
+                        except Exception as exc:
+                            log("sing", "  (%d/%d) 音节 %s 合成异常：%s" % (k + 1, len(jobs), cnd, str(exc)[:80]))
+                            y = None
+                        if y is not None:
+                            hz = cnd
+                            break
+                    if y is None:
+                        miss_sylls += 1
+                        continue
+                    o = int(round(float(segs[0]["start"]) * SR))
+                    n = min(len(y), len(track) - o)
+                    if n > 0 and o >= 0:
+                        track[o:o + n] += y[:n]
+                        done += 1
+            if done == 0:
+                # 兜底（调试用的 --lyrics-json、对不齐等）：退回整句 TTS 微调旧方案
+                if sm is None:
+                    log("sing", "分析原唱旋律轮廓…")
+                    sm, t_src, voiced_src = orig_f0_contour(voc)
+                try:
+                    tts_x = gsv_tts(j["zh"], voice_id, steps)
+                    y = render_sung_line(tts_x, span_s, span_e, sm, t_src, voiced_src, pitch=pitch, max_dur=max_dur)
+                except Exception as exc:
+                    log("sing", "  (%d/%d) 整句兜底失败：%s ← %s" % (k + 1, len(jobs), str(exc)[:100], j["zh"]))
+                    y = None
+                if y is not None:
+                    o = int(round(span_s * SR))
+                    n = min(len(y), len(track) - o)
+                    if n > 0:
+                        track[o:o + n] += y[:n]
+                        done = 1
+            if done:
+                ok_jobs += 1
+            log("sing", "  (%d/%d) %s  %s  %d/%d 字  用时 %.1f 秒" % (
+                k + 1, len(jobs), j["zh"], "%.1f-%.1f 秒" % (span_s, span_e), done,
+                len(plan) if plan else 1, time.time() - ts))
+        if missed := miss_sylls:
+            log("sing", "注意：有 %d 个音节没唱出来（TTS 失败或无浊音）" % missed)
+        log("sing", "中文人声合成完成：%d/%d 句，用时 %.1f 秒" % (ok_jobs, len(jobs), time.time() - t_sing))
+        if ok_jobs == 0:
+            raise RuntimeError("所有句子都合成失败")
+        track = track[:int(round(dur * SR))]
+        pk = float(np.max(np.abs(track)) + 1e-9)
+        if pk > 0.97:
+            track *= 0.97 / pk
+        zh_voc = os.path.join(work, "zh_voc.wav")
+        sf.write(zh_voc, track.astype(np.float32), SR)
+        zh_voc_44 = os.path.join(work, "zh_voc_44.wav")
+        code, so, se = run([FFMPEG, "-y", "-hide_banner", "-loglevel", "error", "-i", zh_voc,
+                            "-af", "aresample=44100,apad", "-ac", "2", "-t", "%.3f" % dur, zh_voc_44], timeout=600)
+        if code != 0:
+            raise RuntimeError("中文人声转码失败：" + (se or so)[-300:])
+
+
+        # 写中文干声缓存（唱好的干声 + 伴奏），同歌词/音色/移调/步数/片段下次可直接重混
+        try:
+            _uz2 = [[int(it["i"]), zh_by_item.get(it["i"], "")] for it in units_per_item]
+            _ck2 = zh_cache_key(inp, voice_id, pitch, steps, sing_mode, args.start, args.duration, _uz2)
+            _cd2 = os.path.join(COVER_CACHE, "zh", _ck2)
+            os.makedirs(_cd2, exist_ok=True)
+            shutil.copyfile(zh_voc_44, os.path.join(_cd2, "zh_voc_44.wav.tmp"))
+            os.replace(os.path.join(_cd2, "zh_voc_44.wav.tmp"), os.path.join(_cd2, "zh_voc_44.wav"))
+            if not no_acc and os.path.isfile(acc):
+                shutil.copyfile(acc, os.path.join(_cd2, "acc.wav.tmp"))
+                os.replace(os.path.join(_cd2, "acc.wav.tmp"), os.path.join(_cd2, "acc.wav"))
+            json.dump({"no_acc": bool(no_acc), "dur": dur, "lyrics": [j["zh"] for j in jobs]},
+                      open(os.path.join(_cd2, "meta.json"), "w", encoding="utf-8"), ensure_ascii=False)
+            log("cache", "中文干声已缓存（改混音参数可直接重混）：%s" % _ck2)
+        except Exception as exc:
+            log("cache", "中文干声缓存写失败（不影响成品）：%s" % exc)
 
     # 8) 混音：伴奏为准，中文人声比伴奏低 offset_db（默认低 3 LU，伴奏略高于人声又不埋歌词）
     log("mix", "把中文人声混回伴奏…")

@@ -604,7 +604,7 @@ export function apply(ctx: Context): void {
       if (job && job.status === "running") throw bad("上一首还在翻唱，等它结束再来", 409);
       if (switching) throw bad("正在切换设备，稍后再翻唱", 409);
       const mode: "cover" | "zh" = String(body?.mode || "cover") === "zh" ? "zh" : "cover";
-      const args: any = { song, voice: body?.voice, pitch: body?.pitch, start_seconds: body?.start_seconds, preview_seconds: body?.preview_seconds };
+      const args: any = { song, voice: body?.voice, pitch: body?.pitch, start_seconds: body?.start_seconds, preview_seconds: body?.preview_seconds, remix_only: body?.remix_only };
       if (mode === "zh") {
         args.polish = body?.polish;
         args.lyrics = body?.lyrics;
@@ -722,6 +722,7 @@ export function apply(ctx: Context): void {
         steps: { type: "integer", description: "扩散步数，默认 30；越大越细但越慢（10~60）" },
         preview_seconds: { type: "integer", description: "只唱一段试听：取多少秒（上限 600）；省略或 0 = 整首。先试听片段满意再唱整首" },
         start_seconds: { type: "integer", description: "试听片段的起点（秒），默认 0 = 从头" },
+        remix_only: { type: "boolean", description: "只重混音：复用上次唱好的干声和伴奏，不重新分离/换声/合成，只按当前的混音参数重出成品（改了人声相对伴奏的响度后想快速重混时用）；上一次必须先完整唱过一次" },
       },
       required: ["song"],
     },
@@ -749,6 +750,7 @@ export function apply(ctx: Context): void {
         lyrics: { type: "string", description: "可选：用户自己指定的中文歌词，每句用 | 或换行分隔，按顺序对应原曲各句" },
         preview_seconds: { type: "integer", description: "只唱一段试听：取多少秒（上限 600）；省略或 0 = 整首。先试听片段满意再唱整首" },
         start_seconds: { type: "integer", description: "试听片段的起点（秒），默认 0 = 从头" },
+        remix_only: { type: "boolean", description: "只重混音：复用上次唱好的干声和伴奏，不重新分离/换声/合成，只按当前的混音参数重出成品（改了人声相对伴奏的响度后想快速重混时用）；上一次必须先完整唱过一次" },
         preview_lyrics: { type: "boolean", description: "只出歌词草稿、先不合成：把识别/改写后的中文歌词（带原词对照）返回给你看，用户改完或确认后再调一次 cover_song_chinese（改过就带 lyrics，用 | 分隔）。第一次唱某首歌、或用户在意歌词准不准时先传 true" },
       },
       required: ["song"],
