@@ -235,6 +235,10 @@ export function apply(ctx: Context): void {
     pruning = true;
     try {
       const own = await readOwn(ctx);
+      // 上限以配置里的为准（曲库页可改），老配置没有这几项时用常量兜底
+      const outKeepFiles = own.cover?.keep_out_files ?? OUT_KEEP_FILES;
+      const outKeepBytes = (own.cover?.keep_out_mb ?? Math.round(OUT_KEEP_BYTES / 1048576)) * 1048576;
+      const cacheKeepDirs = own.cover?.keep_cache_dirs ?? CACHE_KEEP_DIRS;
       const outDir = own.cover?.out_dir || join(OWN_DATA, "cover", "out");
       const dubDir = join(OWN_DATA, "cover", "cache", "dub");
       const now = Date.now();
@@ -258,7 +262,7 @@ export function apply(ctx: Context): void {
       let kept = 0, bytes = 0;
       for (const f of files) {
         const pinned = keep.has(resolve(f.p)) || now - f.m < 30 * 60 * 1000;
-        if (!pinned && (kept >= OUT_KEEP_FILES || bytes + f.size > OUT_KEEP_BYTES)) {
+        if (!pinned && (kept >= outKeepFiles || bytes + f.size > outKeepBytes)) {
           await rm(f.p, { force: true }).catch(() => undefined);
           continue;
         }
@@ -275,7 +279,7 @@ export function apply(ctx: Context): void {
       dirs.sort((a, b) => b.m - a.m);
       let keptDirs = 0;
       for (const d of dirs) {
-        if (keptDirs < CACHE_KEEP_DIRS || now - d.m < 10 * 60 * 1000) { keptDirs++; continue; }
+        if (keptDirs < cacheKeepDirs || now - d.m < 10 * 60 * 1000) { keptDirs++; continue; }
         await rm(d.p, { recursive: true, force: true }).catch(() => undefined);
       }
     } catch {
@@ -290,8 +294,10 @@ export function apply(ctx: Context): void {
     if (spaceCache && Date.now() - spaceCache.at < 5000) return spaceCache.v;
     const sp: any = {
       out_files: 0, out_mb: 0, cache_dirs: 0, cache_mb: 0,
-      keep_out_files: OUT_KEEP_FILES, keep_out_mb: Math.round(OUT_KEEP_BYTES / 1048576),
-      keep_cache_dirs: CACHE_KEEP_DIRS, history_max: HISTORY_MAX,
+      keep_out_files: own?.cover?.keep_out_files ?? OUT_KEEP_FILES,
+      keep_out_mb: own?.cover?.keep_out_mb ?? Math.round(OUT_KEEP_BYTES / 1048576),
+      keep_cache_dirs: own?.cover?.keep_cache_dirs ?? CACHE_KEEP_DIRS,
+      history_max: HISTORY_MAX,
     };
     try {
       const outDir = own?.cover?.out_dir || join(OWN_DATA, "cover", "out");
@@ -897,10 +903,26 @@ export function apply(ctx: Context): void {
       }
       if (body && "auto_download" in body) patch.auto_download = body.auto_download === true || body.auto_download === "true" || body.auto_download === 1;
       if (body && "download_dir" in body) patch.download_dir = String(body.download_dir || "").trim();
-      if (!Object.keys(patch).length) throw bad("没有要保存的项（download_source / auto_download / download_dir）");
+      // 自动清理的上限（曲库页「自动清理」）：成品最多几个、合计多少 MB、干声缓存最多几个
+      const numField = (key: string, lo: number, hi: number, label: string) => {
+        if (!body || !(key in body)) return undefined;
+        const n = Number(body[key]);
+        if (!Number.isFinite(n)) throw bad(label + "要是数字");
+        if (n < lo || n > hi) throw bad(label + "要在 " + lo + "~" + hi + " 之间");
+        return Math.round(n);
+      };
+      const kof = numField("keep_out_files", 5, 500, "成品最多留几个");
+      const kom = numField("keep_out_mb", 50, 5000, "成品合计上限（MB）");
+      const kcd = numField("keep_cache_dirs", 2, 500, "干声缓存最多留几个");
+      if (kof !== undefined) patch.keep_out_files = kof;
+      if (kom !== undefined) patch.keep_out_mb = kom;
+      if (kcd !== undefined) patch.keep_cache_dirs = kcd;
+      if (!Object.keys(patch).length && body?.prune !== true) throw bad("没有要保存的项（download_source / auto_download / download_dir / keep_out_files / keep_out_mb / keep_cache_dirs，或 prune）");
       own.cover = normalizeCover({ ...own.cover, ...patch }, own.cover);
       await writeOwn(ctx, own);
       ctx.logger?.info?.(`[voice-hub] 曲库在线设置保存：${Object.keys(patch).join(",")}`);
+      spaceCache = null;
+      if (body?.prune === true) await pruneCoverData();
       return replyJson(res, 200, { ok: true, data: { state: await buildState() } });
     } catch (error: any) {
       return replyJson(res, Number(error?.status) || 400, { ok: false, error: msgOf(error) });

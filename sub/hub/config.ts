@@ -43,6 +43,9 @@ export type CoverConfig = {
   auto_f0_adjust: boolean;     // 自动微调音高（默认关）
   dereverb: number;            // 换声前去混响强度 0~1（0 = 关）
   keep_backing: boolean;       // 和声保留：拆出和声不换声（audio_separator，默认关闭）
+  keep_out_files: number;      // 自动清理：成品目录 out 最多留几个文件
+  keep_out_mb: number;         // 自动清理：成品目录合计上限（MB）
+  keep_cache_dirs: number;     // 自动清理：干声缓存 cache/dub 最多留几个目录
   wait_ms: number;
   auto_download: boolean;
   download_source: string;     // 本地曲库没有时上网找歌的来源：auto（B站→GD）| bili | gd
@@ -87,6 +90,9 @@ export const COVER_DEFAULTS: CoverConfig = {
   auto_f0_adjust: false,
   dereverb: 0,
   keep_backing: false,
+  keep_out_files: 40,
+  keep_out_mb: 600,
+  keep_cache_dirs: 24,
   wait_ms: 900000,
   auto_download: true,
   download_source: "auto",
@@ -149,13 +155,16 @@ export function normalizeCover(raw: any, base: CoverConfig = COVER_DEFAULTS): Co
     song_dirs: str(r.song_dirs, base.song_dirs),
     download_dir: str(r.download_dir, base.download_dir),
     out_dir: str(r.out_dir, base.out_dir),
-    vocal_offset_db: num(r.vocal_offset_db, -12, 0, base.vocal_offset_db),
+    vocal_offset_db: num(r.vocal_offset_db, -12, 6, base.vocal_offset_db),
     normalize_lufs: num(r.normalize_lufs, -30, 0, base.normalize_lufs),
     auto_align: normBool(r.auto_align, base.auto_align),
     f0_condition: normBool(r.f0_condition, base.f0_condition),
     auto_f0_adjust: normBool(r.auto_f0_adjust, base.auto_f0_adjust),
     dereverb: num(r.dereverb, 0, 1, base.dereverb),
     keep_backing: normBool(r.keep_backing, base.keep_backing),
+    keep_out_files: num(r.keep_out_files, 5, 500, base.keep_out_files, true),
+    keep_out_mb: num(r.keep_out_mb, 50, 5000, base.keep_out_mb, true),
+    keep_cache_dirs: num(r.keep_cache_dirs, 2, 500, base.keep_cache_dirs, true),
     wait_ms: num(r.wait_ms, 60000, 3600000, base.wait_ms, true),
     auto_download: normBool(r.auto_download, base.auto_download),
     download_source: (() => { const v = str(r.download_source, base.download_source).toLowerCase(); return ["auto", "bili", "gd"].includes(v) ? v : "auto"; })(),

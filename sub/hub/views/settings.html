@@ -253,7 +253,7 @@ audio{width:100%;margin-top:8px}
         <div class="hr sep"></div>
         <h3 class="sub-h">混音与换声 <small>不改音色、只调味道的参数</small></h3>
         <div class="row2">
-          <label class="field"><span>人声相对伴奏（dB） <em>默认 -2；越接近 0 人声越大（-12~0）</em></span><input id="cv-vocal-offset" type="number" min="-12" max="0" step="0.5"></label>
+          <label class="field"><span>人声相对伴奏（dB） <em>默认 -2；数值越大，人声越靠前（-12~6）</em></span><input id="cv-vocal-offset" type="number" min="-12" max="6" step="0.5"></label>
           <label class="field"><span>成品响度归一（LUFS） <em>0 = 不归一；常用 -14</em></span><input id="cv-normalize" type="number" min="-30" max="0" step="0.5"></label>
         </div>
         <div class="row2">
@@ -354,6 +354,21 @@ audio{width:100%;margin-top:8px}
             <span class="hub-hint" id="lib-save-info"></span>
           </div>
           <p class="hub-hint">纯音乐 / 伴奏 / 无人声版本会被过滤掉（标题关键词 + Whisper 歌词检测）；下载后自动进入曲库，翻唱时就能搜到。</p>
+        </section>
+        <section class="card">
+          <h2>自动清理 <small>翻唱成品和干声缓存不无限涨 · 任务结束时自动跑一次，插件启动时也跑一次</small></h2>
+          <p class="hub-hint" id="lib-usage">读取中…</p>
+          <div class="row3">
+            <label class="field"><span>成品最多留几个 <em>5 ~ 500</em></span><input id="lib-keep-files" type="number" min="5" max="500" step="1"></label>
+            <label class="field"><span>成品合计上限（MB）<em>50 ~ 5000</em></span><input id="lib-keep-mb" type="number" min="50" max="5000" step="50"></label>
+            <label class="field"><span>干声缓存最多留几个 <em>2 ~ 500</em></span><input id="lib-keep-dirs" type="number" min="2" max="500" step="1"></label>
+          </div>
+          <div class="row">
+            <button class="btn primary" id="btn-lib-cleansave" type="button">保存清理设置</button>
+            <button class="btn ghost" id="btn-lib-prune" type="button">现在清理一次</button>
+            <span class="hub-hint" id="lib-clean-info"></span>
+          </div>
+          <p class="hub-hint">从最旧的开始删；最近 30 分钟动过的、最近任务里还能点播放的、正在跑的都不动；干声缓存 10 分钟内不动。只清成品和缓存，不碰曲库里的歌。</p>
         </section>
       </div>
     </div>
@@ -979,6 +994,7 @@ audio{width:100%;margin-top:8px}
 
   // ── 曲库板块 ──────────────────────────────────────────
   var libDirty = false;
+  var cleanDirty = false;
   var libState = null;
 
   function fillLibrary() {
@@ -1028,6 +1044,15 @@ audio{width:100%;margin-top:8px}
       var ls = $("lib-source"); if (ls) ls.value = c.downloadSource || "auto";
       var dd = $("lib-dl-dir"); if (dd) dd.value = c.downloadDir || "";
     }
+    var sp = (S && S.space) || {};
+    if (sp.out_files != null) {
+      setText("lib-usage", "现在占用：成品目录 " + sp.out_files + " 个 / " + sp.out_mb + " MB，干声缓存 " + sp.cache_dirs + " 个 / " + sp.cache_mb + " MB；最近任务最多留 " + (sp.history_max == null ? "-" : sp.history_max) + " 条。");
+    }
+    if (!cleanDirty) {
+      var kf = $("lib-keep-files"); if (kf && sp.keep_out_files != null) kf.value = sp.keep_out_files;
+      var km = $("lib-keep-mb"); if (km && sp.keep_out_mb != null) km.value = sp.keep_out_mb;
+      var kd = $("lib-keep-dirs"); if (kd && sp.keep_cache_dirs != null) kd.value = sp.keep_cache_dirs;
+    }
   }
 
   async function libDirs(body, okMsg) {
@@ -1076,6 +1101,39 @@ audio{width:100%;margin-top:8px}
     } catch (e) {
       notice("保存在线设置失败：" + e.message, "err");
       setText("lib-save-info", "保存失败");
+    } finally { btn.disabled = false; }
+  }
+
+  async function libSaveClean() {
+    var btn = $("btn-lib-cleansave"); btn.disabled = true;
+    try {
+      var j = await post("/api/library/settings", {
+        keep_out_files: $("lib-keep-files").value.trim(),
+        keep_out_mb: $("lib-keep-mb").value.trim(),
+        keep_cache_dirs: $("lib-keep-dirs").value.trim()
+      });
+      cleanDirty = false;
+      if (j.data && j.data.state) { S = j.data.state; render(); }
+      fillLibrary();
+      setText("lib-clean-info", "已保存");
+      notice("自动清理设置已保存。", "ok");
+    } catch (e) {
+      notice("保存清理设置失败：" + e.message, "err");
+      setText("lib-clean-info", "保存失败：" + e.message);
+    } finally { btn.disabled = false; }
+  }
+
+  async function libPruneNow() {
+    var btn = $("btn-lib-prune"); btn.disabled = true;
+    try {
+      var j = await post("/api/library/settings", { prune: true });
+      if (j.data && j.data.state) { S = j.data.state; render(); }
+      fillLibrary();
+      setText("lib-clean-info", "已清理一次");
+      notice("已按当前上限清理一次成品和干声缓存。", "ok");
+    } catch (e) {
+      notice("清理失败：" + e.message, "err");
+      setText("lib-clean-info", "清理失败：" + e.message);
     } finally { btn.disabled = false; }
   }
 
@@ -1226,6 +1284,15 @@ audio{width:100%;margin-top:8px}
   $("btn-lib-add").addEventListener("click", libAddFromInput);
   $("btn-lib-rescan").addEventListener("click", libRescan);
   $("btn-lib-save").addEventListener("click", libSaveSettings);
+  $("btn-lib-cleansave").addEventListener("click", libSaveClean);
+  $("btn-lib-prune").addEventListener("click", libPruneNow);
+  ["lib-keep-files", "lib-keep-mb", "lib-keep-dirs"].forEach(function (id) {
+    var el = $(id);
+    if (!el) return;
+    var onEdit = function () { cleanDirty = true; };
+    el.addEventListener("input", onEdit);
+    el.addEventListener("change", onEdit);
+  });
   $("btn-lib-search").addEventListener("click", function () { libSearch(false); });
   $("btn-lib-online").addEventListener("click", function () { libSearch(true); });
   $("lib-q").addEventListener("keydown", function (ev) { if (ev.key === "Enter") { ev.preventDefault(); libSearch(false); } });

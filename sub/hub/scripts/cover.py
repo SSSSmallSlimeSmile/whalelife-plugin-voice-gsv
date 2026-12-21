@@ -525,7 +525,7 @@ def main():
     voc_db = loudness_lufs(voc) if voc else None
     vc_db = loudness_lufs(vc_wav)
     acc_db = loudness_lufs(acc)
-    offset_db = max(-12.0, min(0.0, float(args.vocal_offset_db)))
+    offset_db = max(-12.0, min(6.0, float(args.vocal_offset_db)))
     gain_db = 0.0
     target_db = None
     if vc_db is not None:

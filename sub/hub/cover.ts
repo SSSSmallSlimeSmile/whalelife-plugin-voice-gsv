@@ -549,6 +549,26 @@ export function findSong(query: string, rows: SongRow[]): { song: SongRow | null
   return { song: null, cands: part2.slice(0, 15) };
 }
 
+/** 同一首歌在曲库里有多个版本（不同目录/格式）时挑一条：无损优先，其次文件更大（码率更高）。 */
+function pickBestVersion(cands: SongRow[]): SongRow {
+  const rank = (p: string) => {
+    const e = extname(p).toLowerCase();
+    if (e === ".flac" || e === ".wav" || e === ".ape" || e === ".aiff") return 3;
+    if (e === ".mp3") return 2;
+    if (e === ".m4a" || e === ".aac" || e === ".ogg") return 1;
+    return 0;
+  };
+  return [...cands].sort((a, b) => rank(b.path) - rank(a.path) || b.size - a.size || a.stem.localeCompare(b.stem, "zh-CN"))[0];
+}
+
+/** 多版本命中时给调用方一句说明：一共几个版本、自动选了哪一个、想换怎么说。 */
+function dupNote(songQ: string, picked: SongRow, all: SongRow[]): string {
+  const fmt = (c: SongRow) => "《" + c.stem + "》" + (c.size ? "（" + (c.size / 1048576).toFixed(1) + " MB）" : "");
+  return "「" + songQ + "」在曲库里匹配到 " + all.length + " 个版本：" + all.slice(0, 6).map(fmt).join("、") + (all.length > 6 ? " 等" : "") + "；"
+    + "已按「无损优先、文件更大（码率更高）优先」自动选了 " + picked.path + "。"
+    + "可以顺口告诉用户用的是哪一个版本；用户要指定别的版本，请把歌名说完整些再唱。";
+}
+
 function asSong(fetched: { path: string; size?: number }, query: string): SongRow {
   const p = fetched.path;
   const file = basename(p);
@@ -1205,18 +1225,23 @@ export class CoverService {
   }
 
   /** 本地优先；本地只有纯音乐/伴奏或没有时，联网找带人声歌词的版本。 */
-  async resolveCoverSong(s: ResolvedCover, parent: any, songQ: string): Promise<{ song: SongRow | null; err: string }> {
+  async resolveCoverSong(s: ResolvedCover, parent: any, songQ: string): Promise<{ song: SongRow | null; err: string; note?: string }> {
     const rows = await scanSongs(s);
     const { song, cands } = findSong(songQ, rows);
     const okLocal = async (c: SongRow): Promise<boolean> => {
       if (isInstrumental(c.stem)) return false;
       return (await checkHasLyrics(s, parent, c.path, (m) => this.log(m))) !== false;
     };
-    if (song && await okLocal(song)) return { song, err: "" };
+    if (song && await okLocal(song)) {
+      const dupes = rows.filter((r) => r.stem.toLowerCase() === song.stem.toLowerCase());
+      return dupes.length > 1 ? { song, err: "", note: dupNote(songQ, song, dupes) } : { song, err: "" };
+    }
     if (song) {
       for (const c of cands) {
         if (c === song) continue;
-        if (await okLocal(c)) return { song: c, err: "" };
+        if (await okLocal(c)) {
+          return { song: c, err: "", note: "《" + song.stem + "》没有可唱的人声，改用了曲库里的另一个版本《" + c.stem + "》（" + c.path + "）。" };
+        }
       }
       if (s.autoDownload) {
         const online = await onlineFetch(s, parent, songQ);
@@ -1232,8 +1257,8 @@ export class CoverService {
     for (const c of cands) if (await okLocal(c)) good.push(c);
     if (good.length === 1) return { song: good[0], err: "" };
     if (good.length > 1) {
-      const names = good.slice(0, 10).map((c) => `《${c.stem}》`).join("、");
-      return { song: null, err: `「${songQ}」匹配到多首歌：${names}，请把歌名说完整一点。` };
+      const picked = pickBestVersion(good);
+      return { song: picked, err: "", note: dupNote(songQ, picked, good) };
     }
     if (s.autoDownload) {
       const online = await onlineFetch(s, parent, songQ);
@@ -1281,7 +1306,7 @@ export class CoverService {
       const { s, parent } = await this.context();
       if (!existsSync(s.coverScript)) return `找不到翻唱脚本：${s.coverScript}`;
       await ensureCoverDirs(s);
-      const { song, err } = await this.resolveCoverSong(s, parent, songQ);
+      const { song, err, note } = await this.resolveCoverSong(s, parent, songQ);
       if (!song) return err;
       const names = await refNames(s);
       const voice = findCoverVoice(s, names, parent, args?.voice);
@@ -1340,6 +1365,7 @@ export class CoverService {
       const chInfo = chM ? `（高潮片段：从 ${mmss(Number(chM[1]))} 起，共 ${Math.round(Number(chM[2]) - Number(chM[1]))} 秒）` : "";
       return `翻唱《${song.stem}》${chorus ? "高潮片段" : clipSec ? "试听片段" : ""}已完成（成品 ${sizeMb.toFixed(1)} MB，用时 ${elapsed.toFixed(0)} 秒）${chorus ? chInfo : clipSec ? `（片段：${clipStart} 秒起，取 ${clipSec} 秒）` : ""}。`
         + (chorus ? "只唱了自动找的高潮片段；用户想要整首时去掉 chorus 再唱即可。\n" : clipSec ? "这是试听片段，用户满意后可以去掉 preview_seconds 再唱整首。\n" : "")
+        + (note ? "（" + note + "）\n" : "")
         + "把下面这一行原样放进回复里，页面上会出现播放器：\n"
         + `[[voice:${sendPath}]]\n`
         + (noAcc ? "（注意：这首歌是清唱素材，本身没有伴奏，成品只有人声；可以换一首带伴奏的歌，或把同名伴奏文件放在歌曲旁边再唱。）\n" : "")
