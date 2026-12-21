@@ -148,8 +148,8 @@ audio{width:100%;margin-top:8px}
       <section class="card">
         <h2>运行设备 <small>CPU / GPU（Vulkan）</small></h2>
         <div class="row">
-          <button class="btn" id="btn-dev-cpu" type="button">CPU 运行</button>
           <button class="btn" id="btn-dev-gpu" type="button">GPU 运行</button>
+          <button class="btn" id="btn-dev-cpu" type="button">CPU 运行</button>
         </div>
         <p class="hint" id="device-info">读取中…</p>
         <p class="hint">切换会改写嗓子配置 <code>gsv.args</code> 里的 <code>--device</code> / <code>--threads</code>（写前备份），停掉旧引擎、再拉起新引擎并等 <code>/health</code> 就绪，可能几秒到几十秒。GPU 走 Vulkan，速度快但显存不足时会起不来，失败可切回 CPU。</p>
@@ -192,6 +192,17 @@ audio{width:100%;margin-top:8px}
         <div id="cv-zh-only">
           <label class="field"><span>指定中文歌词 <em>可选，每句用 | 或换行分隔</em></span><textarea id="cv-lyrics" rows="2" spellcheck="false" placeholder="留空则由插件识别原词并译成中文"></textarea></label>
           <label class="check"><input type="checkbox" id="cv-polish" checked><span>允许对中文歌词轻度润色</span></label>
+          <div class="row2">
+            <label class="field"><span>改词模型 <em>中文翻唱填词用哪个对话模型</em></span>
+              <select id="cv-llm-source">
+                <option value="host">WhaleLife 宿主模型服务</option>
+                <option value="ollama">本机 Ollama</option>
+              </select>
+            </label>
+            <label class="field" id="cv-llm-model-wrap"><span>宿主对话模型 <em>留空 = 第一个可用的</em></span>
+              <select id="cv-llm-model"><option value="">自动（第一个可用的）</option></select>
+            </label>
+          </div>
         </div>
         <div class="row">
           <button class="btn primary" id="btn-cv-sing" type="button">开始翻唱</button>
@@ -289,6 +300,7 @@ audio{width:100%;margin-top:8px}
     }
     fillPanel();
     fillCover();
+    fillLlm();
   }
 
   function fillPanel() {
@@ -353,6 +365,41 @@ audio{width:100%;margin-top:8px}
     if (cur && names.indexOf(cur) >= 0) sel.value = cur;
     applyMode();
     renderJob();
+  }
+
+  function fillLlm() {
+    var el = S && S.llm;
+    if (!el) return;
+    var src = $("cv-llm-source");
+    var mod = $("cv-llm-model");
+    src.value = el.source === "ollama" ? "ollama" : "host";
+    var models = el.models || [];
+    var want = String(el.model || "");
+    var opts = ["<option value=\"\">自动（第一个可用的）</option>"];
+    var seen = false;
+    models.forEach(function (m) {
+      var id = String(m.id || "");
+      if (!id) return;
+      if (id === want) seen = true;
+      opts.push("<option value=\"" + esc(id) + "\">" + esc(m.name && m.name !== id ? m.name + "（" + id + "）" : id) + "</option>");
+    });
+    if (want && !seen) opts.push("<option value=\"" + esc(want) + "\">" + esc(want) + "（不在可用列表里）</option>");
+    mod.innerHTML = opts.join("");
+    mod.value = want;
+    $("cv-llm-model-wrap").style.display = src.value === "host" ? "" : "none";
+  }
+
+  async function saveLlm() {
+    var body = { source: $("cv-llm-source").value, model: $("cv-llm-model").value };
+    fillLlm();
+    try {
+      var j = await post("/api/llm", body);
+      if (j.data && j.data.state) { S = j.data.state; render(); }
+      else { await refresh(true); }
+      notice("改词模型已保存。", "ok");
+    } catch (e) {
+      notice("改词模型保存失败：" + e.message, "err");
+    }
   }
 
   function applyMode() {
@@ -602,6 +649,8 @@ audio{width:100%;margin-top:8px}
   $("btn-ref-play").addEventListener("click", playRef);
   $("ref-player").addEventListener("error", function () { notice("这个参考音放不了：可能不在嗓子允许的 refs 目录里，或不是有效的 wav。", "warn"); });
   $("cv-mode").addEventListener("change", applyMode);
+  $("cv-llm-source").addEventListener("change", saveLlm);
+  $("cv-llm-model").addEventListener("change", saveLlm);
   $("btn-cv-sing").addEventListener("click", startSing);
   $("btn-cv-cancel").addEventListener("click", cancelCover);
   $("btn-cv-download").addEventListener("click", function () {

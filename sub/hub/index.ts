@@ -26,6 +26,7 @@ import type { OwnConfig } from "./config.ts";
 import { CoverService, resolveCover } from "./cover.ts";
 import { deviceInfo, engineSnapshot, getLastSwitch, isReady, spawnEngineDirect, switchDevice } from "./device.ts";
 import { renderSettingsHtml } from "./ui.ts";
+import { hostChatModels, startLlmBridge } from "./llm-bridge.ts";
 
 const BASE = "/plugins/voice-gsv/hub";
 const VERSION = "0.3.0";
@@ -172,9 +173,13 @@ export function apply(ctx: Context): void {
     if (job.log.length > 60) job.log.splice(0, job.log.length - 60);
   };
 
+  // 改词模型桥：中文翻唱填词走 WhaleLife 宿主的对话模型（说 Ollama 那套接口）
+  const llmBridge = startLlmBridge(ctx as any, (message: string) => ctx.logger?.info?.(message));
+
   const cover = new CoverService(ctx as any, {
     ensureEngine,
     engineHealthy,
+    llmBridgeUrl: () => llmBridge.url(),
     log: (message: string) => {
       ctx.logger?.info?.(message);
       pushJobLog(message);
@@ -297,6 +302,11 @@ export function apply(ctx: Context): void {
       cover: { ...(coverInfo || {}), error: coverError || (coverInfo ? "" : "翻唱状态不可用") },
       job: publicJob(),
       switching,
+      llm: {
+        source: own.cover.llm_source,
+        model: own.cover.llm_model,
+        models: hostChatModels(ctx),
+      },
       parent_config: { exists: Boolean(parent), path: PARENT_CONFIG_FILE, error: parentError },
       paths: { own_data: OWN_DATA, parent_config: PARENT_CONFIG_FILE, scripts: join(HERE, "scripts"), views: join(HERE, "views") },
       defaults: { panel: PANEL_DEFAULTS, cover: COVER_DEFAULTS },
@@ -337,6 +347,25 @@ export function apply(ctx: Context): void {
       own.panel_params = normalizePanelParams({ ...own.panel_params, ...paramsIn }, own.panel_params);
       await writeOwn(ctx, own);
       ctx.logger?.info?.(`[voice-hub] 合成参数保存：${Object.keys(paramsIn).join(",") || "-"}`);
+      return replyJson(res, 200, { ok: true, data: { state: await buildState() } });
+    } catch (error: any) {
+      return replyJson(res, Number(error?.status) || 400, { ok: false, error: msgOf(error) });
+    }
+  });
+
+  // 保存中文翻唱改词模型：用宿主对话模型还是本机 Ollama，以及选哪个宿主模型。
+  ctx.web.api(`${BASE}/api/llm`, async (req: any, res: any) => {
+    try {
+      const body = await readJsonBody(req);
+      const own: OwnConfig = await readOwn(ctx);
+      if (body?.source !== undefined) {
+        const src = String(body.source ?? "").trim();
+        if (!["host", "ollama"].includes(src)) throw bad("source 只能是 host 或 ollama");
+        own.cover.llm_source = src;
+      }
+      if (body?.model !== undefined) own.cover.llm_model = String(body.model ?? "").trim().slice(0, 200);
+      await writeOwn(ctx, own);
+      ctx.logger?.info?.(`[voice-hub] 改词模型保存：${own.cover.llm_source} / ${own.cover.llm_model || "（自动）"}`);
       return replyJson(res, 200, { ok: true, data: { state: await buildState() } });
     } catch (error: any) {
       return replyJson(res, Number(error?.status) || 400, { ok: false, error: msgOf(error) });
@@ -696,6 +725,11 @@ export function apply(ctx: Context): void {
   // ── 生命周期 ──────────────────────────────────────────────
   ctx.on("whalelife/shutdown", () => {
     try {
+      llmBridge.close();
+    } catch {
+      /* ignore */
+    }
+    try {
       cover.killCurrent();
     } catch {
       /* ignore */
@@ -703,6 +737,11 @@ export function apply(ctx: Context): void {
   });
   try {
     ctx.signal?.addEventListener("abort", () => {
+      try {
+        llmBridge.close();
+      } catch {
+        /* ignore */
+      }
       try {
         cover.killCurrent();
       } catch {

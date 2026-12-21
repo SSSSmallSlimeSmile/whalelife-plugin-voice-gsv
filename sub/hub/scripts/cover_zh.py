@@ -1811,32 +1811,45 @@ def build_units(asr, notes):
     return items, plans
 
 
+def _chat_model_names():
+    """Ollama 里能对话的模型（capabilities 含 chat 或没标 capabilities 的）。embedding 模型不能拿来改词。"""
+    try:
+        with urllib.request.urlopen(OLLAMA + "/api/tags", timeout=5) as r:
+            tags = json.loads(r.read().decode("utf-8"))
+    except Exception:
+        return []
+    out = []
+    for m in tags.get("models", []):
+        name = m.get("name") or ""
+        if not name:
+            continue
+        caps = m.get("capabilities")
+        if caps is None or "chat" in caps:
+            out.append(name)
+    return out
+
+
 def pick_llm_model(preferred=None):
     if preferred:
         return preferred
     env = os.environ.get("WHALELIFE_SING_LLM")
     if env:
         return env
+    names = _chat_model_names()
+    if not names:
+        return ""
     try:
         with urllib.request.urlopen(OLLAMA + "/api/ps", timeout=5) as r:
             ps = json.loads(r.read().decode("utf-8"))
-        ms = [m.get("name") for m in ps.get("models", []) if m.get("name")]
+        ms = [m.get("name") for m in ps.get("models", []) if m.get("name") in names]
         if ms:
             return ms[0]
     except Exception:
         pass
-    try:
-        with urllib.request.urlopen(OLLAMA + "/api/tags", timeout=5) as r:
-            tags = json.loads(r.read().decode("utf-8"))
-        names = [m.get("name") for m in tags.get("models", []) if m.get("name")]
-        for cand in ("qwen4-swift:latest", "huihui_ai/Qwen4-abliterated:latest"):
-            if cand in names:
-                return cand
-        if names:
-            return names[0]
-    except Exception:
-        pass
-    return "qwen4-swift:latest"
+    for cand in ("qwen4-swift:latest", "huihui_ai/Qwen4-abliterated:latest", "qwen3:8b", "qwen2.5:7b"):
+        if cand in names:
+            return cand
+    return names[0]
 
 
 def call_ollama(model, messages, timeout=900, num_predict=6000):
@@ -2231,6 +2244,8 @@ def main():
             meta = {"title": (ref or {}).get("title") or title_query, "artist": (ref or {}).get("artist") or "",
                     "ref_text": (ref or {}).get("text") or ""}
             model = pick_llm_model(args.llm_model or None)
+            if not model:
+                raise RuntimeError("本机 Ollama 里没有能对话的模型（只有 embedding 模型或一个都没有），中文翻唱改词用不了；先 ollama pull qwen2.5:7b 之类，或直接传 lyrics / 不润色")
             log("adapt", "用本地大模型 %s 改写中文歌词（%s%s）…" % (
                 model, "润色原词" if lang_code.startswith("zh") else "翻译",
                 "" if not args.no_polish else "，不润色"))
