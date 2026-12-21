@@ -236,6 +236,7 @@ export function sanitize(input: any): { top: Record<string, unknown>; gsv: Recor
   if ("interrupt_reading" in src) top.interrupt_reading = bool(src.interrupt_reading);
   if ("auto_read" in src) top.auto_read = bool(src.auto_read);
   if ("synth_cache" in src) top.synth_cache = bool(src.synth_cache);
+  if ("auto_ensure_tone" in src) top.auto_ensure_tone = bool(src.auto_ensure_tone);
   if ("auto_scope" in src) {
     const value = text(src.auto_scope).toLowerCase();
     if (value === "f9" || value === "all" || value === "lead") top.auto_scope = value;
@@ -318,6 +319,12 @@ const STYLE = `
 .pg-voice-row{text-align:left;padding:8px 12px;font-size:13.5px;line-height:1.5;border-radius:8px;border:1px solid rgba(127,127,127,.28);background:transparent;color:inherit;cursor:pointer;font-family:inherit}
 .pg-voice-row:hover{background:rgba(127,127,127,.10)}
 .pg-voice-row.on{border-color:#7c5cff;background:rgba(124,92,255,.12);color:#6d4aff;font-weight:700}
+.pg-tone-log{display:flex;flex-direction:column;gap:6px}
+.pg-tone-log-row{padding:8px 12px;font-size:13.5px;line-height:1.6;border-radius:8px;border:1px solid rgba(127,127,127,.28)}
+.pg-tone-log-row.bad{opacity:.72;border-style:dashed}
+.pg-tone-log-head{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.pg-tone-log-row audio{width:100%;margin-top:6px}
+.pg-tone-hist summary{cursor:pointer;font-size:13px;opacity:.8;margin:4px 0}
 .btn:disabled{opacity:.45;cursor:not-allowed}
 .pg-tabs{display:flex;gap:4px;flex-wrap:wrap;margin-right:auto}
 .pg-tab{padding:7px 13px;font-size:14px;line-height:1.2;border-radius:8px;border:1px solid transparent;background:transparent;color:inherit;cursor:pointer;font-family:inherit;opacity:.7}
@@ -609,6 +616,8 @@ export function renderPage(cfg: any, status: any = {}, ttsList: any[] = [], abou
   <div class="pg-item"><div class="pg-row"><label class="pg-label" for="voice_base">用哪只嗓子</label><select id="voice_base">${voiceBaseOpts}</select><select id="voice_tone">${voiceToneOpts}</select><input type="hidden" id="voice_name" value="${esc(voiceNow)}"><p class="pg-hint">先选音色，再选情绪：同一个声音可以挂多种情绪，每种情绪各配一段带那种口气的参考音。情绪那栏里没有想要的，说明还没给这个音色存过。选「不用库」就用本页最底下折起来的「手填」。改动要保存。</p><div class="pg-btns" style="margin:8px 0 0"><button class="btn" type="button" id="check_ref">检查这套参考音</button></div><div class="pg-result" id="ref_report" hidden></div></div></div>
 </div>
 
+<div class="pg-item"><div class="pg-row"><div class="pg-check"><input type="checkbox" id="auto_ensure_tone"${c.auto_ensure_tone !== false ? " checked" : ""}><label class="pg-label" for="auto_ensure_tone">自动合成新情绪</label></div><p class="pg-hint">勾上后：念的时候点名一个库里没有的情绪（比如 furina@慵懒），插件先去「情绪」页配的素材库里找一条像的参考音，入库并试合成，成了下一句就接上；可能要等几秒，等不及就先按本色念。默认勾上；取消勾选后，没这个情绪就报「没有这个音色」。勾完自动保存。</p></div></div>
+
 <div class="pg-item"><div class="pg-row">
   <p class="pg-sub">情绪怎么选（规则）</p>
   <p class="pg-hint"><b>手动永远优先</b>：写 <code>furina@撒娇</code> 就直接用撒娇。<br>上面选的档位决定不写具体情绪时怎么办：<br>· <b>本色</b>（不带 @）：不指定 = 本色，不调模型、不随机<br>· <b>auto</b>：不指定 = 只让下面的对话模型按要念的文字挑；挑不出 / 答「无」/ 失败 = 本色<br>· <b>semi</b>：不指定 = 只按「情绪」页的「semi 情绪识别词」快筛，句子里命中哪个词就用哪个情绪；没命中 = 本色（不调模型、不随机）<br>· <b>semi+auto</b>：先按识别词快筛，命中哪个词就用哪个情绪；没命中再让对话模型挑；挑不出 = 本色<br>· <b>random</b>：不指定 = 从该音色已有情绪里随机抽一条（避开上一次用过的）<br>调用方也可以明确写 <code>furina@auto</code> / <code>furina@semi</code> / <code>furina@semi_auto</code> / <code>furina@random</code>，含义同上。</p>
@@ -703,6 +712,13 @@ export function renderPage(cfg: any, status: any = {}, ttsList: any[] = [], abou
   <p class="pg-sub">各音色已存的情绪</p>
   <div class="pg-hint">${toneSummary}</div>
   <p class="pg-hint">要加新情绪：到「音色」页填「音色名 + 情绪 + 参考音频」存成音色。念的时候也可以手动指定：<code>小满@撒娇</code>。</p>
+</div></div>
+
+<div class="pg-item"><div class="pg-row">
+  <p class="pg-sub">新造情绪记录 <span id="tone_log_count"></span></p>
+  <p class="pg-hint">库里没有的情绪被现造时（成功的、失败的）都记在这，最近 200 条，倒序。成功的能听试音、能「撤掉」——撤掉会从音色库删掉这条，并清掉自动造时拷进去的参考音和试音样本；失败写着原因和冷却到什么时候。</p>
+  <div id="tone_log" class="pg-tone-log"><div class="pg-hint">点「刷新」看。</div></div>
+  <div class="pg-btns" style="margin:8px 0 0"><button class="btn" type="button" id="tone_log_refresh">刷新</button></div>
 </div></div>
 
 <div class="pg-item"><div class="pg-row">
@@ -1467,6 +1483,7 @@ async function saveAll() {
       pipe_sentences: $("pipe_sentences").checked,
       interrupt_reading: $("interrupt_reading").checked,
       synth_cache: $("synth_cache").checked,
+      auto_ensure_tone: $("auto_ensure_tone").checked,
       auto_read: $("auto_read").checked,
       auto_scope: $("auto_scope").value,
       engine: $("engine").value,
@@ -1670,6 +1687,147 @@ function refreshToneParamsText() {
   box.value = base ? toneParamsText(base) : "";
   box.placeholder = base ? "撒娇: speed=0.95, top_k=8" : "先到「音色」页选一个音色";
 }
+$("auto_ensure_tone").onchange = function () { saveAll(); };
+function tlTime(at) {
+  if (!at) return "";
+  var d = new Date(at);
+  function p(n) { return (n < 10 ? "0" : "") + n; }
+  return (d.getMonth() + 1) + "-" + p(d.getDate()) + " " + p(d.getHours()) + ":" + p(d.getMinutes());
+}
+function tlRow(e, pending) {
+  var row = document.createElement("div");
+  row.className = "pg-tone-log-row" + (e.ok ? "" : " bad");
+  var head = document.createElement("div");
+  head.className = "pg-tone-log-head";
+  var name = document.createElement("b");
+  name.textContent = e.base + "@" + e.tone;
+  head.appendChild(name);
+  var tag = document.createElement("span");
+  tag.className = "pg-hint";
+  tag.textContent = e.ok
+    ? ("成功 · " + (e.how || "") + (e.seconds ? " · 素材 " + e.seconds + " 秒" : "") + " · 用时 " + (e.ms / 1000).toFixed(1) + " 秒" + (e.exists ? "" : " · 已撤掉"))
+    : ("失败 · " + (e.reason || "") + (e.cooling ? " · 冷却还剩 " + Math.ceil(e.coolLeftMs / 60000) + " 分钟" : ""));
+  head.appendChild(tag);
+  var when = document.createElement("span");
+  when.className = "pg-hint";
+  when.textContent = tlTime(e.at);
+  head.appendChild(when);
+  row.appendChild(head);
+  if (e.text) {
+    var src = document.createElement("div");
+    src.className = "pg-hint";
+    src.textContent = "素材台词：" + e.text;
+    row.appendChild(src);
+  }
+  if (e.ok && e.kw && e.kw.length) {
+    var kws = document.createElement("div");
+    kws.className = "pg-hint";
+    kws.textContent = "识别词候选：" + e.kw.join("、") + (e.kwFiltered === true ? "（模型筛过）" : "（模型没滤成，手工删几个）");
+    row.appendChild(kws);
+  }
+  if (e.ok && e.hasSample) {
+    var audio = document.createElement("audio");
+    audio.controls = true; audio.preload = "none";
+    audio.src = "/plugins/voice-gsv/tone-sample?name=" + encodeURIComponent(e.sample);
+    row.appendChild(audio);
+  }
+  if (pending) {
+    var bar = document.createElement("div");
+    bar.style.marginTop = "6px"; bar.style.display = "flex"; bar.style.gap = "8px";
+    var ok = document.createElement("button");
+    ok.type = "button"; ok.className = "btn";
+    ok.textContent = "已阅";
+    ok.title = "看过了，收进下面的历史；情绪留着照用";
+    ok.onclick = function () { toneLogReview(e); };
+    bar.appendChild(ok);
+    if (e.ok && e.exists) {
+      var kwBtn = document.createElement("button");
+      kwBtn.type = "button"; kwBtn.className = "btn";
+      kwBtn.textContent = "写入识别词";
+      kwBtn.title = "挑几个词加进「semi 情绪识别词」，说话里出现这些词就认成这个情绪";
+      kwBtn.onclick = function () { toneLogWriteKw(e); };
+      bar.appendChild(kwBtn);
+    }
+    if (e.ok && e.exists) {
+      var btn = document.createElement("button");
+      btn.type = "button"; btn.className = "btn";
+      btn.textContent = "撤掉";
+      btn.onclick = function () { toneLogRemove(e.base, e.tone); };
+      bar.appendChild(btn);
+    }
+    row.appendChild(bar);
+  }
+  return row;
+}
+async function loadToneLog() {
+  var box = $("tone_log");
+  if (!box) return;
+  try {
+    var r = await post("/plugins/voice-gsv/tone/log", {});
+    var list = Array.isArray(r.entries) ? r.entries : [];
+    var todo = list.filter(function (e) { return e.reviewed !== true; });
+    var hist = list.filter(function (e) { return e.reviewed === true; });
+    var cnt = $("tone_log_count");
+    if (cnt) cnt.textContent = list.length ? "（待看 " + todo.length + " 条 · 历史 " + hist.length + " 条）" : "（空）";
+    box.innerHTML = "";
+    if (!list.length) { box.innerHTML = '<div class="pg-hint">还没有新造过情绪。</div>'; return; }
+    if (!todo.length) {
+      var none = document.createElement("div");
+      none.className = "pg-hint";
+      none.textContent = "都看过了，点到下面的历史里翻。";
+      box.appendChild(none);
+    }
+    todo.forEach(function (e) { box.appendChild(tlRow(e, true)); });
+    if (hist.length) {
+      var det = document.createElement("details");
+      det.className = "pg-tone-hist";
+      var sum = document.createElement("summary");
+      sum.textContent = "历史记录（已阅 " + hist.length + " 条）";
+      det.appendChild(sum);
+      hist.forEach(function (e) { det.appendChild(tlRow(e, false)); });
+      box.appendChild(det);
+    }
+  } catch (err) {
+    box.innerHTML = "";
+    var bad = document.createElement("div");
+    bad.className = "pg-result err";
+    bad.textContent = "读记录失败：" + (err && err.message ? err.message : err);
+    box.appendChild(bad);
+  }
+}
+async function toneLogReview(e) {
+  try {
+    var r = await post("/plugins/voice-gsv/tone/review", { at: e.at, base: e.base, tone: e.tone });
+    if (!r.ok) show("err", "没标成：" + (r.error || ""));
+  } catch (err) { show("err", "标不了：" + (err && err.message ? err.message : err)); }
+  loadToneLog();
+}
+async function toneLogWriteKw(e) {
+  var kw = (e.kw && e.kw.length ? e.kw : [e.tone]).join(", ");
+  var line = prompt("把这些词写进「semi 情绪识别词」（出现这些词就认成这个情绪）。可以改，或取消：", e.tone + ": " + kw);
+  if (line === null) return;
+  var i = line.indexOf(":"); if (i < 0) i = line.indexOf("：");
+  var words = (i >= 0 ? line.slice(i + 1) : line).split(/[,，、;；\s]+/).map(function (w) { return w.trim(); }).filter(Boolean);
+  if (!words.length) { show("err", "没写词。"); return; }
+  try {
+    var r = await post("/plugins/voice-gsv/tone/kw", { tone: e.tone, words: words });
+    if (r.ok) show("ok", (r.added && r.added.length) ? ("已写入 " + e.tone + "：" + r.added.join("、")) : "这些词已经在表里了。");
+    else show("err", "没写成：" + (r.error || ""));
+  } catch (err) { show("err", "写不进去：" + (err && err.message ? err.message : err)); }
+}
+async function toneLogRemove(base, tone) {
+  if (!confirm("从音色库里撤掉「" + base + "@" + tone + "」？会删掉这条条目、自动造时拷进去的参考音和试音样本。")) return;
+  try {
+    var r = await post("/plugins/voice-gsv/tone/remove", { base: base, tone: tone });
+    if (r.ok) {
+      VOICES = VOICES.filter(function (v) { return !(String(v.name) === base && String(v.tone || "").trim() === tone); });
+      voicePaint();
+      show("ok", "已撤掉「" + base + "@" + tone + "」" + (r.wavDeleted ? "（参考音也删了）" : "") + "。");
+    } else show("err", "没撤成：" + (r.error || ""));
+  } catch (err) { show("err", "撤不掉：" + (err && err.message ? err.message : err)); }
+  loadToneLog();
+}
+$("tone_log_refresh").onclick = function () { loadToneLog(); };
 $("save_tone_params").onclick = async function () {
   var box = $("tone_params_text");
   var base = box.dataset.base || "";
@@ -1707,7 +1865,7 @@ function pageShow(id) {
   Array.prototype.forEach.call(document.querySelectorAll(".pg-pg"), function (sec) { sec.hidden = sec.id !== id; });
   try { localStorage.setItem("vg-last-pg", id); } catch (e) {}
 }
-PGTABS.forEach(function (btn) { btn.onclick = function () { pageShow(btn.dataset.pg); if (btn.dataset.pg === "pg-tone") refreshToneParamsText(); }; });
+PGTABS.forEach(function (btn) { btn.onclick = function () { pageShow(btn.dataset.pg); if (btn.dataset.pg === "pg-tone") { refreshToneParamsText(); loadToneLog(); } }; });
 try { var _lastPg = localStorage.getItem("vg-last-pg"); if (_lastPg && document.getElementById(_lastPg)) pageShow(_lastPg); } catch (e) {}
 var TR_TIMER = null;
 var TR_JOBS = [];

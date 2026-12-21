@@ -44,6 +44,8 @@ const DEFAULTS = {
   tone_model: "",
   /** 让对话模型挑情绪最多等多久（毫秒）；超时就当它没给出决定。 */
   tone_timeout_ms: 8000,
+  /** 「音色」页的「自动合成新情绪」：勾上才在点名一个库里没有的情绪时去素材库现造一条（默认勾上）。 */
+  auto_ensure_tone: true,
   /** 短句额外重抽几次取最长（0 = 只合一遍，默认）。尾部加静音已经兜住截断，想更保险再往上调。 */
   short_retry: 0,
   /** 情绪素材库根目录（按音色分目录，每份一个 list.txt：wav路径|角色|语言|文本）。自动造情绪时从这里挑参考音。 */
@@ -1686,8 +1688,45 @@ export async function apply(ctx: Context) {
 
   // ── 自动造情绪：库里没有的情绪 → 素材库找一条 → 零样本克隆（不用训练）→ 入库 → 试合成 ──
   // 素材库：<tone_source_dir>/<音色>/list.txt，每行 wav路径|角色|语言|文本。勘 2026-12-18
-  const toneEnsureTried = new Map<string, { at: number; reason: string }>();
-  const TONE_ENSURE_COOL_MS = 6 * 3600 * 1000;
+  const toneEnsureTried = new Map<string, { at: number; reason: string; coolMs: number }>();
+  const TONE_ENSURE_COOL_MS = 6 * 3600 * 1000;      // 素材/模型层面没结果：重试也一样，锁 6 小时
+  const TONE_ENSURE_COOL_TEMP_MS = 5 * 60 * 1000;   // 临时故障（模型超时、试合成失败）：只锁 5 分钟
+  /** 等新情绪最多多久：超时先按本色念，后台接着造，造好下句直接命中。 */
+  const TONE_ENSURE_WAIT_MS = 1500;
+  /** 正在后台造的情绪：key → 那次 ensureTone 的 promise。已有在造的不再干等。 */
+  const toneEnsurePending = new Map<string, Promise<any>>();
+  /** 新造情绪的账本 data/tone-ensure-log.json（最近 200 条）；试音样本在 data/tone-samples/（留最近 100 个）。 */
+  const TONE_LOG_FILE = join(HERE, "data", "tone-ensure-log.json");
+  const TONE_SAMPLE_DIR = join(HERE, "data", "tone-samples");
+  const TONE_LOG_MAX = 200;
+  const TONE_SAMPLE_MAX = 100;
+  let toneLogChain: Promise<any> = Promise.resolve();
+  function appendToneLog(entry: Record<string, any>): Promise<void> {
+    const run = toneLogChain.then(async () => {
+      let arr: any[] = [];
+      try {
+        const raw = JSON.parse(await readFile(TONE_LOG_FILE, "utf8"));
+        if (Array.isArray(raw)) arr = raw;
+      } catch { /* 还没建或文件坏了：当空账本从头记 */ }
+      arr.push(entry);
+      if (arr.length > TONE_LOG_MAX) arr = arr.slice(-TONE_LOG_MAX);
+      await mkdir(dirname(TONE_LOG_FILE), { recursive: true });
+      await writeFile(TONE_LOG_FILE, JSON.stringify(arr, null, 2), "utf8");
+    }).catch(() => null).then(() => undefined);
+    toneLogChain = run;
+    return run;
+  }
+  /** 试音 wav 留成样本，先听一句再决定这个情绪留不留；只留最近 100 个。存不下就算了，不影响入库。 */
+  async function saveToneSample(base: string, tone: string, buf: Buffer): Promise<string> {
+    try {
+      await mkdir(TONE_SAMPLE_DIR, { recursive: true });
+      const file = join(TONE_SAMPLE_DIR, String(Date.now()) + "_" + base + "_tone_" + tone + ".wav");
+      await writeFile(file, buf);
+      const all = (await readdir(TONE_SAMPLE_DIR)).filter((n) => /\.wav$/i.test(n)).sort();
+      for (const old of all.slice(0, Math.max(0, all.length - TONE_SAMPLE_MAX))) await unlink(join(TONE_SAMPLE_DIR, old)).catch(() => null);
+      return file;
+    } catch { return ""; }
+  }
   /** 检索词：整个词 + 中文两字片段（英文词至少 3 个字母）。 */
   function toneKeywords(tone: string, hint: string): string[] {
     const out: string[] = [];
@@ -1699,6 +1738,17 @@ export async function apply(ctx: Context) {
       for (let i = 0; i + 2 <= word.length; i += 1) push(word.slice(i, i + 2));
     }
     return out;
+  }
+  /** 收录时给「semi 情绪识别词」留的候选：情绪词本身 + hint 里 2–6 字的短词。不自动写进表，等人在记录板点「写入识别词」。勘 2026-12-21 */
+  function toneKwCandidates(tone: string, hint: string): string[] {
+    const out: string[] = [];
+    const push = (w: string) => { const s = String(w || "").trim(); if (s.length < 2 || s.length > 12 || out.indexOf(s) >= 0) return; out.push(s); };
+    push(tone);
+    for (const chunk of String(hint || "").split(/[^A-Za-z0-9\u4e00-\u9fff]+/)) {
+      if (chunk.length >= 2 && chunk.length <= 6) push(chunk);
+      else if (chunk.length > 6) { for (let i = 0; i + 2 <= chunk.length; i += 1) push(chunk.slice(i, i + 2)); }
+    }
+    return out.slice(0, 10);
   }
   /** 只读 wav 头算时长（读 64KB 解析 fmt/data 块）。比 inspectWav 快得多——素材库有 1300 多条，整份全量读会把插件心跳卡死。 */
   function wavSecondsFast(file: string): number {
@@ -1777,20 +1827,62 @@ export async function apply(ctx: Context) {
       return n - 1;
     } catch { return -1; }
   }
+  /** 新造情绪的识别词候选交给对话模型筛：只在候选里删/并，不增补，情绪词本身永远留。
+   *  返回 null = 没拿到可用结果（无模型 / 超时 / 答得不像），调用方退回未滤的切片并标 kwFiltered=false。勘 2026-12-21 */
+  async function filterToneKwByModel(cfgNow: Config, tone: string, hint: string, cands: string[]): Promise<string[] | null> {
+    try {
+      const choices = (ctx.models?.list?.("chat") ?? []).filter((one: any) => one && one.callable !== false);
+      const wanted = String(cfgNow.tone_model || "").trim();
+      const matched = wanted ? choices.find((one: any) => one.id === wanted || one.model === wanted || one.name === wanted) : undefined;
+      const pick = matched ?? choices[0];
+      if (!pick) return null;
+      const pool = cands.slice(0, 30);
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 12000);
+      let reply: any;
+      try {
+        reply = await ctx.llm.chat({
+          model: pick.id,
+          max_tokens: 160,
+          signal: controller.signal,
+          messages: [
+            { role: "system", content: "你在给语音情绪的「semi 情绪识别词」筛候选。给一个情绪名和一批候选词；说话时句子里出现这些词，就认成这个情绪。\n只删不加：留下像人话里会说出口、真能代表这个情绪的词（情绪名本身必留）；删掉从提示句里硬切出来的无意义碎片。\n不许造候选之外的新词，也不许改字。\n只输出一行：词1, 词2, 词3 —— 最多 5 个，逗号分隔，别的一概不写。" },
+            { role: "user", content: `情绪：${tone}${hint ? `（提示：${hint}）` : ""}\n候选：${pool.join("、")}` },
+          ],
+        } as any);
+      } finally { clearTimeout(timer); }
+      const kept = String(reply?.text ?? "").replace(/[^\u4e00-\u9fffA-Za-z0-9_,，、\s-]/g, " ").split(/[,，、\s]+/).map((w) => w.trim()).filter(Boolean);
+      if (!kept.length) return null;
+      const out: string[] = [tone];
+      for (const w of kept) { if (w === tone) continue; if (pool.indexOf(w) >= 0 && out.indexOf(w) < 0) out.push(w); if (out.length >= 6) break; }
+      return out;
+    } catch { return null; }
+  }
   /** 「现造情绪」一次只跑一个：读 voices → 写 config → 试合成 整段串行，免得两个一起造时后写的把先写的盖掉。 */
   let ensureToneChain: Promise<any> = Promise.resolve();
+  /** 改 config.json 的写入口（造情绪入库 / 失败回滚 / 设置页 /save）都从这里排队走。
+   *  原先各自「读一份 → 改 → 整份写回」，两边撞上时后写的会把先写的改动盖掉。只串本进程。 */
+  let configWriteChain: Promise<any> = Promise.resolve();
+  function withConfigWrite<T>(fn: () => Promise<T>): Promise<T> {
+    const run = configWriteChain.then(fn, fn);
+    configWriteChain = run.catch(() => null);
+    return run;
+  }
   function ensureTone(baseIn: string, toneIn: string, hintIn?: string): Promise<any> {
     const run = ensureToneChain.then(() => ensureToneInner(baseIn, toneIn, hintIn), () => ensureToneInner(baseIn, toneIn, hintIn));
     ensureToneChain = run.catch(() => null);
     return run;
   }
   async function ensureToneInner(baseIn: string, toneIn: string, hintIn?: string): Promise<any> {
+    const startedAt = Date.now();
     const now = (await reload().catch(() => null)) ?? cfg;
     const base = String(baseIn || "").trim();
-    const tone = String(toneIn || "").trim().replace(/[@\s]/g, "").slice(0, 16);
+    const tone = String(toneIn || "").trim().replace(/[@\s]/g, "");
     const hint = String(hintIn ?? "").trim().slice(0, 200);
     if (!base || !tone) return { ok: false, reason: "缺音色名或情绪名" };
     if (normToneMode(tone)) return { ok: false, reason: `${tone} 不是情绪名` };
+    // 超长直接拒：以前先 slice(0,16) 再校验，点名超过 16 字的会被静默截成另一个名字去造
+    if (tone.length > 16) return { ok: false, reason: `情绪名太长（${tone.length} 个字，最多 16 个）` };
     // 两个名字都会被拼进参考音的文件名/目录：只许中文、字母、数字、_、-，挡掉 ../ 之类穿出目录
     if (!/^[A-Za-z0-9\u4e00-\u9fff_-]{1,16}$/.test(tone) || !/^[A-Za-z0-9\u4e00-\u9fff_-]{1,40}$/.test(base)) {
       return { ok: false, reason: "音色名或情绪名里有不支持的字符（只许中文、字母、数字、_ 与 -）" };
@@ -1803,10 +1895,18 @@ export async function apply(ctx: Context) {
     if (list.some((v: any) => String(v?.name ?? "").trim() === base && String(v?.tone ?? "").trim() === tone)) {
       return { ok: true, existed: true, voice: `${base}@${tone}` };
     }
+    // 闸门：没过勾开关就不现造。放在这里而不是各调用方——/tone/ensure、voice.tone.ensure（QQ 群）、speak 都走这一处。勘 2026-12-21
+    if (now.auto_ensure_tone !== true) {
+      return { ok: false, reason: `「音色」页的「自动合成新情绪」没勾，不现造 ${base}@${tone}；先勾上，或在「音色」页手动存一条` };
+    }
     const key = `${base}@${tone}`;
     const tried = toneEnsureTried.get(key);
-    if (tried && Date.now() - tried.at < TONE_ENSURE_COOL_MS) return { ok: false, reason: tried.reason, cached: true };
-    const fail = (reason: string) => { toneEnsureTried.set(key, { at: Date.now(), reason }); return { ok: false, reason }; };
+    if (tried && Date.now() - tried.at < (tried.coolMs || TONE_ENSURE_COOL_MS)) return { ok: false, reason: tried.reason, cached: true };
+    const fail = (reason: string, coolMs = TONE_ENSURE_COOL_MS) => {
+      toneEnsureTried.set(key, { at: Date.now(), reason, coolMs });
+      void appendToneLog({ at: Date.now(), base, tone, ok: false, reason, ms: Date.now() - startedAt, coolMs });
+      return { ok: false, reason };
+    };
 
     const sourceDir = String((cfg as any).tone_source_dir || "K:\\GPT-SoVITS\\genshin");
     const src = readToneSource(base);
@@ -1847,9 +1947,10 @@ export async function apply(ctx: Context) {
       if (idx >= 0) {
         const secs = wavSecondsFast(src[idx].path);
         if (secs >= 2 && secs <= 12) { chosen = { ...src[idx], seconds: secs }; how = "模型挑"; }
+        else return fail(`模型挑的素材时长 ${secs.toFixed(1)} 秒，不在 2–12 秒`);
       } else if (idx === 0) return fail(`素材库里没找到像「${tone}」的台词`);
+      else return fail("让模型挑素材没拿到结果（超时，或没有可用的对话模型）", TONE_ENSURE_COOL_TEMP_MS);
     }
-    if (!chosen) return fail(`素材库里没找到像「${tone}」的台词`);
 
     // ③ 入库：拷到参考音目录（引擎 --allow-path 里）+ voices 加一条
     const refsDir = allowDirs()[0] || "";
@@ -1859,9 +1960,14 @@ export async function apply(ctx: Context) {
     let dest = join(destDir, `${base}_tone_${tone}.wav`);
     for (let i = 2; existsSync(dest) && i < 30; i += 1) dest = join(destDir, `${base}_tone_${tone}_${i}.wav`);
     await writeFile(dest, readFileSync(chosen.path));
-    const raw = await readSettings();
-    const nextVoices = [...(Array.isArray(raw.voices) ? raw.voices : []), { name: base, tone, ref_audio: dest, prompt_text: chosen.text, prompt_lang: String(chosen.lang || "zh") }];
-    await ctx.config.save("config.json", { ...raw, voices: nextVoices });
+    const entry = { name: base, tone, ref_audio: dest, prompt_text: chosen.text, prompt_lang: String(chosen.lang || "zh") };
+    await withConfigWrite(async () => {
+      const raw = await readSettings();
+      const cur: any[] = Array.isArray(raw.voices) ? raw.voices : [];
+      // 排队等锁期间别的路可能已经加了同一条：别写重
+      if (cur.some((v: any) => String(v?.name ?? "").trim() === base && String(v?.tone ?? "").trim() === tone)) return;
+      await ctx.config.save("config.json", { ...raw, voices: [...cur, entry] });
+    });
     const again = (await reload().catch(() => null)) ?? now;
 
     // ④ 试合成：新条目真的能出声才算成；失败就把条目撤掉
@@ -1871,16 +1977,30 @@ export async function apply(ctx: Context) {
       const buf = await synthWithTailCheck(again, target?.base, "这是新情绪试音。", undefined, `${base}@${tone}`);
       if (!buf || buf.length <= 44) throw new Error("试合成没有拿到 wav");
       ctx.logger?.info?.(`嗓子：新情绪已入库 ${key}（${how} · ${chosen.seconds.toFixed(1)} 秒 · ${chosen.text.slice(0, 20)}）`);
-      return { ok: true, voice: `${base}@${tone}`, how, source: { from: chosen.path, text: chosen.text, seconds: Number(chosen.seconds.toFixed(2)) }, sampleBytes: buf.length };
+      // 试音留成样本；识别词候选让模型筛一遍（只删不加），没拿到结果退回未滤的切片
+      const sample = await saveToneSample(base, tone, buf);
+      const kwRaw = toneKwCandidates(tone, hint);
+      const kwPicked = kwRaw.length > 1 ? await filterToneKwByModel(again, tone, hint, kwRaw) : null;
+      // 账本里记一条（页面看得到）
+      void appendToneLog({ at: Date.now(), base, tone, ok: true, how, ms: Date.now() - startedAt, text: chosen.text, from: chosen.path, seconds: Number(chosen.seconds.toFixed(2)), sample: sample ? basename(sample) : "", sampleBytes: buf.length, kw: kwPicked ?? kwRaw, kwFiltered: !!kwPicked });
+      return { ok: true, voice: `${base}@${tone}`, how, sample, source: { from: chosen.path, text: chosen.text, seconds: Number(chosen.seconds.toFixed(2)) }, sampleBytes: buf.length };
     } catch (error: any) {
-      await ctx.config.save("config.json", { ...raw, voices: Array.isArray(raw.voices) ? raw.voices : [] }).catch(() => null);
+      // 回滚只删本轮加的那一条：试合成要几十秒，这期间 /save 可能改过别的字段，整份写回旧快照会把它盖掉。
+      await withConfigWrite(async () => {
+        const cur = await readSettings();
+        const listNow: any[] = Array.isArray(cur.voices) ? cur.voices : [];
+        const left = listNow.filter((v: any) => !(String(v?.name ?? "").trim() === base && String(v?.tone ?? "").trim() === tone && String(v?.ref_audio ?? "") === dest));
+        if (left.length !== listNow.length) await ctx.config.save("config.json", { ...cur, voices: left });
+      }).catch(() => null);
+      // 刚拷进去的参考音也清掉，别留孤儿文件
+      await unlink(dest).catch(() => null);
       await reload().catch(() => null);
-      return fail(`试合成失败：${error?.message ?? error}`);
+      return fail(`试合成失败：${error?.message ?? error}`, TONE_ENSURE_COOL_TEMP_MS);
     }
   }
 
   /** 调用方写了「名字@情绪」而库里没有 → 先试自动造一条（ensureTone）。返 { voice, created }：created 为真说明刚入库，调用方要重读配置。 */
-  async function ensureVoiceToneIfUnknown(wantValue?: string): Promise<{ voice?: string; created: boolean }> {
+  async function ensureVoiceToneIfUnknown(wantValue?: string): Promise<{ voice?: string; created: boolean; pending?: boolean }> {
     const want = String(wantValue ?? "").trim();
     if (!want || want.indexOf("@") < 0) return { voice: wantValue, created: false };
     const at = want.indexOf("@");
@@ -1891,10 +2011,25 @@ export async function apply(ctx: Context) {
     const list: any[] = Array.isArray(now.voices) ? (now.voices as any[]) : [];
     const hit = list.some((v: any) => String(v?.name ?? "").trim() === base && String(v?.tone ?? "").trim() === tone);
     if (hit) return { voice: wantValue, created: false };
-    try {
-      const got = await ensureTone(base, tone, "");
-      if (got?.ok) return { voice: String(got.voice || `${base}@${tone}`), created: !got.existed };
-    } catch { /* 造不出就照原样，让后面的报错来说 */ }
+    // 默认不现造：只有「音色」页勾了「自动合成新情绪」才走下面这条路. 勘 2026-12-21
+    if (now.auto_ensure_tone !== true) throw new Error(`没有这个音色：${want}。「音色」页的「自动合成新情绪」没勾，不现造；先勾上，或在「音色」页手动存一条。`);
+    const key = `${base}@${tone}`;
+    // 已经在后台造这一条：不再干等，这一句先按本色念
+    if (toneEnsurePending.has(key)) return { voice: base, created: false, pending: true };
+    const job: Promise<any> = ensureTone(base, tone, "").catch(() => null);
+    toneEnsurePending.set(key, job);
+    void job.finally(() => { if (toneEnsurePending.get(key) === job) toneEnsurePending.delete(key); });
+    // 只等 TONE_ENSURE_WAIT_MS：没造完就先回本色，后台接着造；造好了下次直接命中（账本里留着结果）
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const race = await new Promise<{ timeout: boolean; got: any }>((resolve) => {
+      timer = setTimeout(() => resolve({ timeout: true, got: null }), TONE_ENSURE_WAIT_MS);
+      job.then((r) => { if (timer) clearTimeout(timer); resolve({ timeout: false, got: r }); });
+    });
+    if (race.timeout) return { voice: base, created: false, pending: true };
+    const got: any = race.got;
+    if (got?.ok) return { voice: String(got.voice || key), created: !got.existed };
+    // 造不出来就把原因说出来——只丢一句「没有这个音色」，叫的人分不清是素材没有还是引擎没起
+    if (got?.reason) throw new Error(`没有这个音色：${want}。自动造一条也没成：${got.reason}${got.cached ? "（冷却中，稍后再试）" : ""}`);
     return { voice: wantValue, created: false };
   }
 
@@ -2675,28 +2810,34 @@ export async function apply(ctx: Context) {
       if (!text) throw new Error("text 不能为空");
       const wantPlay = args?.play !== false;
       const warn = staleVoice(cfg);
+      // 播放这条路只有一把钥匙：跟 /say、mouth_say 共用 busy。
+      // 不然两边各自起一个播放器，CURRENT_PLAY 只记得住后一个，先响的那句就掐不掉了。
+      // 先看锁、再决定造不造情绪：上一段还在念又不许打断时，不该先花几十秒造完才报「还在念」。
+      let mine = gen;
+      if (wantPlay && (busy || queue.length)) {
+        if (!cfg.interrupt_reading) throw new Error("上一段还在念，等它念完再试");
+        const begun = beginSpeech();
+        mine = begun.mine;
+        await begun.halted;
+        await waitIdle(mine);
+        if (mine !== gen) throw new Error(CANCELLED);
+      }
       // 写了库里没有的情绪：先试自动造一条（素材库找参考音 → 入库 → 试合成）。勘 2026-12-18
       const ensured = await ensureVoiceToneIfUnknown(args?.voice);
       const wantVoice = ensured.voice;
       // 刚造出来的情绪要重读一次配置，不然下面这把 cfg 还是旧的（没有新条目）
       if (ensured.created) cfg = await reload();
+      // 超时不干等：这一句先用本色念，后台接着造，造好了下次直接命中
+      const pendingNote = ensured.pending ? "\n注意：这条情绪库里没有，正在后台现造；这一句先用本色念。" : "";
       if (!wantPlay) {
         const file = await speakOne(cfg, text, false, args?.speed, wantVoice);
-        return `已生成：${text.slice(0, 40)}${text.length > 40 ? "…" : ""}\n把下面这行原样放进回复就能在页面里播放：\n[[voice:${file}]]${warn ? "\n注意：" + warn : ""}`;
+        return `已生成：${text.slice(0, 40)}${text.length > 40 ? "…" : ""}\n把下面这行原样放进回复就能在页面里播放：\n[[voice:${file}]]${warn ? "\n注意：" + warn : ""}${pendingNote}`;
       }
-      // 播放这条路只有一把钥匙：跟 /say、mouth_say 共用 busy。
-      // 不然两边各自起一个播放器，CURRENT_PLAY 只记得住后一个，先响的那句就掐不掉了。
+      // 造情绪的几十秒里可能有新的一句进来：后到的已经接了手（gen 变了）就让位；还在收尾就排队。
+      if (mine !== gen) throw new Error(CANCELLED);
       if (busy || queue.length) {
-        if (cfg.interrupt_reading) {
-          const { mine, halted } = beginSpeech();
-          await halted;
-          await waitIdle(mine);
-          if (mine !== gen) throw new Error(CANCELLED);
-          if (busy) {
-            enqueuePending(text, args?.speed, wantVoice);
-            return `已排队：${text.slice(0, 40)}${text.length > 40 ? "…" : ""}\n上一段还在收尾，轮到这一句且合成成功时会在本机播放。后续请求可能将它顶掉。这次回执没有播放入口标记。${warn ? "\n注意：" + warn : ""}`;
-          }
-        } else throw new Error("上一段还在念，等它念完再试");
+        enqueuePending(text, args?.speed, wantVoice);
+        return `已排队：${text.slice(0, 40)}${text.length > 40 ? "…" : ""}\n上一段还在收尾，轮到这一句且合成成功时会在本机播放。后续请求可能将它顶掉。这次回执没有播放入口标记。${warn ? "\n注意：" + warn : ""}${pendingNote}`;
       }
       let file: string;
       busy = true;
@@ -2706,7 +2847,7 @@ export async function apply(ctx: Context) {
         busy = false;
         if (queue.length) pump();
       }
-      return `已播放：${text.slice(0, 40)}${text.length > 40 ? "…" : ""}\n把下面这行原样放进回复就能在页面里播放：\n[[voice:${file}]]${warn ? "\n注意：" + warn : ""}`;
+      return `已播放：${text.slice(0, 40)}${text.length > 40 ? "…" : ""}\n把下面这行原样放进回复就能在页面里播放：\n[[voice:${file}]]${warn ? "\n注意：" + warn : ""}${pendingNote}`;
     }),
   });
 
@@ -3111,18 +3252,183 @@ export async function apply(ctx: Context) {
     }
   });
 
+  // 新造情绪的账本：给「情绪」页的「新造情绪记录」看。最近 80 条倒序；带上现在库里还留不留着这条、试音样本还在不在、失败冷却还剩多久。勘 2026-12-21
+  ctx.web.api("/plugins/voice-gsv/tone/log", async (_req: any, res: any) => {
+    try {
+      const cur = (await reload().catch(() => null)) ?? cfg;
+      const list: any[] = Array.isArray(cur.voices) ? cur.voices : [];
+      const has = (base: string, tone: string) => list.some((v: any) => String(v?.name ?? "").trim() === base && String(v?.tone ?? "").trim() === tone);
+      let raw: any = [];
+      try { raw = JSON.parse(await readFile(TONE_LOG_FILE, "utf8")); } catch { raw = []; }
+      const arr: any[] = Array.isArray(raw) ? raw : [];
+      const entries = arr.slice(-80).reverse().map((e: any) => {
+        const base = String(e?.base ?? "");
+        const tone = String(e?.tone ?? "");
+        const tried = toneEnsureTried.get(`${base}@${tone}`);
+        const coolLeft = e?.ok === false && tried ? Math.max(0, (tried.coolMs || TONE_ENSURE_COOL_MS) - (Date.now() - tried.at)) : 0;
+        const sample = String(e?.sample ?? "");
+        const sampleName = sample && basename(sample) === sample ? sample : "";
+        return {
+          at: Number(e?.at) || 0,
+          base, tone,
+          ok: e?.ok === true,
+          how: String(e?.how ?? ""),
+          ms: Number(e?.ms) || 0,
+          text: String(e?.text ?? ""),
+          kw: Array.isArray(e?.kw) ? (e.kw as any[]).map((x) => String(x ?? "")).filter(Boolean).slice(0, 12) : [],
+          kwFiltered: e?.kwFiltered === true,
+          seconds: Number.isFinite(Number(e?.seconds)) ? Number(e.seconds) : null,
+          reason: String(e?.reason ?? ""),
+          sample: sampleName,
+          hasSample: !!sampleName && existsSync(join(TONE_SAMPLE_DIR, sampleName)),
+          exists: has(base, tone),
+          cooling: coolLeft > 0,
+          coolLeftMs: coolLeft,
+          reviewed: e?.reviewed === true,
+        };
+      });
+      return replyJson(res, 200, { ok: true, entries });
+    } catch (error: any) {
+      return replyJson(res, 500, { ok: false, error: String(error?.message ?? error) });
+    }
+  });
+
+  // 已阅：给账本里一条打 reviewed=true，页面把它从「待看」收进「历史」。不动 voices、不删文件。勘 2026-12-21
+  ctx.web.api("/plugins/voice-gsv/tone/review", async (req: any, res: any) => {
+    try {
+      const body: any = await readBody(req);
+      const at = Number(body?.at) || 0;
+      const base = String(body?.base ?? "").trim();
+      const tone = String(body?.tone ?? "").trim();
+      if (!at && !(base && tone)) return replyJson(res, 400, { ok: false, error: "缺要标已阅的条目" });
+      let marked = 0;
+      const run = toneLogChain.then(async () => {
+        let arr: any[] = [];
+        try { const raw = JSON.parse(await readFile(TONE_LOG_FILE, "utf8")); if (Array.isArray(raw)) arr = raw; } catch { return; }
+        for (const e of arr) {
+          const hit = at ? Number(e?.at) === at : (String(e?.base ?? "").trim() === base && String(e?.tone ?? "").trim() === tone);
+          if (!hit) continue;
+          if (e.reviewed !== true) { e.reviewed = true; marked += 1; }
+        }
+        if (!marked) return;
+        await mkdir(dirname(TONE_LOG_FILE), { recursive: true });
+        await writeFile(TONE_LOG_FILE, JSON.stringify(arr, null, 2), "utf8");
+      }).catch(() => null).then(() => undefined);
+      toneLogChain = run;
+      await run;
+      return replyJson(res, 200, { ok: true, marked });
+    } catch (error: any) {
+      return replyJson(res, 500, { ok: false, error: String(error?.message ?? error) });
+    }
+  });
+
+  // 撤掉一条自动造出来的情绪：从 config 的 voices 删掉这一条，清掉 cand 里那份参考音（只认 cand 目录）和试音样本。
+  ctx.web.api("/plugins/voice-gsv/tone/remove", async (req: any, res: any) => {
+    try {
+      const body: any = await readBody(req);
+      const base = String(body?.base ?? "").trim();
+      const tone = String(body?.tone ?? "").trim();
+      if (!base || !tone) return replyJson(res, 400, { ok: false, error: "缺音色名或情绪名" });
+      let refPath = "";
+      const removed = await withConfigWrite(async () => {
+        const cur = await readSettings();
+        const list: any[] = Array.isArray(cur.voices) ? cur.voices : [];
+        const hit = list.find((v: any) => String(v?.name ?? "").trim() === base && String(v?.tone ?? "").trim() === tone);
+        if (!hit) return false;
+        refPath = String(hit.ref_audio ?? "");
+        await ctx.config.save("config.json", { ...cur, voices: list.filter((v: any) => v !== hit) });
+        return true;
+      });
+      let wavDeleted = false;
+      const refsRoot = allowDirs()[0] || "";
+      const candDir = join(refsRoot, "cand");
+      if (removed && refPath && refsRoot && normPath(dirname(resolve(refPath))) === normPath(candDir)) {
+        await unlink(refPath).catch(() => null);
+        wavDeleted = !existsSync(refPath);
+      }
+      // 试音样本：账本里这条（或更早同名）的 sample 一并清掉；账本本身留着，页面会显示「已撤掉」。
+      const deletedSamples: string[] = [];
+      try {
+        const raw = JSON.parse(await readFile(TONE_LOG_FILE, "utf8"));
+        for (const e of Array.isArray(raw) ? raw : []) {
+          if (String(e?.base ?? "").trim() !== base || String(e?.tone ?? "").trim() !== tone) continue;
+          const sn = String(e?.sample ?? "");
+          if (!sn || basename(sn) !== sn || !/\.wav$/i.test(sn)) continue;
+          const file = join(TONE_SAMPLE_DIR, sn);
+          if (existsSync(file)) { await unlink(file).catch(() => null); deletedSamples.push(sn); }
+        }
+      } catch { /* 账本还没建：没什么可清 */ }
+      // 撤掉也算看过了：同名条目收进历史，账本条目留着（页面显示「已撤掉」）。勘 2026-12-21
+      let reviewed = 0;
+      try {
+        const raw = JSON.parse(await readFile(TONE_LOG_FILE, "utf8"));
+        const arr: any[] = Array.isArray(raw) ? raw : [];
+        let changed = false;
+        for (const e of arr) {
+          if (String(e?.base ?? "").trim() !== base || String(e?.tone ?? "").trim() !== tone) continue;
+          if (e?.reviewed !== true) { e.reviewed = true; changed = true; reviewed += 1; }
+        }
+        if (changed) await writeFile(TONE_LOG_FILE, JSON.stringify(arr, null, 2), "utf8");
+      } catch { /* 账本还没建 */ }
+      if (removed) await reload().catch(() => null);
+      return replyJson(res, 200, { ok: true, removed, wavDeleted, deletedSamples, reviewed });
+    } catch (error: any) {
+      return replyJson(res, 500, { ok: false, error: String(error?.message ?? error) });
+    }
+  });
+
+  // 把新造情绪的识别词写进 semi 词表：半自动，页面点了才写。按情绪合并去重；semi_words 为空（用内置表）时先从内置那份抄起，别把原表丢了。勘 2026-12-21
+  ctx.web.api("/plugins/voice-gsv/tone/kw", async (req: any, res: any) => {
+    try {
+      const body: any = await readBody(req);
+      const tone = String(body?.tone ?? "").trim().replace(/[@\s]/g, "");
+      if (!tone || !/^[A-Za-z0-9\u4e00-\u9fff_-]{1,16}$/.test(tone)) return replyJson(res, 400, { ok: false, error: "情绪名不对" });
+      const rawWords = Array.isArray(body?.words) ? body.words : String(body?.words ?? "").split(/[,，、;；\s]+/);
+      const wordsIn: string[] = rawWords.map((w: any) => String(w ?? "").trim()).filter((w: string) => w.length >= 2 && w.length <= 12 && !/[:：,，、;；<>]/.test(w));
+      if (!wordsIn.length) return replyJson(res, 400, { ok: false, error: "没有要写入的词（每个词 2–12 个字，不能带标点）" });
+      const added = await withConfigWrite(async () => {
+        const cur = await readSettings();
+        const src = String(cur.semi_words ?? "").trim() || SEMI_WORDS_DEFAULT;
+        const lines = src.split(/\r?\n/).map((x) => x.trim()).filter(Boolean);
+        let lineIdx = -1;
+        let have: string[] = [];
+        for (let i = 0; i < lines.length; i += 1) {
+          const m = lines[i].match(/^([^:：]+)[:：](.*)$/);
+          if (m && m[1].trim() === tone) { lineIdx = i; have = m[2].split(/[,，、;；\s]+/).map((w) => w.trim()).filter(Boolean); break; }
+        }
+        const fresh: string[] = [];
+        for (const w of wordsIn) if (have.indexOf(w) < 0 && fresh.indexOf(w) < 0) fresh.push(w);
+        if (!fresh.length) return [];
+        const line = tone + ": " + [...have, ...fresh].join(", ");
+        if (lineIdx >= 0) lines[lineIdx] = line; else lines.push(line);
+        const nextText = lines.join("\n");
+        if (nextText.length > 4000 || /[<>]/.test(nextText)) throw new Error("识别词全表太长（超过 4000 字）或含不支持的字符");
+        await ctx.config.save("config.json", { ...cur, semi_words: nextText });
+        return fresh;
+      });
+      if (added.length) await reload().catch(() => null);
+      return replyJson(res, 200, { ok: true, added, tone });
+    } catch (error: any) {
+      return replyJson(res, 500, { ok: false, error: String(error?.message ?? error) });
+    }
+  });
+
   ctx.web.api("/plugins/voice-gsv/save", async (req: any, res: any) => {
     try {
       const { top, gsv } = sanitize(await readBody(req));
       if (!Object.keys(top).length && !Object.keys(gsv).length) throw new Error("没有可保存的字段");
-      const saved = await readSettings();
-      const merged: any = { ...saved, ...top };
-      if (Object.keys(gsv).length) merged.gsv = { ...((saved?.gsv as any) ?? {}), ...gsv };
-      // 旧配置里存着的坏值存不进 top，但会留在 merged 里；写盘前顺手纠回默认。
-      merged.out_keep_days = cleanLimit(merged.out_keep_days, DEFAULTS.out_keep_days, 365);
-      merged.out_max_files = cleanLimit(merged.out_max_files, DEFAULTS.out_max_files, 200000);
-      merged.tail_silence_ms = cleanTailSilence(merged.tail_silence_ms);
-      await ctx.config.save("config.json", merged);
+      // 跟造情绪的入库/回滚排同一条队：各读了一份旧配置再整份写回，会互相盖掉。
+      const merged = await withConfigWrite(async () => {
+        const saved = await readSettings();
+        const next: any = { ...saved, ...top };
+        if (Object.keys(gsv).length) next.gsv = { ...((saved?.gsv as any) ?? {}), ...gsv };
+        // 旧配置里存着的坏值存不进 top，但会留在 next 里；写盘前顺手纠回默认。
+        next.out_keep_days = cleanLimit(next.out_keep_days, DEFAULTS.out_keep_days, 365);
+        next.out_max_files = cleanLimit(next.out_max_files, DEFAULTS.out_max_files, 200000);
+        next.tail_silence_ms = cleanTailSilence(next.tail_silence_ms);
+        await ctx.config.save("config.json", next);
+        return next;
+      });
       await reload();
       return replyJson(res, 200, { ok: true, saved: [...Object.keys(top), ...Object.keys(gsv).map((k) => "gsv." + k)], effective: { out_keep_days: merged.out_keep_days, out_max_files: merged.out_max_files } });
     } catch (error: any) {
@@ -3175,6 +3481,23 @@ export async function apply(ctx: Context) {
       if (!underAllowPath(want, allowDirs())) { res.writeHead(403, { "content-type": "text/plain; charset=utf-8" }); res.end("不在放行目录里"); return; }
       if (!/\.wav$/i.test(want) || !existsSync(want)) { res.writeHead(404, { "content-type": "text/plain; charset=utf-8" }); res.end("找不到"); return; }
       const buf = readFileSync(want);
+      res.writeHead(200, { "content-type": "audio/wav", "content-length": buf.length, "cache-control": "no-store" });
+      res.end(buf);
+    } catch (error: any) {
+      res.writeHead(500, { "content-type": "text/plain; charset=utf-8" });
+      res.end(String(error?.message ?? error));
+    }
+  });
+
+  // 新造情绪的试音样本：GET 给页面 <audio> 播放。只认 data/tone-samples/ 里的 wav（按文件名取，不许带路径）。
+  ctx.web.page("/plugins/voice-gsv/tone-sample", async (req: any, res: any) => {
+    try {
+      const u = new URL(String(req?.url ?? ""), "http://x");
+      const name = String(u.searchParams.get("name") ?? "").trim();
+      if (!name || basename(name) !== name || !/\.wav$/i.test(name)) { res.writeHead(400, { "content-type": "text/plain; charset=utf-8" }); res.end("缺 name"); return; }
+      const file = join(TONE_SAMPLE_DIR, name);
+      if (!existsSync(file)) { res.writeHead(404, { "content-type": "text/plain; charset=utf-8" }); res.end("找不到"); return; }
+      const buf = readFileSync(file);
       res.writeHead(200, { "content-type": "audio/wav", "content-length": buf.length, "cache-control": "no-store" });
       res.end(buf);
     } catch (error: any) {
