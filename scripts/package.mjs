@@ -23,11 +23,13 @@ const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const source = root;
 
 const SENSITIVE_FILE = /^(?:credentials?|cookies?|secrets?|tokens?)(?:\.(?:json|txt|ya?ml|sqlite|db))?$|^(?:id_rsa|id_ecdsa|id_ed25519)$|\.(?:key|pfx|p12|ppk|jks|kdbx|sqlite|db|log|wlpkg\.gz)$/i;
-const DROP_SEGMENTS = new Set(['data', '.tmp', 'tests', '.artifacts', 'node_modules', '.git', 'scripts', 'f9']);
+const DROP_SEGMENTS = new Set(['data', '.tmp', 'tests', '.artifacts', 'node_modules', '.git', 'f9']);
+const TOP_DROP = new Set(['scripts', ...DROP_SEGMENTS]); // 顶层的 scripts 是开发脚本，不带；子插件 sub/hub/scripts 要带
 
 function keep(rel) {
   const parts = rel.split('/');
   if (parts.some(part => part.startsWith('.'))) return false;
+  if (parts.length > 1 && parts[0] === 'scripts') return false;
   if (parts.some((part, i) => DROP_SEGMENTS.has(part) && i < parts.length - 1)) return false;
   const file = parts.at(-1);
   if (SENSITIVE_FILE.test(file)) return false;
@@ -40,7 +42,7 @@ function walk(dir, prefix = '') {
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
     const rel = prefix ? prefix + '/' + entry.name : entry.name;
     const full = join(dir, entry.name);
-    if (entry.isDirectory()) { if (DROP_SEGMENTS.has(entry.name) && !prefix) continue; out.push(...walk(full, rel)); }
+    if (entry.isDirectory()) { if (TOP_DROP.has(entry.name) && !prefix) continue; out.push(...walk(full, rel)); }
     else if (entry.isFile()) { if (keep(rel)) out.push(rel); }
     else throw Error('发行目录里有链接或特殊文件：' + rel);
   }

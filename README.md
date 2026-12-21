@@ -8,6 +8,33 @@
 
 > **平台**：Windows 和 Linux（x86_64）同一份插件。Linux 上端口查 `ss -ltnp`、进程查 `/proc`、播放按 paplay / aplay / ffplay / mpv 挑第一个能起的。引擎和模型要自己备（见下面「Linux 怎么装」），已在 WSL2 Ubuntu 24.04 实测：引擎加载、文本前端、单句合成、启停都通。
 
+## 子插件：翻唱（voice-gsv/hub）
+
+随嗓子一起安装的子插件（`plugins/voice-gsv/sub/hub/`，完整 ID `voice-gsv/hub`，v0.3.0），由 AstrBot 三合一插件 `astrbot_plugin_voice_hub` 移植而来。设置页在侧边栏「翻唱」（`/plugins/voice-gsv/hub/settings`），也可以停用子插件、不影响嗓子本体。
+
+- **嗓子设置面板**：参考音 / 参考文本 / 参考语种 / 输出语种 / 语速 / 采样步数 + 合成参数（temperature、top_k、top_p、cfg_rate、repetition_penalty、fragment_interval、seed、text_split_method）+ 合成试听 + 参考音试听。参考音与合成参数保存时写回嗓子配置（写前备份到 `sub/hub/data/backups/`）并调引擎 `/change_refer`；本子插件的参数存在 `sub/hub/data/config.json`。
+- **运行设备切换（CPU / GPU）**：改写嗓子配置 `gsv.args` 里的 `--device` / `--threads`（写前备份）→ 停旧引擎 → 叫嗓子按需拉起新引擎 → 等 `/health` 就绪 → 同步默认参考音。`gpu` 走 Vulkan，显存不够起不来时切回 CPU 即可。
+- **翻唱**：工具 `cover_list_songs` / `cover_voices` / `cover_song` / `cover_song_chinese` / `song_download`。普通翻唱＝demucs 分离 + Seed-VC 换音色 + 混回伴奏；中文翻唱＝Whisper 识词 + LLM 译词 + 嗓子逐字唱 + 混回伴奏。**曲库里没有这首歌（或只有纯音乐/伴奏/无人声）时**：先去哔哩哔哩搜索并用 yt-dlp 提取音频，再去 GD 音乐台（`music-api.gdstudio.xyz`，网易云/QQ/酷我/酷狗/咪咕）兜底，下载到 `download_dir`（默认 `D:/mp3/新增`，统一存成 mp3），按标题关键词 + Whisper 歌词检测过滤掉纯音乐/伴奏/无人声版本，确认有人声后直接拿去翻唱。成品用 `[[voice:路径]]` 标记交给模型贴进回复，页面上就是播放器。
+- **语音标记清洗**：去假 `[[voice:...]]`/`<voice:...>` 标记、括号里的动作/神态描写、结尾引导对方接话的反问钩子，再按语音规则（总开关 / 长度上限 / 每 N 条发 1 条 / 概率开关 / 嗓子被中文翻唱占用）判断这次发不发语音。宿主目前没有「发送前改写回复」的钩子，所以这块以函数 + `POST /plugins/voice-gsv/hub/api/clean` + 工具 `voice_clean` 提供。
+
+**翻唱依赖**（都能在 `sub/hub/data/config.json` 的 `cover` 段里改）：
+
+| 依赖 | 默认怎么找 | 干什么 |
+|---|---|---|
+| 翻唱 Python | `plugins/voice/data/seed-vc/.venv`（`WHALELIFE_SING_PYTHON` 可覆盖） | 跑 `scripts/cover.py`、`scripts/cover_zh.py`（demucs、Seed-VC、pyworld） |
+| 识别 / yt-dlp Python | `D:/AI/AstrBot/backend/python/python.exe`（`asr_python` / `ytdlp_python`） | 歌词检测 `scripts/lyric_check.py`、中文翻唱识词、B 站下载 `python -m yt_dlp`；faster_whisper 从 `C:/Users/2/.astrbot/data/site-packages` 加进 `sys.path`（`asr_site` 可改） |
+| ffmpeg | PATH 里的 `ffmpeg` | 转 mp3 / 压缩发送 |
+| Whisper 模型 | `D:/AI/whisper-models`（`whisper_root`） | faster-whisper large-v3-turbo |
+| Ollama | `http://127.0.0.1:11434`（`ollama`） | 中文翻唱译词 |
+| 音色 refs | `plugins/voice/data/seed-vc/refs`（`refs_dir`） | Seed-VC 换音色的参考音（`anke.wav`、`futiya_22s.wav` 等） |
+| 嗓子引擎 | 读嗓子配置（`url` / `gsv.port`），经 `voice.tone.ensureEngine` 按需拉起 | 中文翻唱逐句合成、面板试听 |
+
+**接口一览**（前缀 `/plugins/voice-gsv/hub`，`ctx.web.api` 都是 POST，`/api/ref-audio` 是 GET）：
+
+`/api/state` · `/api/save` · `/api/test` · `/api/device` · `/api/policy` · `/api/clean` · `/api/cover/list` · `/api/cover/voices` · `/api/cover/download` · `/api/cover/sing`（后台任务）· `/api/cover/job` · `/api/cover/cancel` · `/api/ref-audio?path=`
+
+**目录**：`sub/hub/scripts/`（随包的 Python 脚本，环境变量注入在 `cover.ts` 的 `childEnv`）、`sub/hub/assets/pinyin_map.json`（中文翻唱拼音映射）、`sub/hub/views/settings.html`（设置页模板）、`sub/hub/data/`（运行数据：配置、备份、翻唱成品 `cover/out`、临时目录、缓存——不随包发布）。
+
 ## Linux 怎么装
 
 插件包跟 Windows 是同一份，缺的是引擎与模型：

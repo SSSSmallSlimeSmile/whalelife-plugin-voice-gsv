@@ -1,5 +1,13 @@
 # 变更日志
 
+## 0.8.0
+
+- 内置子插件「翻唱」（原名「鲸鲸语音 · 中枢」）（`sub/hub`，完整 ID `voice-gsv/hub`，v0.3.0），来自老关的 `voice-gsv-0.8.0` 包（基于 0.7.17）：由 AstrBot 三合一插件 `astrbot_plugin_voice_hub` 移植；`plugin.yaml` 加 `sub: [hub]`；设置页在「翻唱」（`/plugins/voice-gsv/hub/settings`）
+  - 嗓子设置面板：参考音 / 参考文本 / 参考语种 / 输出语种 / 语速 / 采样步数 / 合成参数（temperature、top_k、top_p、cfg_rate、repetition_penalty、fragment_interval、seed、text_split_method）+ 试听 + 参考音试听；保存写回嗓子配置（写前备份到 `sub/hub/data/backups/`）并调引擎 `/change_refer`
+  - 运行设备切换：CPU / GPU（Vulkan，可 `gpu:0`）；改写 `gsv.args` 的 `--device` / `--threads` → 停旧引擎 → 叫嗓子按需拉起新引擎 → 等 `/health` 就绪 → 同步默认参考音
+  - 翻唱：工具 `cover_list_songs` / `cover_voices` / `cover_song` / `cover_song_chinese` / `song_download`；曲库没有（或只有纯音乐/伴奏/无人声）时先搜哔哩哔哩（yt-dlp）再搜 GD 音乐台，下载并做歌词检测，确认有人声后直接翻唱；成品用 `[[voice:路径]]` 返回
+  - 语音标记清洗：去假 `[[voice:...]]`/`<voice:...>` 标记、括号动作描写、结尾引导反问钩子，并按语音规则（总开关 / 长度上限 / 每 N 条 / 概率 / 中文翻唱占用嗓子）判定这次发不发语音——页面「语音标记清洗」、`POST /api/clean`、工具 `voice_clean` 三处可用（宿主暂无发送前改写回复的钩子）
+
 ## 0.7.24
 
 - 挑素材：关键词命中先取命中词最多的那一档、再在同分里挑时长合适的（之前按 score 排序却取了前 60 里最长的，高分短句会被长句挤掉）
