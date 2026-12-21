@@ -1770,8 +1770,8 @@ export async function apply(ctx: Context) {
     }
   }
   /** 时间戳是生成时间。占用时留到下次重试，继续清理下一个最旧的文件。 */
-  async function saveToneSample(base: string, tone: string, buf: Buffer): Promise<string> {
-    const file = join(TONE_SAMPLE_DIR, String(Date.now()) + "_" + base + "_tone_" + tone + ".wav");
+  async function saveToneSample(base: string, tone: string, buf: Buffer, kind?: string): Promise<string> {
+    const file = join(TONE_SAMPLE_DIR, String(Date.now()) + (kind ? "_" + kind : "") + "_" + base + "_tone_" + tone + ".wav");
     try {
       await mkdir(TONE_SAMPLE_DIR, { recursive: true });
       await checkToneDir(TONE_SAMPLE_DIR);
@@ -1789,6 +1789,45 @@ export async function apply(ctx: Context) {
       }
     } catch (error: any) { ctx.logger.warn(`试音样本清理失败：${error.message}`); }
     return file;
+  }
+  /** 新造的情绪真念出来了：把实际合成并应用的那句存成试听样本，替掉「这是新情绪试音」的短试音。只换第一次。勘 2026-12-21 */
+  async function noteToneApplied(voiceName: string | undefined, text: string, file: string): Promise<void> {
+    const at = String(voiceName ?? "").lastIndexOf("@");
+    if (at <= 0) return;
+    const base = String(voiceName).slice(0, at);
+    const tone = String(voiceName).slice(at + 1);
+    if (!base || !tone) return;
+    const rows = await readToneJson(TONE_LOG_FILE);
+    const hit = [...rows].reverse().find(e => e?.ok === true && e?.base === base && e?.tone === tone && e?.applied !== true);
+    if (!hit) return;
+    let buf: Buffer;
+    try { buf = await readFile(file); } catch { return; }
+    if (buf.length <= 44) return;
+    const sample = await saveToneSample(base, tone, buf, "applied");
+    if (!sample) return;
+    const name = basename(sample);
+    const old = String(hit.sample ?? "");
+    const key = Number(hit.at) || 0;
+    let set = false;
+    await editToneLog(arr => {
+      const target = arr.find(e => e?.ok === true && e?.base === base && e?.tone === tone && (Number(e?.at) || 0) === key);
+      if (!target || target.applied === true) return false;
+      target.sample = name;
+      target.sampleBytes = buf.length;
+      target.applied = true;
+      target.appliedAt = Date.now();
+      target.appliedText = String(text || "").slice(0, 120);
+      set = true;
+      return true;
+    });
+    if (!set) { await unlink(sample).catch(() => {}); return; }
+    // 旧的试音样本没人再指了才删
+    if (old && old !== name && validSampleName(old)) {
+      const now = await readToneJson(TONE_LOG_FILE);
+      if (!now.some(e => String(e?.sample ?? "") === old)) {
+        try { await unlink(join(TONE_SAMPLE_DIR, old)); } catch (error: any) { if (error.code !== "ENOENT") ctx.logger.warn(`旧试音样本未删除：${error.message}`); }
+      }
+    }
   }
   /** 检索词：整个词 + 中文两字片段（英文词至少 3 个字母）。 */
   function toneKeywords(tone: string, hint: string): string[] {
@@ -2054,7 +2093,7 @@ export async function apply(ctx: Context) {
       const beforeSynth = stopReason(await reload());
       if (beforeSynth) return beforeSynth;
       const trial = { ...again, voices: [...again.voices, entry] };
-      const buf = await synthWithTailCheck(trial, target.base, "这是新情绪试音。", undefined, voice);
+      const buf = await synthWithTailCheck(trial, target.base, "这是新情绪的试音，用这个语气多说两句，听听是不是这个味道。", undefined, voice);
       if (!buf || buf.length <= 44) throw new Error("试合成没有拿到 wav");
       const afterTrial = stopReason(await reload());
       if (afterTrial) return afterTrial;
@@ -2742,6 +2781,7 @@ export async function apply(ctx: Context) {
     check();
     const file = await saveWav(cfg, buf);
     cacheStore(key, file);
+    await noteToneApplied(voiceName, text, file).catch(error => ctx.logger.warn(`实际念的样本未保存：${error.message}`));
     if (wantPlay) {
       check();
       try {
@@ -3377,6 +3417,8 @@ export async function apply(ctx: Context) {
           exists: has(base, tone),
           cooling: coolLeft > 0,
           coolLeftMs: coolLeft,
+          applied: e?.applied === true,
+          appliedText: String(e?.appliedText ?? ""),
           reviewed: e?.reviewed === true,
         };
       });

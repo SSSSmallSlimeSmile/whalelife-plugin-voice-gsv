@@ -1770,6 +1770,10 @@ function tlRow(e, pending) {
     row.appendChild(kws);
   }
   if (e.ok && e.hasSample) {
+    var ap = document.createElement("div");
+    ap.className = "pg-hint";
+    ap.textContent = e.applied ? ("试听（实际念的" + (e.appliedText ? "：" + e.appliedText : "") + "）") : "试听（试音句，还没实际念过）";
+    row.appendChild(ap);
     var audio = document.createElement("audio");
     audio.controls = true; audio.preload = "none";
     audio.src = "/plugins/voice-gsv/tone-sample?name=" + encodeURIComponent(e.sample);
