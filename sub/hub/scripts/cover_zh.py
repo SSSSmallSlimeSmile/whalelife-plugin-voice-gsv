@@ -2111,7 +2111,7 @@ def main():
     # 中文翻唱默认人声比伴奏低 3 LU：伴奏略高于人声，同时保住歌词可懂度
     # （实测伴奏密的歌 -6 dB 会把人声埋掉，回读召回 0.10；-3 dB 约 0.30，可再按口味在 -2~-6 调）
     ap.add_argument("--vocal-offset-db", type=float, default=-2.0)
-    ap.add_argument("--sing-mode", default="warp", choices=["warp", "hybrid", "syllable", "line"],
+    ap.add_argument("--sing-mode", default="hybrid", choices=["warp", "hybrid", "syllable", "line"],
                     help="唱法：warp=整句咬字+逐字对齐音符逐字拉伸（默认）；hybrid=整句咬字+按原曲时间硬换音高；"
                          "syllable=单字拼接逐字唱；line=整句只跟旋律趋势移调")
     ap.add_argument("--lang", default="auto")
@@ -2151,7 +2151,7 @@ def main():
     offset_db = max(-12.0, min(0.0, float(args.vocal_offset_db)))
     steps = max(4, min(32, int(args.steps)))
 
-    sing_mode = getattr(args, "sing_mode", "warp")
+    sing_mode = getattr(args, "sing_mode", "hybrid")
     reused_sing = False
     zh_voc_44 = ""
     jobs = []
@@ -2392,7 +2392,7 @@ def main():
             raise RuntimeError("这首歌没识别到人声歌词（疑似纯音乐/伴奏/无人声，唱不了），没有可演唱的中文歌词")
 
         # 7) 用嗓子音色按原旋律唱中文
-        sing_mode = getattr(args, "sing_mode", "warp")
+        sing_mode = getattr(args, "sing_mode", "hybrid")
         log("sing", "整理逐字演唱任务（拼音 → 同音字 → 对齐音符），唱法=%s…" % sing_mode)
         t1 = time.time()
         n_plan = 0
