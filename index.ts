@@ -2099,6 +2099,7 @@ export async function apply(ctx: Context) {
       if (afterTrial) return afterTrial;
       const kwRaw = toneKwCandidates(tone, hint);
       const kwPicked = kwRaw.length > 1 ? await filterToneKwByModel(again, tone, hint, kwRaw) : null;
+      const kwFilter = kwRaw.length <= 1 ? "skipped" : (kwPicked ? "model" : "failed");
 
       // ④ 只在最终写入时占用配置队列，同名撤掉也必须等成功记录落盘。
       stage = "新情绪入库";
@@ -2113,7 +2114,7 @@ export async function apply(ctx: Context) {
         await reload().catch(error => ctx.logger.warn(`新情绪已入库，刷新配置失败：${error.message}`));
         const sample = await saveToneSample(base, tone, buf);
         const seconds = Number(chosen.seconds.toFixed(2));
-        await appendToneLog({ at: Date.now(), base, tone, ok: true, how, ms: Date.now() - startedAt, text: chosen.text, from: chosen.path, seconds, sample: sample ? basename(sample) : "", sampleBytes: buf.length, kw: kwPicked ?? kwRaw, kwFiltered: !!kwPicked });
+        await appendToneLog({ at: Date.now(), base, tone, ok: true, how, ms: Date.now() - startedAt, text: chosen.text, from: chosen.path, seconds, sample: sample ? basename(sample) : "", sampleBytes: buf.length, kw: kwPicked ?? kwRaw, kwFiltered: !!kwPicked, kwFilter });
         ctx.logger?.info?.(`嗓子：新情绪已入库 ${voice}（${how} · ${seconds} 秒）`);
         return { ok: true, voice, how, sample, source: { from: chosen.path, text: chosen.text, seconds }, sampleBytes: buf.length };
       });
@@ -3410,6 +3411,7 @@ export async function apply(ctx: Context) {
           text: String(e?.text ?? ""),
           kw: Array.isArray(e?.kw) ? (e.kw as any[]).map((x) => String(x ?? "")).filter(Boolean).slice(0, 12) : [],
           kwFiltered: e?.kwFiltered === true,
+          kwFilter: e?.kwFilter === "model" || e?.kwFilter === "skipped" || e?.kwFilter === "failed" ? e.kwFilter : (e?.kwFiltered === true ? "model" : "failed"),
           seconds: Number.isFinite(Number(e?.seconds)) ? Number(e.seconds) : null,
           reason: String(e?.reason ?? ""),
           sample: sampleName,

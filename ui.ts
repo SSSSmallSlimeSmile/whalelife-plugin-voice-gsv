@@ -1766,7 +1766,7 @@ function tlRow(e, pending) {
   if (e.ok && e.kw && e.kw.length) {
     var kws = document.createElement("div");
     kws.className = "pg-hint";
-    kws.textContent = "识别词候选：" + e.kw.join("、") + (e.kwFiltered === true ? "（模型筛过）" : "（模型没滤成，手工删几个）");
+    kws.textContent = "识别词候选：" + e.kw.join("、") + (e.kwFilter === "skipped" ? "（只有一个候选，不用筛）" : (e.kwFiltered === true ? "（模型筛过）" : "（模型没滤成，手工删几个）"));
     row.appendChild(kws);
   }
   if (e.ok && e.hasSample) {
