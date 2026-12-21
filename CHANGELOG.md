@@ -1,5 +1,13 @@
 # 变更日志
 
+## 0.8.3
+
+- 和声保留（翻唱页新增勾选「和声保留」，子插件 `cover.keep_backing`，默认不勾）：翻唱时用 audio_separator 的卡拉OK模型（`UVR_MDXNET_KARA_2.onnx`，CPU 跑）把 demucs 分出的人声再拆成主唱 / 和声，只给主唱换音色，和声原样并回伴奏底；和声低于 -55 dB（没检出和声）就整轨换声，日志写明
+  - 依赖 audio_separator（装在翻唱用的 Python 环境里：`uv pip install audio-separator onnxruntime`）；没装时翻唱页的勾选框禁用并显示「未检测到 audio_separator…」（`/api/state` 的 `coverParams.audioSeparatorOk`）
+  - 和声分离跑在独立 helper 进程 `scripts/karaoke.py`（在 cover.py 主进程里 import audio_separator 后再起 Seed-VC 子进程会崩 0xC0000005）
+  - 干声缓存键带上 `keep_backing`，旧缓存不误命中；去掉中文翻唱残留的测试草稿目录
+- 翻唱子插件 0.3.2 → 0.3.3
+
 ## 0.8.2
 
 - 翻唱参数露出（翻唱页「翻唱参数」那一排，配「保存翻唱参数」按钮，存进子插件 `cover` 配置）：

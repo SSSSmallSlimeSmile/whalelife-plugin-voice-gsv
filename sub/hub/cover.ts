@@ -159,6 +159,7 @@ export type ResolvedCover = {
   f0Condition: boolean;
   autoF0Adjust: boolean;
   dereverb: number;
+  keepBacking: boolean;
   autoDownload: boolean;
   ffmpeg: string;
   tmpDir: string;
@@ -180,6 +181,18 @@ const ASTRBOT_PY = firstExisting([
 ]);
 
 let ytdlpCache: { key: string; bin: string } | null = null;
+
+/** 翻唱用的 Python 环境里有没有 audio_separator（和声保留要用）：直接看 site-packages 目录，不跑进程。 */
+function audioSeparatorAvailable(bin: string): boolean {
+  if (!bin) return false;
+  const root = dirname(bin);
+  const cands = [
+    join(root, "..", "Lib", "site-packages", "audio_separator"),
+    join(root, "..", "lib", "python3.12", "site-packages", "audio_separator"),
+    join(root, "..", "lib", "python3.11", "site-packages", "audio_separator"),
+  ];
+  return cands.some((p) => existsSync(p));
+}
 
 function pythonHasModule(bin: string, moduleName: string): boolean {
   if (!bin || !existsSync(bin)) return false;
@@ -242,6 +255,7 @@ export function resolveCover(own: OwnConfig, parentCfg: any): ResolvedCover {
     f0Condition: c.f0_condition,
     autoF0Adjust: c.auto_f0_adjust,
     dereverb: c.dereverb,
+    keepBacking: c.keep_backing === true,
     autoDownload: c.auto_download !== false,
     ffmpeg: c.ffmpeg || process.env.WHALELIFE_FFMPEG || "ffmpeg",
     tmpDir: c.tmp_dir || join(OWN_DATA, "tmp"),
@@ -926,6 +940,8 @@ export class CoverService {
         f0Condition: s.f0Condition,
         autoF0Adjust: s.autoF0Adjust,
         dereverb: s.dereverb,
+        keepBacking: s.keepBacking,
+        audioSeparatorOk: audioSeparatorAvailable(s.python),
       },
       gsvUrl: s.gsvUrl,
       device: normalizeDeviceValue(own.gsv_device) || "cpu",
@@ -1098,6 +1114,7 @@ export class CoverService {
         ...(s.autoAlign ? ["--auto-align"] : []),
         ...(clipSec || clipStart ? ["--start", String(clipStart), "--duration", String(clipSec)] : []),
         ...(remixOnly ? ["--remix-only"] : []),
+        ...(s.keepBacking ? ["--keep-backing"] : []),
       ], {
         env: childEnv(s, parent),
         timeoutMs: s.waitMs,

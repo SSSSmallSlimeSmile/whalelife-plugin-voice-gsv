@@ -42,6 +42,7 @@ export type CoverConfig = {
   f0_condition: boolean;       // 跟随原唱音高（默认开）
   auto_f0_adjust: boolean;     // 自动微调音高（默认关）
   dereverb: number;            // 换声前去混响强度 0~1（0 = 关）
+  keep_backing: boolean;       // 和声保留：拆出和声不换声（audio_separator，默认关闭）
   wait_ms: number;
   auto_download: boolean;
   cover_script: string;
@@ -84,6 +85,7 @@ export const COVER_DEFAULTS: CoverConfig = {
   f0_condition: true,
   auto_f0_adjust: false,
   dereverb: 0,
+  keep_backing: false,
   wait_ms: 900000,
   auto_download: true,
   cover_script: "",
@@ -151,6 +153,7 @@ export function normalizeCover(raw: any, base: CoverConfig = COVER_DEFAULTS): Co
     f0_condition: normBool(r.f0_condition, base.f0_condition),
     auto_f0_adjust: normBool(r.auto_f0_adjust, base.auto_f0_adjust),
     dereverb: num(r.dereverb, 0, 1, base.dereverb),
+    keep_backing: normBool(r.keep_backing, base.keep_backing),
     wait_ms: num(r.wait_ms, 60000, 3600000, base.wait_ms, true),
     auto_download: normBool(r.auto_download, base.auto_download),
     cover_script: str(r.cover_script, base.cover_script),

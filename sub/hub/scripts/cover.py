@@ -253,6 +253,48 @@ def estimate_lag_ms(orig_path, conv_path, max_ms=400):
         return 0
 
 
+def split_backing(voc, work, model='UVR_MDXNET_KARA_2.onnx'):
+    """把和声从人声里拆出来：返回 (主唱 wav, 和声 wav)。
+
+    单独的 helper 进程去跑（scripts/karaoke.py）：audio_separator 会 import torch/onnxruntime，
+    在本进程里 import 之后再起 Seed-VC 子进程会崩（0xC0000005）。缺了 audio_separator 或失败就返回 (None, None)。
+    """
+    script = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'karaoke.py')
+    if not os.path.isfile(script):
+        log('separate', '找不到 karaoke.py，跳过和声保留')
+        return None, None
+    out_dir = os.path.join(work, 'kara')
+    os.makedirs(out_dir, exist_ok=True)
+    env = dict(os.environ)
+    env.update({'PYTHONIOENCODING': 'utf-8', 'PYTHONUTF8': '1'})
+    t = time.time()
+    code, so, se = run([SEEDVC_PY, '-u', script, '--input', voc, '--out-dir', out_dir, '--model', model],
+                       cwd=SEEDVC_ROOT, timeout=1800, env=env)
+    if code == 2:
+        log('separate', '没装 audio_separator，跳过和声保留：' + (so or se)[-200:])
+        return None, None
+    if code != 0:
+        log('separate', '和声分离失败，按原样整轨换声：' + ((se or '') + (so or ''))[-300:])
+        return None, None
+    lead = backing = None
+    for line in (so or '').splitlines():
+        if line.startswith('LEAD: '):
+            lead = line[6:].strip()
+        elif line.startswith('BACKING: '):
+            backing = line[9:].strip()
+    if not (lead and os.path.isfile(lead)):
+        log('separate', '和声分离没产出主唱轨，按原样整轨换声')
+        return None, None
+    if not (backing and os.path.isfile(backing)):
+        return lead, None
+    bk_db = mean_volume_db(backing)
+    if bk_db is not None and bk_db < -55.0:
+        log('separate', '和声分离完成（%.1f 秒），但没检出和声（%.1f dB），整轨换声' % (time.time() - t, bk_db))
+        return lead, None
+    log('separate', '和声分离完成（%.1f 秒）：主唱 %s，和声 %.1f dB' % (time.time() - t, os.path.basename(lead), bk_db if bk_db is not None else -99.0))
+    return lead, backing
+
+
 def main():
     if not SEEDVC_ROOT or not os.path.isdir(SEEDVC_ROOT):
         raise SystemExit('没找到 Seed-VC 目录：在「翻唱」的设置里填 seed_vc_root，或设环境变量 WHALELIFE_SING_ROOT')
@@ -277,6 +319,7 @@ def main():
     ap.add_argument('--dereverb', type=float, default=0.0, help='换声前去混响强度 0~1（默认 0 = 不去）')
     ap.add_argument('--normalize-lufs', type=float, default=0.0, help='成品响度归一到这么多 LUFS（如 -14；0 = 不归一）')
     ap.add_argument('--auto-align', action='store_true', help='换声后对照原唱人声自动做时间偏移微调')
+    ap.add_argument('--keep-backing', action='store_true', help='和声保留：把和声从人声里拆出来单独保留（不换声）再并回伴奏；需要 audio_separator')
     args = ap.parse_args()
 
     t0 = time.time()
@@ -296,7 +339,7 @@ def main():
                      start=round(args.start, 3), dur=round(args.duration, 3),
                      steps=args.steps, cfg=args.cfg_rate, pitch=args.pitch, sep=args.sep_model,
                      f0=bool(args.f0_condition), af0=bool(args.auto_f0_adjust),
-                     dr=round(float(args.dereverb), 3))
+                     dr=round(float(args.dereverb), 3), kb=bool(args.keep_backing))
     cdir = os.path.join(COVER_CACHE, 'dub', ckey)
     c_vc = os.path.join(cdir, 'vc.wav')
     c_acc = os.path.join(cdir, 'acc.wav')
@@ -354,6 +397,13 @@ def main():
             raise RuntimeError('demucs 没有产出 vocals.wav / no_vocals.wav')
         log('separate', '分离完成，用时 %.1f 秒' % (time.time() - t1))
 
+        backing = None
+        if args.keep_backing:
+            lead, bk = split_backing(voc, work)
+            if lead:
+                voc = lead
+                backing = bk
+
         if args.dereverb and float(args.dereverb) > 0:
             log('convert', '换声前去混响（强度 %.2f）…' % float(args.dereverb))
             voc = dereverb(voc, os.path.join(work, 'voc_dereverb.wav'), float(args.dereverb))
@@ -368,6 +418,18 @@ def main():
                 no_acc = True
                 log('separate', '注意：这首歌是清唱素材，没检测到伴奏（伴奏轨 mean_volume %.1f dB），成品只会有人声。' % acc_db)
         acc_db = mean_volume_db(acc)
+
+        if backing and os.path.isfile(backing):
+            bed = os.path.join(work, 'bed.wav')
+            code, mo, me = run([FFMPEG, '-y', '-hide_banner', '-loglevel', 'error',
+                                '-i', acc, '-i', backing,
+                                '-filter_complex', '[0:a][1:a]amix=inputs=2:duration=longest:normalize=0[m]',
+                                '-map', '[m]', '-ar', '44100', '-ac', '2', '-c:a', 'pcm_s16le', bed], timeout=900)
+            if code == 0 and os.path.isfile(bed):
+                acc = bed
+                log('separate', '和声已并回伴奏底（只换主唱，和声保留原样）')
+            else:
+                log('separate', '和声并回伴奏失败，按无和声继续：' + (me or mo)[-200:])
 
         # 3. Seed-VC 换音色
         vc_dir = os.path.join(work, 'vc')
