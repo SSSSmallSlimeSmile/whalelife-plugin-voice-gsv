@@ -1166,6 +1166,8 @@ export class CoverService {
       const { start: clipStart, preview: clipSec } = clipParams(args);
       const safeSong = song.stem.replace(/[^\w\u4e00-\u9fff.-]+/g, "_").slice(0, 60);
       const outPath = join(s.outDir, `${safeSong}_中文翻唱_${voiceId}${clipSec ? "_片段" : ""}.wav`);
+      const draftOnly = Boolean(args?.preview_lyrics);
+      const draftPath = join(s.outDir, "drafts", `${safeSong}_${voiceId}${clipSec ? `_${clipStart}_${clipSec}` : ""}_draft.json`);
 
       // 中文翻唱要逐句调嗓子 /tts：先确保引擎在跑，翻唱过程中由 caretaker 负责被脚本结束后拉回来。
       try {
@@ -1185,6 +1187,8 @@ export class CoverService {
         "--vocal-offset-db", String(s.zhVocalOffsetDb),
         "--title", song.stem,
       ];
+      cmd.push("--lyrics-draft", draftPath);
+      if (draftOnly) cmd.push("--draft-only");
       if (lyricsArg) cmd.push("--text", lyricsArg);
       else if (!polish) cmd.push("--no-polish");
       if (clipSec || clipStart) cmd.push("--start", String(clipStart), "--duration", String(clipSec));
@@ -1201,6 +1205,25 @@ export class CoverService {
       if (run.code !== 0) {
         const tail = run.output.trim().split(/\r?\n/).slice(-6).join("\n");
         return `中文翻唱《${song.stem}》失败（退出码 ${run.code}）：${tail.slice(-500)}`;
+      }
+      if (draftOnly) {
+        let draft: any = null;
+        try {
+          if (existsSync(draftPath)) draft = JSON.parse(await readFile(draftPath, "utf8"));
+        } catch {
+          draft = null;
+        }
+        if (!draft || !Array.isArray(draft.units) || !draft.units.length) {
+          return `歌词草稿没写出来（${draftPath}）；尾巴：${run.output.trim().split(/\r?\n/).slice(-4).join("\n").slice(-300)}`;
+        }
+        const lines = draft.units.map((u: any, k: number) => `${k + 1}. ${u.zh || "（空）"}　←　${u.orig || ""}`).join("\n");
+        this.log(`[voice-hub] 中文翻唱歌词草稿《${song.stem}》${draft.units.length} 句，用时 ${elapsed.toFixed(0)}s`);
+        return `中文翻唱《${song.stem}》的歌词草稿出来了（${draft.units.length} 句，${elapsed.toFixed(0)} 秒，还没开始唱）：\n` +
+          lines +
+          `\n\n左边是要唱的中文、右边是原唱听出来的词。先给用户看这份词：` +
+          `有听错/想改的地方就让用户说怎么改，或直接让用户确认。` +
+          `确认后调 cover_song_chinese（song 照旧，可带 voice / pitch / preview_seconds / start_seconds）：` +
+          `要改词就带上 lyrics（改好的每句用 | 分隔，按上面的顺序），不用改就不带 lyrics。这块草稿会被直接复用，不会再识别一遍。`;
       }
       const m = /^OUTPUT:\s*(.+\.wav)\s*$/m.exec(run.output);
       const final = m ? m[1].trim() : outPath;

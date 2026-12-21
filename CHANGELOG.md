@@ -7,6 +7,8 @@
   - 运行设备切换：CPU / GPU（Vulkan，可 `gpu:0`）；改写 `gsv.args` 的 `--device` / `--threads` → 停旧引擎 → 叫嗓子按需拉起新引擎 → 等 `/health` 就绪 → 同步默认参考音
   - 翻唱：工具 `cover_list_songs` / `cover_voices` / `cover_song` / `cover_song_chinese` / `song_download`；曲库没有（或只有纯音乐/伴奏/无人声）时先搜哔哩哔哩（yt-dlp）再搜 GD 音乐台，下载并做歌词检测，确认有人声后直接翻唱；成品用 `[[voice:路径]]` 返回
   - 语音标记清洗：去假 `[[voice:...]]`/`<voice:...>` 标记、括号动作描写、结尾引导反问钩子，并按语音规则（总开关 / 长度上限 / 每 N 条 / 概率 / 中文翻唱占用嗓子）判定这次发不发语音——页面「语音标记清洗」、`POST /api/clean`、工具 `voice_clean` 三处可用（宿主暂无发送前改写回复的钩子）
+- 翻唱增强：片段试听（`preview_seconds` / `start_seconds`，先截再分离/换声，几十秒出结果）；改词模型可跟随 WhaleLife 宿主对话模型或手动选一个（本机 Ollama 选项去掉）
+- 中文翻唱两步走：`cover_song_chinese` 传 `preview_lyrics: true` 只出歌词草稿（存 `data/cover/out/drafts/`，来回修改用 `lyrics` 覆盖），确认后再合成——草稿直接复用，不再识别/填词一遍
 
 ## 0.7.24
 

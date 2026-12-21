@@ -736,6 +736,7 @@ export function apply(ctx: Context): void {
       + "保留原曲伴奏和旋律，用嗓子音色唱中文，返回成品的 [[voice:路径]] 标记和中文歌词；把标记原样写进回复，页面上就会出现播放器。"
       + "用户说「中文翻唱」「用中文唱」「翻成中文版」「中文版」时用这个工具（普通换音色翻唱用 cover_song）。"
       + "整首歌较慢（约 4~10 分钟），一次只能唱一首，调用后耐心等结果、不要重复调用。"
+      + "可传 preview_lyrics=true 只出歌词草稿（不唱）：草稿会存下来，用户确认后照常再调一次（改词就带 lyrics）就直接用它合成。"
       + "曲库里没有这首歌、或只有纯音乐/伴奏/没人声歌词的版本时，会自动先去哔哩哔哩搜索下载、再去 GD 音乐台搜索下载带人声歌词的版本（存到下载目录）然后直接翻唱；"
       + "若结果说没有可唱的版本，就告诉用户只找到纯音乐/伴奏、唱不了，请用户换一首有歌词的歌。",
     schema: {
@@ -748,6 +749,7 @@ export function apply(ctx: Context): void {
         lyrics: { type: "string", description: "可选：用户自己指定的中文歌词，每句用 | 或换行分隔，按顺序对应原曲各句" },
         preview_seconds: { type: "integer", description: "只唱一段试听：取多少秒（上限 600）；省略或 0 = 整首。先试听片段满意再唱整首" },
         start_seconds: { type: "integer", description: "试听片段的起点（秒），默认 0 = 从头" },
+        preview_lyrics: { type: "boolean", description: "只出歌词草稿、先不合成：把识别/改写后的中文歌词（带原词对照）返回给你看，用户改完或确认后再调一次 cover_song_chinese（改过就带 lyrics，用 | 分隔）。第一次唱某首歌、或用户在意歌词准不准时先传 true" },
       },
       required: ["song"],
     },

@@ -2104,6 +2104,8 @@ def main():
     ap.add_argument("--no-llm", action="store_true")
     ap.add_argument("--no-polish", action="store_true", help="不润色：中文原词照用、外语歌只做忠实直译")
     ap.add_argument("--lyrics-json", default="", help="跳过识别/填词，直接用之前存好的 units 文件（调试用）")
+    ap.add_argument("--lyrics-draft", default="", help="歌词草稿 JSON 路径：先出词停在这儿给人看/改，下次带同一路径再合成")
+    ap.add_argument("--draft-only", action="store_true", help="只做到歌词草稿就停（写出 --lyrics-draft 后退出）")
     ap.add_argument("--text", default="", help="直接指定每句中文歌词，用 | 分隔（调试用）")
     ap.add_argument("--start", type=float, default=0.0, help="片段起点（秒），0 = 从头")
     ap.add_argument("--duration", type=float, default=0.0, help="只取这么多秒（秒），0 = 整首")
@@ -2184,6 +2186,21 @@ def main():
             if zh:
                 jobs.append({"zh": zh, "orig": str(j.get("orig") or ""), "s": float(j["s"]), "e": float(j["e"])})
         log("lyrics", "复用已有逐句歌词：%s（%d 句）" % (args.lyrics_json, len(jobs)))
+    elif args.lyrics_draft and os.path.isfile(args.lyrics_draft) and not args.draft_only:
+        # 用上一轮存下的歌词草稿（zh 可能被人改过），跳过 ASR/断句/填词
+        dj = json.load(open(args.lyrics_draft, encoding="utf-8"))
+        units_per_item = dj.get("units") or []
+        plans = dj.get("plans") or []
+        lang_code = str(dj.get("lang") or "ja")
+        if not units_per_item or len(units_per_item) != len(plans):
+            raise RuntimeError("歌词草稿内容不对：" + args.lyrics_draft)
+        zh_by_item = {int(u["i"]): _clean_zh(u.get("zh", "")) for u in units_per_item}
+        log("lyrics", "使用歌词草稿：%s（%d 句）" % (args.lyrics_draft, len(units_per_item)))
+        if args.text:
+            parts = [p for p in re.split(r"[|｜\n]+", args.text) if _clean_zh(p)]
+            for k, it in enumerate(units_per_item):
+                zh_by_item[it["i"]] = _clean_zh(parts[k]) if k < len(parts) else ""
+            log("lyrics", "按传入的中文歌词覆盖 %d 句" % len(parts))
     else:
         # 3) 识别原歌词（带时间戳）
         asr_json = os.path.join(work, "asr.json")
@@ -2267,31 +2284,46 @@ def main():
                 free_ollama()
                 time.sleep(1.5)
 
-        # 6) 组装渲染任务：每项 → 若干 (中文句子, 时间窗, 该句的音符)
-        for it, plan in zip(units_per_item, plans):
-            zh = zh_by_item.get(it["i"], "")
-            if plan["kind"] == "unit":
-                sub = merge_tiny_notes(plan["sub"])
-                if zh and sub:
-                    jobs.append({"zh": zh, "orig": it["orig"], "s": sub[0]["start"], "e": sub[-1]["end"],
-                                 "notes": sub})
+        if args.lyrics_draft:
+            # 写出歌词草稿（含旋律备注 notes 的计划），供人过目/修改后再合成
+            _draft = {"version": 1, "lang": lang_code, "units": [
+                {"i": it["i"], "orig": it["orig"], "zh": zh_by_item.get(it["i"], ""), "n": it.get("n", 0)}
+                for it in units_per_item], "plans": plans}
+            os.makedirs(os.path.dirname(os.path.abspath(args.lyrics_draft)), exist_ok=True)
+            json.dump(_draft, open(args.lyrics_draft, "w", encoding="utf-8"), ensure_ascii=False)
+            for it in units_per_item:
+                log("draft", "  [%2d] %s  ←  %s" % (it["i"] + 1, zh_by_item.get(it["i"], ""), it["orig"]))
+            print("DRAFT: " + os.path.abspath(args.lyrics_draft), flush=True)
+            log("draft", "歌词草稿已写出（%d 句）" % len(units_per_item))
+            if args.draft_only:
+                log("draft", "只出词不合成：改好歌词后带同一个 --lyrics-draft 再跑一次（可用 --text 覆盖）")
+                return
+
+    # 6) 组装渲染任务：每项 → 若干 (中文句子, 时间窗, 该句的音符)
+    for it, plan in zip(units_per_item, plans):
+        zh = zh_by_item.get(it["i"], "")
+        if plan["kind"] == "unit":
+            sub = merge_tiny_notes(plan["sub"])
+            if zh and sub:
+                jobs.append({"zh": zh, "orig": it["orig"], "s": sub[0]["start"], "e": sub[-1]["end"],
+                             "notes": sub})
+        else:
+            subs = plan["subs"]
+            if not zh:
+                continue
+            if len(subs) == 1:
+                sub0 = merge_tiny_notes(subs[0])
+                if sub0:
+                    jobs.append({"zh": zh, "orig": it["orig"], "s": sub0[0]["start"], "e": sub0[-1]["end"],
+                                 "notes": sub0})
             else:
-                subs = plan["subs"]
-                if not zh:
-                    continue
-                if len(subs) == 1:
-                    sub0 = merge_tiny_notes(subs[0])
-                    if sub0:
-                        jobs.append({"zh": zh, "orig": it["orig"], "s": sub0[0]["start"], "e": sub0[-1]["end"],
-                                     "notes": sub0})
-                else:
-                    weights = [sum(x["dur"] for x in sub) for sub in subs]
-                    parts = allocate_chars(zh, weights)
-                    for part, sub in zip(parts, subs):
-                        sub = merge_tiny_notes(sub)
-                        if part and sub:
-                            jobs.append({"zh": part, "orig": it["orig"], "s": sub[0]["start"], "e": sub[-1]["end"],
-                                         "notes": sub})
+                weights = [sum(x["dur"] for x in sub) for sub in subs]
+                parts = allocate_chars(zh, weights)
+                for part, sub in zip(parts, subs):
+                    sub = merge_tiny_notes(sub)
+                    if part and sub:
+                        jobs.append({"zh": part, "orig": it["orig"], "s": sub[0]["start"], "e": sub[-1]["end"],
+                                     "notes": sub})
     jobs.sort(key=lambda j: j["s"])
     for j in jobs:
         log("adapt", "  [%5.1f-%5.1f] %s  ←  %s" % (j["s"], j["e"], j["zh"], j["orig"]))
