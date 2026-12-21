@@ -190,7 +190,7 @@ def str2bool(v):
     return str(v).strip().lower() in ('1', 'true', 'yes', 'y', 'on')
 
 
-def dereverb(src, dst, strength=0.5):
+def dereverb(src, dst, strength=0.35):
     """轻量去混响：STFT 幅度谱上做迟滞混响谱减（Lebart 法），strength 0~1。失败就原样返回 src。"""
     try:
         import numpy as np
@@ -205,7 +205,12 @@ def dereverb(src, dst, strength=0.5):
             rev = np.zeros_like(mag)
             for t in range(1, mag.shape[1]):
                 rev[:, t] = np.maximum(a * rev[:, t - 1], (1.0 - a) * mag[:, t - 1])
-            gain = np.maximum(1.0 - float(strength) * rev / (mag + 1e-8), 0.15)
+            gain = np.maximum(1.0 - float(strength) * rev / (mag + 1e-8), 0.35)
+            try:
+                from scipy.ndimage import uniform_filter
+                gain = uniform_filter(gain, size=(3, 3))
+            except Exception:
+                pass
             outs.append(librosa.istft(S * gain, hop_length=512, length=len(x[:, c])))
         sf.write(dst, np.stack(outs, axis=1).astype('float32'), sr, subtype='PCM_16')
         return dst
@@ -214,7 +219,7 @@ def dereverb(src, dst, strength=0.5):
         return src
 
 
-def denoise(src, dst, strength=0.6):
+def denoise(src, dst, strength=0.35):
     """轻量降噪：每频点取时间上的第 10 百分位当噪声底，按 strength 谱减（最多压到 0.2）。失败就原样返回 src。"""
     try:
         import numpy as np
@@ -226,7 +231,12 @@ def denoise(src, dst, strength=0.6):
             S = librosa.stft(x[:, c].astype('float32'), n_fft=2048, hop_length=512)
             mag = np.abs(S)
             noise = np.percentile(mag, 10, axis=1, keepdims=True)
-            gain = np.maximum(1.0 - float(strength) * noise / (mag + 1e-8), 0.2)
+            gain = np.maximum(1.0 - float(strength) * noise / (mag + 1e-8), 0.5)
+            try:
+                from scipy.ndimage import uniform_filter
+                gain = uniform_filter(gain, size=(5, 5))
+            except Exception:
+                pass
             outs.append(librosa.istft(S * gain, hop_length=512, length=len(x[:, c])))
         sf.write(dst, np.stack(outs, axis=1).astype('float32'), sr, subtype='PCM_16')
         return dst
@@ -342,7 +352,8 @@ def main():
     ap.add_argument('--normalize-lufs', type=float, default=0.0, help='成品响度归一到这么多 LUFS（如 -14；0 = 不归一）')
     ap.add_argument('--auto-align', action='store_true', help='换声后对照原唱人声自动做时间偏移微调')
     ap.add_argument('--keep-backing', action='store_true', help='和声保留：把和声从人声里拆出来单独保留（不换声）再并回伴奏；需要 audio_separator')
-    ap.add_argument('--preprocess', action='store_true', help='干声预处理：换声前依次去和声（丢弃和声，只留主唱）、去混响（未指定强度时用 0.5）、降噪')
+    ap.add_argument('--preprocess', action='store_true', help='干声预处理：换声前依次去和声（丢弃和声，只留主唱）、去混响（未指定强度时用 0.35）、降噪 0.35')
+    ap.add_argument('--fp16', type=str2bool, default=False, help='低精度换声（fp16）：省显存、略快，但可能出哑音；默认关 = fp32')
     ap.add_argument('--chorus', action='store_true', help='只唱高潮：自动找副歌片段（响度较满 + 旋律重复），自动算起点和时长')
     ap.add_argument('--chorus-seconds', type=float, default=30.0, help='高潮片段取多少秒（默认 30）')
     args = ap.parse_args()
@@ -393,7 +404,8 @@ def main():
                      start=round(args.start, 3), dur=round(args.duration, 3),
                      steps=args.steps, cfg=args.cfg_rate, pitch=args.pitch, sep=args.sep_model,
                      f0=bool(args.f0_condition), af0=bool(args.auto_f0_adjust),
-                     dr=round(float(args.dereverb), 3), kb=bool(args.keep_backing), pp=bool(args.preprocess))
+                     dr=round(float(args.dereverb), 3), kb=bool(args.keep_backing),
+                     pp=('pp2' if args.preprocess else False), fp16=bool(args.fp16))
     cdir = os.path.join(COVER_CACHE, 'dub', ckey)
     c_vc = os.path.join(cdir, 'vc.wav')
     c_acc = os.path.join(cdir, 'acc.wav')
@@ -463,14 +475,14 @@ def main():
 
         dr = float(args.dereverb)
         if args.preprocess and dr <= 0:
-            dr = 0.5
+            dr = 0.35
         if dr > 0:
             log('convert', '换声前去混响（强度 %.2f）…' % dr)
             voc = dereverb(voc, os.path.join(work, 'voc_dereverb.wav'), dr)
 
         if args.preprocess:
-            log('convert', '干声预处理：降噪（强度 0.60）…')
-            voc = denoise(voc, os.path.join(work, 'voc_denoise.wav'), 0.6)
+            log('convert', '干声预处理：降噪（强度 0.35）…')
+            voc = denoise(voc, os.path.join(work, 'voc_denoise.wav'), 0.35)
 
         acc_db = mean_volume_db(acc)
         if acc_db is not None and acc_db < -50.0:
@@ -498,7 +510,7 @@ def main():
         # 3. Seed-VC 换音色
         vc_dir = os.path.join(work, 'vc')
         os.makedirs(vc_dir, exist_ok=True)
-        log('convert', 'Seed-VC 换音色（steps=%d, cfg=%.2f, pitch=%d）…' % (args.steps, args.cfg_rate, args.pitch))
+        log('convert', 'Seed-VC 换音色（steps=%d, cfg=%.2f, pitch=%d, %s）…' % (args.steps, args.cfg_rate, args.pitch, 'fp16' if args.fp16 else 'fp32'))
         t2 = time.time()
         env = dict(os.environ)
         env.update({'HF_HUB_OFFLINE': '1', 'TRANSFORMERS_OFFLINE': '1',
@@ -510,7 +522,7 @@ def main():
                             '--inference-cfg-rate', str(args.cfg_rate),
                             '--f0-condition', 'True' if args.f0_condition else 'False',
                             '--auto-f0-adjust', 'True' if args.auto_f0_adjust else 'False',
-                            '--semi-tone-shift', str(args.pitch), '--fp16', 'True'],
+                            '--semi-tone-shift', str(args.pitch), '--fp16', 'True' if args.fp16 else 'False'],
                            cwd=SEEDVC_ROOT, timeout=3600, env=env)
         if code != 0:
             raise RuntimeError('Seed-VC 失败（退出码 %d）：%s' % (code, (se or so)[-600:]))

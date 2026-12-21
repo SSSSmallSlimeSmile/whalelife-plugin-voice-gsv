@@ -1,6 +1,6 @@
 id: hub
 name: 翻唱
-version: 0.3.6
+version: 0.3.7
 description: 嗓子插件的子插件：GSV 设置面板与 CPU/GPU 运行设备切换、翻唱（换音色，音色可选嗓子里的音色含情绪；曲库没有时先去 B 站再去音乐台搜索下载）
 apiVersion: "1.0.0"
 depends: [web, tools]
