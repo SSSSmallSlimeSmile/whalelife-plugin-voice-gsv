@@ -1761,7 +1761,7 @@ export async function apply(ctx: Context) {
     return editToneLog(rows => { rows.push({ reviewed: false, ...entry }); return true; }).catch(() => {});
   }
   function validSampleName(name: string) {
-    return /^\d+_[A-Za-z0-9\u4e00-\u9fff_-]{1,40}_tone_[A-Za-z0-9\u4e00-\u9fff_-]{1,16}\.wav$/i.test(name);
+    return /^\d+_[A-Za-z0-9\u4e00-\u9fff_-]{1,60}_tone_[A-Za-z0-9\u4e00-\u9fff_-]{1,16}\.wav$/i.test(name);
   }
   async function checkToneDir(dir: string) {
     const actual = await realpath(dir);
@@ -1798,8 +1798,9 @@ export async function apply(ctx: Context) {
     const tone = String(voiceName).slice(at + 1);
     if (!base || !tone) return;
     const rows = await readToneJson(TONE_LOG_FILE);
-    const hit = [...rows].reverse().find(e => e?.ok === true && e?.base === base && e?.tone === tone && e?.applied !== true);
-    if (!hit) return;
+    // 只认这个情绪最新的一条成功记录；它已经换过样本就不再动（别落到更旧的、已撤掉的条目上）。勘 2026-12-22
+    const hit = [...rows].reverse().find(e => e?.ok === true && e?.base === base && e?.tone === tone);
+    if (!hit || hit.applied === true) return;
     let buf: Buffer;
     try { buf = await readFile(file); } catch { return; }
     if (buf.length <= 44) return;
@@ -1809,17 +1810,22 @@ export async function apply(ctx: Context) {
     const old = String(hit.sample ?? "");
     const key = Number(hit.at) || 0;
     let set = false;
-    await editToneLog(arr => {
-      const target = arr.find(e => e?.ok === true && e?.base === base && e?.tone === tone && (Number(e?.at) || 0) === key);
-      if (!target || target.applied === true) return false;
-      target.sample = name;
-      target.sampleBytes = buf.length;
-      target.applied = true;
-      target.appliedAt = Date.now();
-      target.appliedText = String(text || "").slice(0, 120);
-      set = true;
-      return true;
-    });
+    try {
+      await editToneLog(arr => {
+        const target = arr.find(e => e?.ok === true && e?.base === base && e?.tone === tone && (Number(e?.at) || 0) === key);
+        if (!target || target.applied === true) return false;
+        target.sample = name;
+        target.sampleBytes = buf.length;
+        target.applied = true;
+        target.appliedAt = Date.now();
+        target.appliedText = String(text || "").slice(0, 120);
+        set = true;
+        return true;
+      });
+    } catch (error) {
+      await unlink(sample).catch(() => {});   // 账本没写进去，样本也别留
+      throw error;
+    }
     if (!set) { await unlink(sample).catch(() => {}); return; }
     // 旧的试音样本没人再指了才删
     if (old && old !== name && validSampleName(old)) {
@@ -2872,6 +2878,8 @@ export async function apply(ctx: Context) {
       }
       const file = await saveWav(cfg, buf);
       cacheStore(key, file);
+      // 长文分段（/say、mouth_say 走这条）以前只在单句 speakOne 里记 applied，试听样本换不过来；这里也记。勘 2026-12-22
+      await noteToneApplied(v, text, file).catch(error => ctx.logger.warn(`实际念的样本未保存：${error.message}`));
       return file;
     };
     const voiceAt = (at: number): string | undefined => (partVoices ? partVoices[at] : voiceName);
