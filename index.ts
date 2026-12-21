@@ -2040,7 +2040,10 @@ export async function apply(ctx: Context) {
           const secs = wavSecondsFast(one.path);
           if (secs >= 2 && secs <= 12) { chosen = { ...one, seconds: secs }; how = "模型挑(命中)"; }
         } else {
+          // 先取命中词最多的那档，再在同分里挑时长合适的（之前只按 score 排序、却取了前 60 里最长的，等于分高的会被长的挤掉）。勘 2026-12-22
+          const topScore = scored[0].score;
           for (const one of scored.slice(0, 60)) {
+            if (one.score < topScore) continue;
             const secs = wavSecondsFast(one.path);
             if (secs < 2 || secs > 12) continue;
             if (!chosen || secs > chosen.seconds) chosen = { ...one, seconds: secs };
