@@ -621,6 +621,17 @@ export function renderPage(cfg: any, status: any = {}, ttsList: any[] = [], abou
 <div class="pg-item"><div class="pg-row"><div class="pg-check"><input type="checkbox" id="pipe_sentences"${c.pipe_sentences !== false ? " checked" : ""}><label class="pg-label" for="pipe_sentences">句子级流水（长文先出声）</label></div><p class="pg-hint">勾上后：第一句合成完就开始播，播的时候下一句已经在合成——等待从「每句都等」变成「只等第一句」。每句仍是完整的 wav 顺序播放，不做波形拼接。关掉就退回「合成一句、播一句」的串行。</p></div></div>
 <div class="pg-item"><div class="pg-row"><div class="pg-check"><input type="checkbox" id="interrupt_reading"${c.interrupt_reading === true ? " checked" : ""}><label class="pg-label" for="interrupt_reading">新的顶掉旧的</label></div><p class="pg-hint">勾上后：新的一段念话进来，正在念的那句当场掐掉，排队的也一起清，只念新的这一段。不勾就排队——正在念的照样念完，队列满了（两条）才丢最老的那条。</p></div></div>
 <div class="pg-item"><div class="pg-row"><div class="pg-check"><input type="checkbox" id="sync_default_refer"${c.sync_default_refer !== false ? " checked" : ""}><label class="pg-label" for="sync_default_refer">自动把当前音色设成引擎默认</label></div><p class="pg-hint">勾上后：启动服务或第一次念话时，先让引擎记住这套参考音，之后念话不再传音频路径和对应文本（少两个逐字要对上的字段）。引擎重启会丢，插件会重设一次；关掉它就每轮都带着传。</p></div></div>
+<div class="pg-item"><div class="pg-row">
+  <label class="pg-label" for="tail_silence_ms">末尾补静音（毫秒）</label>
+  <input type="number" id="tail_silence_ms" min="0" max="2000" step="50" value="${tailSilenceNow}">
+  <p class="pg-hint">默认 300。合成完在末尾补一段静到零的空白，收尾听上去是说完，不是被切断。填 0 不补。</p>
+</div></div>
+
+<div class="pg-item"><div class="pg-row">
+  <label class="pg-label" for="fragment_interval">分段之间补静音（秒，留空=引擎默认）</label>
+  <input type="number" id="fragment_interval" min="0" max="3" step="0.1" value="${fragNow}">
+  <p class="pg-hint">留空就不传给引擎，用它自己的默认（实测 0.3 秒，只算按标点切开的段与段之间）；填 0~3 就原样当 fragment_interval 发过去。句子里逗号的停顿是模型自己念的，不归这个管；末尾那段见上面的「末尾补静音」。</p>
+</div></div>
 </section>
 
 <section class="pg-pg" id="pg-voice" hidden>
@@ -690,18 +701,6 @@ export function renderPage(cfg: any, status: any = {}, ttsList: any[] = [], abou
   <label class="pg-label" for="short_retry">短句多抽几遍（取最长的那份）</label>
   <input type="number" id="short_retry" min="0" max="4" step="1" value="${shortRetryNow}">
   <p class="pg-hint">默认 0（只合一遍）。短句（≤24 字）引擎每次给的时长会差近一倍，短的那版听着像尾字被吞；尾部加静音已经兜住截断，不必再抽。想更保险就调成 1~2。</p>
-</div></div>
-
-<div class="pg-item"><div class="pg-row">
-  <label class="pg-label" for="tail_silence_ms">末尾补静音（毫秒）</label>
-  <input type="number" id="tail_silence_ms" min="0" max="2000" step="50" value="${tailSilenceNow}">
-  <p class="pg-hint">默认 300。合成完在末尾补一段静到零的空白，收尾听上去是说完，不是被切断。填 0 不补。</p>
-</div></div>
-
-<div class="pg-item"><div class="pg-row">
-  <label class="pg-label" for="fragment_interval">分段之间补静音（秒，留空=引擎默认）</label>
-  <input type="number" id="fragment_interval" min="0" max="3" step="0.1" value="${fragNow}">
-  <p class="pg-hint">留空就不传给引擎，用它自己的默认（实测 0.3 秒，只算按标点切开的段与段之间）；填 0~3 就原样当 fragment_interval 发过去。句子里逗号的停顿是模型自己念的，不归这个管；末尾那段见上面的「末尾补静音」。</p>
 </div></div>
 
 <div class="pg-item"><div class="pg-row">
