@@ -126,10 +126,15 @@ function num(value: any, lo: number, hi: number, fallback: number, integer = fal
   return integer ? Math.round(clamped) : clamped;
 }
 
+export function coverSteps(value: unknown, fallback: number = COVER_DEFAULTS.steps): number {
+  return num(value, 10, 80, num(fallback, 10, 80, COVER_DEFAULTS.steps, true), true);
+}
+
 export function normBool(value: any, fallback: boolean): boolean {
   if (typeof value === "boolean") return value;
-  if (typeof value === "string") return ["1", "true", "yes", "on", "是"].includes(value.trim().toLowerCase());
-  if (typeof value === "number") return value !== 0;
+  const v = typeof value === "string" ? value.trim().toLowerCase() : value;
+  if ([1, "1", "true", "yes", "on", "是"].includes(v)) return true;
+  if ([0, "0", "false", "no", "off", "否"].includes(v)) return false;
   return fallback;
 }
 
@@ -168,12 +173,12 @@ export function normalizeCover(raw: any, base: CoverConfig = COVER_DEFAULTS): Co
     auto_align: normBool(r.auto_align, base.auto_align),
     f0_condition: normBool(r.f0_condition, base.f0_condition),
     cfg_rate: num(r.cfg_rate, 0, 1.5, base.cfg_rate),
-    steps: num(r.steps, 10, 80, base.steps, true),
+    steps: coverSteps(r.steps, base.steps),
     auto_f0_adjust: normBool(r.auto_f0_adjust, base.auto_f0_adjust),
     dereverb: num(r.dereverb, 0, 1, base.dereverb),
     keep_backing: normBool(r.keep_backing, base.keep_backing),
     preprocess: normBool(r.preprocess, base.preprocess),
-  fp16: normBool(r.fp16, base.fp16),
+    fp16: normBool(r.fp16, base.fp16),
     keep_out_files: num(r.keep_out_files, 5, 500, base.keep_out_files, true),
     keep_out_mb: num(r.keep_out_mb, 50, 5000, base.keep_out_mb, true),
     keep_cache_dirs: num(r.keep_cache_dirs, 2, 500, base.keep_cache_dirs, true),

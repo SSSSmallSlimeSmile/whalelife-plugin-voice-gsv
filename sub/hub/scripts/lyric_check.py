@@ -159,7 +159,10 @@ def main():
     try:
         ffmpeg = find_ffmpeg()
         # 第一步先看原曲解码是否正常
-        _ = decode_audio(args.audio, ffmpeg, 1.0)
+        try:
+            _ = decode_audio(args.audio, ffmpeg, 1.0)
+        except RuntimeError as exc:
+            raise RuntimeError("原曲解码失败：" + str(exc)) from exc
         if args.no_sep:
             target = args.audio
             ratio_db = None

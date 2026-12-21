@@ -11,6 +11,7 @@
 import argparse
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -65,6 +66,7 @@ ACC_KEYS = ('伴奏', 'instrumental', 'off vocal', 'offvocal', 'off-vocal', 'kar
 
 COVER_CACHE = os.environ.get('WHALELIFE_COVER_CACHE') or os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'data', 'cover', 'cache')
 CHORUS_SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'chorus.py')
+OPTIONAL_TIMEOUT = min(180, max(5, int(os.environ.get('WHALELIFE_COVER_WAIT_MS', '900000')) // 5000))
 
 
 def file_sig(path):
@@ -91,6 +93,7 @@ def run(cmd, cwd=None, timeout=None, env=None):
         out, err = p.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
         p.kill()
+        p.wait(timeout=5)
         raise RuntimeError('命令超时：%s' % (' '.join(cmd[:3])))
     return p.returncode, out.decode('utf-8', 'replace'), err.decode('utf-8', 'replace')
 
@@ -286,6 +289,14 @@ def estimate_lag_ms(orig_path, conv_path, max_ms=400):
 
 
 def split_backing(voc, work, model='UVR_MDXNET_KARA_2.onnx'):
+    try:
+        return _split_backing(voc, work, model)
+    except Exception as exc:
+        log('separate', '和声分离失败，按原样整轨换声：%s' % exc)
+        return None, None
+
+
+def _split_backing(voc, work, model):
     """把和声从人声里拆出来：返回 (主唱 wav, 和声 wav)。
 
     单独的 helper 进程去跑（scripts/karaoke.py）：audio_separator 会 import torch/onnxruntime，
@@ -301,7 +312,7 @@ def split_backing(voc, work, model='UVR_MDXNET_KARA_2.onnx'):
     env.update({'PYTHONIOENCODING': 'utf-8', 'PYTHONUTF8': '1'})
     t = time.time()
     code, so, se = run([SEEDVC_PY, '-u', script, '--input', voc, '--out-dir', out_dir, '--model', model],
-                       cwd=SEEDVC_ROOT, timeout=1800, env=env)
+                       cwd=SEEDVC_ROOT, timeout=OPTIONAL_TIMEOUT, env=env)
     if code == 2:
         log('separate', '没装 audio_separator，跳过和声保留：' + (so or se)[-200:])
         return None, None
@@ -314,17 +325,35 @@ def split_backing(voc, work, model='UVR_MDXNET_KARA_2.onnx'):
             lead = line[6:].strip()
         elif line.startswith('BACKING: '):
             backing = line[9:].strip()
-    if not (lead and os.path.isfile(lead)):
+    if not (lead and os.path.isfile(lead) and os.path.getsize(lead) > 44):
         log('separate', '和声分离没产出主唱轨，按原样整轨换声')
         return None, None
-    if not (backing and os.path.isfile(backing)):
+    if not (backing and os.path.isfile(backing) and os.path.getsize(backing) > 44):
         return lead, None
     bk_db = mean_volume_db(backing)
     if bk_db is not None and bk_db < -55.0:
-        log('separate', '和声分离完成（%.1f 秒），但没检出和声（%.1f dB），整轨换声' % (time.time() - t, bk_db))
+        log('separate', '和声分离完成（%.1f 秒），但没检出和声（%.1f dB），只用主唱轨' % (time.time() - t, bk_db))
         return lead, None
     log('separate', '和声分离完成（%.1f 秒）：主唱 %s，和声 %.1f dB' % (time.time() - t, os.path.basename(lead), bk_db if bk_db is not None else -99.0))
     return lead, backing
+
+
+def cache_meta(path, tracks):
+    # 旧版也最后写 meta.json。缺轨、占用或写入中都视作未命中。
+    try:
+        with open(path, encoding='utf-8') as f:
+            meta = json.load(f)
+        if not isinstance(meta, dict) or 'no_acc' not in meta:
+            return None
+        for track in tracks:
+            with open(track, 'rb') as f:
+                header = f.read(12)
+                size = os.fstat(f.fileno()).st_size
+                if size <= 44 or header[:4] != b'RIFF' or header[8:] != b'WAVE' or int.from_bytes(header[4:8], 'little') + 8 > size:
+                    return None
+        return meta
+    except (OSError, ValueError):
+        return None
 
 
 def main():
@@ -357,6 +386,7 @@ def main():
     ap.add_argument('--chorus', action='store_true', help='只唱高潮：自动找副歌片段（响度较满 + 旋律重复），自动算起点和时长')
     ap.add_argument('--chorus-seconds', type=float, default=30.0, help='高潮片段取多少秒（默认 30）')
     args = ap.parse_args()
+    args.steps = max(10, min(80, args.steps))
 
     t0 = time.time()
     inp = os.path.abspath(args.input)
@@ -366,17 +396,20 @@ def main():
         raise SystemExit('找不到输入音频：' + inp)
     if not os.path.isfile(ref):
         raise SystemExit('找不到参考音：' + ref)
-    os.makedirs(os.path.dirname(out), exist_ok=True)
     work = os.path.abspath(args.work_dir) if args.work_dir else os.path.splitext(out)[0] + '_work'
-    os.makedirs(work, exist_ok=True)
+    try:
+        os.makedirs(os.path.dirname(out), exist_ok=True)
+        os.makedirs(work, exist_ok=True)
+    except OSError as exc:
+        raise SystemExit('无法创建翻唱输出或工作目录，请检查 out_dir 和写入权限：%s' % exc)
 
     # 高潮片段：调 chorus.py 自动找副歌（响度较满 + 旋律重复），覆盖 --start/--duration
     if args.chorus:
-        cs = max(5.0, min(600.0, float(args.chorus_seconds or 30.0)))
+        cs = max(15.0, min(60.0, args.chorus_seconds)) if math.isfinite(args.chorus_seconds) else 30.0
         log('prep', '自动定位高潮片段（约 %.0f 秒）…' % cs)
         t_c = time.time()
         try:
-            c_code, c_out, c_err = run([sys.executable, CHORUS_SCRIPT, '--input', inp, '--seconds', str(cs)], timeout=300)
+            c_code, c_out, c_err = run([sys.executable, CHORUS_SCRIPT, '--input', inp, '--seconds', str(cs)], timeout=OPTIONAL_TIMEOUT)
         except Exception as e:
             c_code, c_out, c_err = 1, '', str(e)
         cm = re.search(r'^CHORUS_JSON:\s*(\{.*\})\s*$', c_out, re.M)
@@ -384,11 +417,15 @@ def main():
         if c_code == 0 and cm:
             try:
                 ci = json.loads(cm.group(1))
-            except Exception:
+                start, end, total = (float(ci[k]) for k in ('start', 'end', 'total'))
+                if not (0 <= start < end <= total < math.inf and end - start >= 0.01):
+                    raise ValueError('高潮时间范围无效')
+            except (ValueError, TypeError, KeyError, OverflowError) as exc:
+                c_err = str(exc)
                 ci = None
         if ci:
-            args.start = round(float(ci.get('start') or 0.0), 2)
-            args.duration = round(max(0.0, float(ci.get('end') or 0.0) - args.start), 2)
+            args.start = round(start, 2)
+            args.duration = round(min(cs, end - start), 2)
             mm = lambda x: '%d:%02d' % (int(x) // 60, int(x) % 60)
             log('prep', '高潮片段：%s–%s（从 %.1f 秒起，共 %.1f 秒；原曲 %.1f 秒，检测用时 %.1f 秒）'
                 % (mm(args.start), mm(args.start + args.duration), args.start, args.duration,
@@ -410,25 +447,23 @@ def main():
     c_vc = os.path.join(cdir, 'vc.wav')
     c_acc = os.path.join(cdir, 'acc.wav')
     c_voc = os.path.join(cdir, 'voc.wav')
-    cached = os.path.isfile(c_vc) and os.path.isfile(c_acc)
-    if args.remix_only and not cached:
-        raise SystemExit('没有可复用的干声缓存（同一首歌、音色、移调、步数、片段要先完整唱过一次）；先去掉 remix_only 跑一次')
+    meta_path = os.path.join(cdir, 'meta.json')
+    meta = cache_meta(meta_path, (c_vc, c_acc, c_voc))
+    if args.remix_only and meta is None:
+        raise SystemExit('没有完整可读的干声缓存。请核对歌曲、音色、步数、CFG、移调、片段和预处理等换声设置，或去掉 remix_only 先唱一次')
     voc = None
     vc_wav = None
     acc = None
     no_acc = False
     dur = 0.0
-    if cached:
+    if meta is not None:
         log('cache', '命中干声缓存：复用上次换好的干声和伴奏（跳过转码、分离、换声）')
         vc_wav = c_vc
         acc = c_acc
-        voc = c_voc if os.path.isfile(c_voc) else None
-        dur = duration_of(c_acc)
-        try:
-            no_acc = bool(json.load(open(os.path.join(cdir, 'meta.json'), encoding='utf-8')).get('no_acc'))
-        except Exception:
-            no_acc = False
+        voc = c_voc
+        no_acc = bool(meta['no_acc'])
     else:
+        cacheable = True
         if not args.no_free:
             names = free_ollama()
             log('vram', '已让 Ollama 卸下显存：' + (', '.join(names) if names else '（无模型常驻）'))
@@ -466,6 +501,8 @@ def main():
         backing = None
         if args.keep_backing or args.preprocess:
             lead, bk = split_backing(voc, work)
+            if not lead:
+                cacheable = False
             if lead:
                 voc = lead
                 if args.keep_backing:
@@ -478,11 +515,15 @@ def main():
             dr = 0.35
         if dr > 0:
             log('convert', '换声前去混响（强度 %.2f）…' % dr)
-            voc = dereverb(voc, os.path.join(work, 'voc_dereverb.wav'), dr)
+            target = os.path.join(work, 'voc_dereverb.wav')
+            voc = dereverb(voc, target, dr)
+            cacheable = cacheable and voc == target
 
         if args.preprocess:
             log('convert', '干声预处理：降噪（强度 0.35）…')
-            voc = denoise(voc, os.path.join(work, 'voc_denoise.wav'), 0.35)
+            target = os.path.join(work, 'voc_denoise.wav')
+            voc = denoise(voc, target, 0.35)
+            cacheable = cacheable and voc == target
 
         acc_db = mean_volume_db(acc)
         if acc_db is not None and acc_db < -50.0:
@@ -497,14 +538,18 @@ def main():
 
         if backing and os.path.isfile(backing):
             bed = os.path.join(work, 'bed.wav')
-            code, mo, me = run([FFMPEG, '-y', '-hide_banner', '-loglevel', 'error',
-                                '-i', acc, '-i', backing,
-                                '-filter_complex', '[0:a][1:a]amix=inputs=2:duration=longest:normalize=0[m]',
-                                '-map', '[m]', '-ar', '44100', '-ac', '2', '-c:a', 'pcm_s16le', bed], timeout=900)
-            if code == 0 and os.path.isfile(bed):
+            try:
+                code, mo, me = run([FFMPEG, '-y', '-hide_banner', '-loglevel', 'error',
+                                    '-i', acc, '-i', backing,
+                                    '-filter_complex', '[0:a][1:a]amix=inputs=2:duration=longest:normalize=0[m]',
+                                    '-map', '[m]', '-ar', '44100', '-ac', '2', '-c:a', 'pcm_s16le', bed], timeout=OPTIONAL_TIMEOUT)
+            except Exception as exc:
+                code, mo, me = 1, '', str(exc)
+            if code == 0 and os.path.isfile(bed) and os.path.getsize(bed) > 44:
                 acc = bed
                 log('separate', '和声已并回伴奏底（只换主唱，和声保留原样）')
             else:
+                cacheable = False
                 log('separate', '和声并回伴奏失败，按无和声继续：' + (me or mo)[-200:])
 
         # 3. Seed-VC 换音色
@@ -536,17 +581,20 @@ def main():
 
         # 写干声缓存（换好的干声 + 伴奏），下次同参数可直接重混
         try:
+            if not cacheable:
+                raise RuntimeError('预处理或和声步骤降级，跳过缓存')
             os.makedirs(cdir, exist_ok=True)
-            shutil.copyfile(vc_wav, c_vc + '.tmp')
-            os.replace(c_vc + '.tmp', c_vc)
-            shutil.copyfile(acc, c_acc + '.tmp')
-            os.replace(c_acc + '.tmp', c_acc)
-            if voc and os.path.isfile(voc):
-                shutil.copyfile(voc, c_voc + '.tmp')
-                os.replace(c_voc + '.tmp', c_voc)
-            json.dump({'no_acc': bool(no_acc), 'dur': dur, 'steps': args.steps, 'cfg': args.cfg_rate,
-                       'pitch': args.pitch, 'start': args.start, 'duration': args.duration},
-                      open(os.path.join(cdir, 'meta.json'), 'w', encoding='utf-8'), ensure_ascii=False)
+            try:
+                os.remove(meta_path)
+            except FileNotFoundError:
+                pass
+            for src, dst in ((vc_wav, c_vc), (acc, c_acc), (voc, c_voc)):
+                shutil.copyfile(src, dst + '.tmp')
+                os.replace(dst + '.tmp', dst)
+            with open(meta_path + '.tmp', 'w', encoding='utf-8') as f:
+                json.dump({'no_acc': bool(no_acc), 'dur': dur, 'steps': args.steps, 'cfg': args.cfg_rate,
+                           'pitch': args.pitch, 'start': args.start, 'duration': args.duration}, f)
+            os.replace(meta_path + '.tmp', meta_path)
             log('cache', '干声已缓存（改混音参数可直接重混）：%s' % ckey)
         except Exception as exc:
             log('cache', '干声缓存写失败（不影响成品）：%s' % exc)
@@ -599,14 +647,16 @@ def main():
     if args.normalize_lufs and float(args.normalize_lufs) < 0:
         tgt = float(args.normalize_lufs)
         norm_tmp = out + '.norm.wav'
-        code, no, ne = run([FFMPEG, '-y', '-hide_banner', '-loglevel', 'error', '-i', out,
-                            '-af', 'loudnorm=I=%.1f:TP=-1.5:LRA=11' % tgt,
-                            '-ar', '44100', '-ac', '2', '-c:a', 'pcm_s16le', norm_tmp], timeout=600)
-        if code == 0 and os.path.isfile(norm_tmp) and os.path.getsize(norm_tmp) > 1024:
+        try:
+            code, no, ne = run([FFMPEG, '-y', '-hide_banner', '-loglevel', 'error', '-i', out,
+                                '-af', 'loudnorm=I=%.1f:TP=-1.5:LRA=11' % tgt,
+                                '-ar', '44100', '-ac', '2', '-c:a', 'pcm_s16le', norm_tmp], timeout=OPTIONAL_TIMEOUT)
+            if code or not os.path.isfile(norm_tmp) or os.path.getsize(norm_tmp) <= 1024:
+                raise RuntimeError((ne or no)[-200:] or '没有有效的归一化成品')
             os.replace(norm_tmp, out)
-            log('mix', '响度归一：目标 %.1f LUFS，归一后 %.1f LUFS' % (tgt, loudness_lufs(out) or 0.0))
-        else:
-            log('mix', '响度归一失败（不影响成品）：' + (ne or no)[-200:])
+            log('mix', '响度归一：目标 %.1f LUFS' % tgt)
+        except Exception as exc:
+            log('mix', '响度归一失败（不影响成品）：%s' % exc)
             try:
                 os.remove(norm_tmp)
             except OSError:

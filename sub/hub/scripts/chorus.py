@@ -26,9 +26,9 @@ def detect(path, want=30.0):
     total = float(len(y)) / sr
     if total <= 1.0:
         return {'start': 0.0, 'end': round(total, 2), 'total': round(total, 2), 'score': 0.0, 'rep': 0.0, 'db': 0.0}
-    want = max(5.0, min(float(want), total))
+    want = max(15.0, min(float(want), 60.0))
     if total <= want * 1.15:
-        return {'start': 0.0, 'end': round(total, 2), 'total': round(total, 2), 'score': 0.0, 'rep': 0.0, 'db': 0.0}
+        return {'start': 0.0, 'end': round(min(want, total), 2), 'total': round(total, 2), 'score': 0.0, 'rep': 0.0, 'db': 0.0}
 
     hop = 512
     fps = sr / float(hop)

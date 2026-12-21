@@ -5,12 +5,13 @@
  * 曲库里没有歌、或者只有纯音乐/伴奏时，自动联网找带人声歌词的版本（B 站 → GD 音乐台）。
  */
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdir, readdir, readFile, rename, rmdir, stat, unlink, writeFile } from "node:fs/promises";
-import { basename, dirname, extname, join, resolve } from "node:path";
+import { lstat, mkdir, readdir, readFile, rename, rmdir, stat, unlink, writeFile } from "node:fs/promises";
+import { basename, dirname, extname, join, relative, resolve } from "node:path";
 import {
   BUSY_FILE, HERE, IS_WIN, OWN_DATA, WL_ROOT, ensureOwnData, gsvEndpoint, normalizeDeviceValue, readOwn,
-  readParentConfig,
+  readParentConfig, coverSteps, normBool,
 } from "./config.ts";
 import type { CoverConfig, OwnConfig } from "./config.ts";
 
@@ -126,16 +127,15 @@ export function parseDuration(v: any): number {
 }
 
 function clampInt(v: any, lo: number, hi: number, fallback: number): number {
-  const n = Number(v);
+  const n = typeof v === "number" || (typeof v === "string" && v.trim()) ? Number(v) : NaN;
   if (!Number.isFinite(n)) return fallback;
   return Math.max(lo, Math.min(hi, Math.trunc(n)));
 }
 
 /** 片段试听：start_seconds 起点（秒，默认 0 = 从头）；preview_seconds 只取多少秒（0/省略 = 整首，上限 600）。 */
 function clipParams(args: any): { start: number; preview: number } {
-  const pos = (v: any) => { const x = Number(v); return Number.isFinite(x) && x > 0 ? Math.floor(x) : 0; };
-  const start = Math.min(36000, pos(args?.start_seconds));
-  const preview = Math.min(600, pos(args?.preview_seconds ?? args?.preview_sec));
+  const start = clampInt(args?.start_seconds, 0, 36000, 0);
+  const preview = clampInt(args?.preview_seconds ?? args?.preview_sec, 0, 600, 0);
   return { start, preview };
 }
 
@@ -143,14 +143,14 @@ function clipParams(args: any): { start: number; preview: number } {
 function chorusParams(args: any): { chorus: boolean; seconds: number } {
   const raw = args?.chorus;
   const chorus = raw === true || raw === "true" || raw === 1;
-  const n = Number(args?.chorus_seconds ?? args?.chorus_sec);
-  const seconds = Number.isFinite(n) && n > 0 ? Math.max(15, Math.min(60, Math.trunc(n))) : 30;
+  const seconds = clampInt(args?.chorus_seconds ?? args?.chorus_sec, 15, 60, 30);
   return { chorus, seconds };
 }
 
 // ── 设置解析 ────────────────────────────────────────────
 
 export type ResolvedCover = {
+  signal?: AbortSignal;
   python: string;
   ytdlpPython: string;
   asrPython: string;
@@ -249,7 +249,7 @@ export function resolveCover(own: OwnConfig, parentCfg: any): ResolvedCover {
   const ytdlpPython = resolveYtdlpPython(c, asrPython, python);
   const refsDir = c.refs_dir || join(seedVcRoot, "refs");
   const songsRaw = c.song_dirs || process.env.WHALELIFE_SONG_DIRS || join(WL_ROOT, "plugins", "voice", "data", "songs");
-  const songDirs = songsRaw.split(";").map((x) => x.trim()).filter(Boolean);
+  const songDirs = songsRaw.split(/[;；\r\n]+/).map((x) => x.trim()).filter(Boolean);
   const endpoint = gsvEndpoint(parentCfg);
   return {
     python,
@@ -268,7 +268,7 @@ export function resolveCover(own: OwnConfig, parentCfg: any): ResolvedCover {
     autoAlign: c.auto_align,
     f0Condition: c.f0_condition,
     cfgRate: c.cfg_rate,
-    steps: c.steps,
+    steps: coverSteps(c.steps),
     autoF0Adjust: c.auto_f0_adjust,
     dereverb: c.dereverb,
     keepBacking: c.keep_backing === true,
@@ -358,6 +358,7 @@ export function childEnv(s: ResolvedCover, _parentCfg: any, extra: Record<string
     WHALELIFE_GSV_URL: s.gsvUrl,
     WHALELIFE_GSV_BUSY_FILE: BUSY_FILE,
     WHALELIFE_COVER_CACHE: join(OWN_DATA, "cover", "cache"),
+    WHALELIFE_COVER_WAIT_MS: String(s.waitMs),
     WHALELIFE_WHISPER_ROOT: s.whisperRoot,
     ...(s.asrSite ? { WHALELIFE_ASR_SITE: s.asrSite } : {}),
     ...extra,
@@ -385,7 +386,9 @@ function killTree(child: ChildProcess): void {
   try {
     if (IS_WIN && child.pid) {
       const killer = spawn("taskkill", ["/PID", String(child.pid), "/T", "/F"], { windowsHide: true, stdio: "ignore" });
-      killer.on("error", () => undefined);
+      const fallback = () => { try { child.kill("SIGKILL"); } catch { /* 已退出 */ } };
+      killer.on("error", fallback);
+      killer.on("exit", (code) => { if (code) fallback(); });
       return;
     }
     child.kill("SIGKILL");
@@ -405,6 +408,7 @@ export function runProcess(
   opts: { cwd?: string; env?: NodeJS.ProcessEnv; timeoutMs?: number; signal?: AbortSignal; onLine?: (line: string) => void } = {},
 ): Promise<RunResult> {
   return new Promise((resolveDone) => {
+    if (opts.signal?.aborted) return resolveDone({ code: null, output: "已取消", timedOut: false });
     let child: ChildProcess;
     try {
       child = spawn(cmd, args, {
@@ -471,13 +475,19 @@ export function runProcess(
 
 export type SongRow = { path: string; name: string; stem: string; dir: string; size: number };
 
-let songsCache: { at: number; rows: SongRow[] } | null = null;
+let songsCache: { key: string; at: number; rows: SongRow[] } | null = null;
 
 export async function scanSongs(s: ResolvedCover, force = false): Promise<SongRow[]> {
-  if (!force && songsCache && Date.now() - songsCache.at < 60_000) return songsCache.rows;
+  const dirs = [...s.songDirs, s.downloadDir].filter(Boolean);
+  const key = JSON.stringify(dirs);
+  if (!force && songsCache?.key === key && Date.now() - songsCache.at < 60_000) return songsCache.rows;
   const rows: SongRow[] = [];
   const seen = new Set<string>();
   const walk = async (dir: string, root: string) => {
+    if (s.signal?.aborted) return;
+    const dirKey = resolve(dir).toLowerCase();
+    if (seen.has(dirKey)) return;
+    seen.add(dirKey);
     let entries: any[];
     try {
       entries = await readdir(dir, { withFileTypes: true });
@@ -485,12 +495,14 @@ export async function scanSongs(s: ResolvedCover, force = false): Promise<SongRo
       return;
     }
     for (const ent of entries) {
+      if (s.signal?.aborted) return;
       const full = join(dir, String(ent.name));
-      if (ent.isDirectory()) {
+      if (ent.isDirectory() && !ent.name.startsWith("_bili_tmp")) {
         await walk(full, root);
       } else if (ent.isFile() && AUDIO_EXTS.has(extname(full).toLowerCase())) {
         try {
           const info = await stat(full);
+          if (!info.size) continue;
           const key = resolve(full).toLowerCase();
           if (seen.has(key)) continue;
           seen.add(key);
@@ -507,9 +519,9 @@ export async function scanSongs(s: ResolvedCover, force = false): Promise<SongRo
       }
     }
   };
-  for (const d of s.songDirs) await walk(d, d);
+  for (const d of dirs) await walk(d, d);
   rows.sort((a, b) => a.stem.localeCompare(b.stem, "zh-CN"));
-  songsCache = { at: Date.now(), rows };
+  if (!s.signal?.aborted) songsCache = { key, at: Date.now(), rows };
   return rows;
 }
 
@@ -546,7 +558,7 @@ export function findSong(query: string, rows: SongRow[]): { song: SongRow | null
   if (!q) return { song: null, cands: rows };
   const ql = q.toLowerCase();
   const exact = rows.filter((r) => r.name.toLowerCase() === ql || r.stem.toLowerCase() === ql || r.path.toLowerCase() === ql);
-  if (exact.length) return { song: exact[0], cands: exact };
+  if (exact.length) return { song: pickBestVersion(exact), cands: exact };
   const part = rows.filter((r) => r.stem.toLowerCase().includes(ql) || r.name.toLowerCase().includes(ql));
   if (part.length === 1) return { song: part[0], cands: part };
   if (part.length) return { song: null, cands: part.slice(0, 15) };
@@ -622,9 +634,10 @@ export async function checkHasLyrics(
   let key: string;
   try {
     const info = await stat(path);
+    if (!info.isFile() || !info.size) return false;
     key = `${resolve(path)}|${Math.trunc(info.mtimeMs)}`;
   } catch {
-    return null;
+    return false;
   }
   await loadLyricCache();
   if (lyricCache.has(key)) return lyricCache.get(key) ?? null;
@@ -635,6 +648,7 @@ export async function checkHasLyrics(
     const run = await runProcess(s.asrPython, ["-u", s.lyricScript, path, "--max-sec", "45"], {
       env: childEnv(s, parentCfg),
       timeoutMs: 240_000,
+      signal: s.signal,
     });
     let why = "";
     const lines = run.output.split(/\r?\n/).map((x) => x.trim()).reverse();
@@ -644,7 +658,13 @@ export async function checkHasLyrics(
         const j = JSON.parse(line);
         if (j.has_lyrics !== null && j.has_lyrics !== undefined) res = Boolean(j.has_lyrics);
         if (j.reason) why = String(j.reason);
-        if (j.error) why = String(j.error);
+        if (j.error) {
+          why = String(j.error);
+          if (why.includes("原曲解码失败")) {
+            log?.("[check] " + why);
+            return false; // 临时读取失败不能永久记为无人声。
+          }
+        }
       } catch {
         /* 不是 JSON 行 */
       }
@@ -652,8 +672,10 @@ export async function checkHasLyrics(
     }
     log?.(`[check] 《${basename(path)}》人声歌词检测：${res === null ? "没跑成（按有人声继续）" : res ? "有人声" : "没检出歌词"}${why ? `（${why}）` : ""}，用时 ${((Date.now() - t0) / 1000).toFixed(0)} 秒`);
   }
-  lyricCache.set(key, res);
-  if (res !== null) void saveLyricCache();
+  if (res !== null && !s.signal?.aborted) {
+    lyricCache.set(key, res);
+    void saveLyricCache();
+  }
   return res;
 }
 
@@ -662,10 +684,15 @@ export async function checkHasLyrics(
 let biliCookie = "";
 let biliCookieAt = 0;
 
-async function biliHeaders(): Promise<Record<string, string>> {
+function deadline(ms: number, signal?: AbortSignal): AbortSignal {
+  const timeout = AbortSignal.timeout(ms);
+  return signal ? AbortSignal.any([signal, timeout]) : timeout;
+}
+
+async function biliHeaders(signal?: AbortSignal): Promise<Record<string, string>> {
   if (!biliCookie || Date.now() - biliCookieAt > 30 * 60_000) {
     try {
-      const r = await fetch("https://www.bilibili.com/", { headers: { "User-Agent": UA }, signal: AbortSignal.timeout(15_000) });
+      const r = await fetch("https://www.bilibili.com/", { headers: { "User-Agent": UA }, signal: deadline(15_000, signal) });
       const getSetCookie = (r.headers as any).getSetCookie;
       const cs: string[] = typeof getSetCookie === "function" ? getSetCookie.call(r.headers) : [];
       biliCookie = cs.map((c) => c.split(";")[0]).join("; ");
@@ -682,11 +709,11 @@ async function biliHeaders(): Promise<Record<string, string>> {
   };
 }
 
-export async function biliSearch(query: string): Promise<any[]> {
+export async function biliSearch(query: string, signal?: AbortSignal): Promise<any[]> {
   const url = `${BILI_SEARCH}?search_type=video&keyword=${encodeURIComponent(query)}`;
   let data: any;
   try {
-    const r = await fetch(url, { headers: await biliHeaders(), signal: AbortSignal.timeout(20_000) });
+    const r = await fetch(url, { headers: await biliHeaders(signal), signal: deadline(20_000, signal) });
     data = await r.json();
   } catch {
     return [];
@@ -708,17 +735,18 @@ export async function biliSearch(query: string): Promise<any[]> {
 }
 
 async function biliDownload(s: ResolvedCover, parentCfg: any, bvid: string, dest: string): Promise<boolean> {
-  const tmpdir = join(dirname(dest), "_bili_tmp");
+  if (s.signal?.aborted) return false;
+  const tmpdir = join(dirname(dest), "_bili_tmp_" + randomBytes(8).toString("hex"));
   await mkdir(tmpdir, { recursive: true });
   const tpl = join(tmpdir, "audio.%(ext)s");
   const url = `https://www.bilibili.com/video/${bvid}`;
   const run = await runProcess(
     s.ytdlpPython,
     ["-m", "yt_dlp", "-f", "bestaudio/best", "--no-playlist", "--no-warnings", "-o", tpl, url],
-    { env: childEnv(s, parentCfg), timeoutMs: 300_000 },
+    { env: childEnv(s, parentCfg), timeoutMs: 300_000, signal: s.signal },
   );
   let ok = false;
-  if (run.code === 0) {
+  if (run.code === 0 && !run.timedOut && !s.signal?.aborted) {
     try {
       const names = await readdir(tmpdir);
       const srcs = names.filter((n) => [".m4a", ".webm", ".mp3", ".aac", ".ogg", ".flac", ".wav"].includes(extname(n).toLowerCase()));
@@ -734,22 +762,21 @@ async function biliDownload(s: ResolvedCover, parentCfg: any, bvid: string, dest
         ranked.sort((a, b) => b.size - a.size);
         const src = ranked[0]?.p;
         if (src) {
-          if (extname(src).toLowerCase() === ".mp3") {
-            await rename(src, dest);
-            ok = true;
-          } else {
+          const mp3 = extname(src).toLowerCase() === ".mp3";
+          const ready = mp3 ? src : join(tmpdir, "converted.mp3");
+          if (!mp3) {
             const ff = await runProcess(
               s.ffmpeg,
               ["-y", "-hide_banner", "-loglevel", "error", "-i", src, "-vn", "-ac", "2", "-ar", "44100",
-                "-codec:a", "libmp3lame", "-b:a", "192k", dest],
-              { timeoutMs: 240_000 },
+                "-codec:a", "libmp3lame", "-b:a", "192k", ready],
+              { timeoutMs: 240_000, signal: s.signal },
             );
-            if (ff.code === 0 && existsSync(dest) && (await stat(dest)).size > 50 * 1024) ok = true;
-            if (!ok) {
-              const alt = dest.replace(/\.[^./\\]+$/, extname(src));
-              await rename(src, alt);
-              ok = existsSync(alt) && (await stat(alt)).size > 50 * 1024;
-            }
+            if (ff.code !== 0 || ff.timedOut) throw new Error("转码失败");
+          }
+          if (!s.signal?.aborted && (await stat(ready)).size > 50 * 1024) {
+            await rename(ready, dest);
+            songsCache = null;
+            ok = true;
           }
         }
       }
@@ -771,7 +798,8 @@ async function biliDownload(s: ResolvedCover, parentCfg: any, bvid: string, dest
 }
 
 function destPath(s: ResolvedCover, query: string): string {
-  return join(s.downloadDir, safeName(query) + ".mp3");
+  const base = join(s.downloadDir, safeName(query));
+  return existsSync(base + ".mp3") ? base + "_" + randomBytes(4).toString("hex") + ".mp3" : base + ".mp3";
 }
 
 async function findExistingDownload(s: ResolvedCover, query: string): Promise<string | null> {
@@ -787,28 +815,30 @@ async function findExistingDownload(s: ResolvedCover, query: string): Promise<st
   return null;
 }
 
-async function downloadUrl(url: string, dest: string, timeoutMs = 120_000): Promise<void> {
+async function downloadUrl(url: string, dest: string, signal?: AbortSignal): Promise<void> {
   await mkdir(dirname(dest), { recursive: true });
   const tmp = `${dest}.part`;
   try {
     const r = await fetch(url, {
       headers: { "User-Agent": UA, "Referer": "https://music.gdstudio.xyz/" },
-      signal: AbortSignal.timeout(timeoutMs),
+      signal: deadline(120_000, signal),
     });
     if (!r.ok) throw new Error(`HTTP ${r.status}`);
     const buf = Buffer.from(await r.arrayBuffer());
     if (buf.length < 50 * 1024) throw new Error(`文件过小（${buf.length} 字节）`);
     await writeFile(tmp, buf);
+    signal?.throwIfAborted();
     await rename(tmp, dest);
+    songsCache = null;
   } finally {
     await unlink(tmp).catch(() => undefined);
   }
 }
 
-async function gdJson(url: string): Promise<any> {
+async function gdJson(url: string, signal?: AbortSignal): Promise<any> {
   const r = await fetch(url, {
     headers: { "User-Agent": UA, "Referer": "https://music.gdstudio.xyz/", "Accept": "application/json,text/plain,*/*" },
-    signal: AbortSignal.timeout(15_000),
+    signal: deadline(15_000, signal),
   });
   if (!r.ok) {
     const err: any = new Error(`GD HTTP ${r.status}`);
@@ -818,23 +848,18 @@ async function gdJson(url: string): Promise<any> {
   return r.json();
 }
 
-const gdDeadSources = new Set<string>();
-
-async function gdSearch(query: string): Promise<any[]> {
+async function gdSearch(query: string, signal?: AbortSignal): Promise<any[]> {
   const q = encodeURIComponent(query);
   const rows: any[] = [];
   for (const source of GD_SOURCES) {
-    if (gdDeadSources.has(source)) continue;
+    if (signal?.aborted) break;
     let data: any = null;
     for (let attempt = 0; attempt < 2; attempt += 1) {
       try {
-        data = await gdJson(`${GD_API}?types=search&source=${source}&name=${q}&count=6&pages=1`);
+        data = await gdJson(`${GD_API}?types=search&source=${source}&name=${q}&count=6&pages=1`, signal);
         break;
       } catch (error: any) {
-        if (error?.status === 400) {
-          gdDeadSources.add(source);
-          break;
-        }
+        if (signal?.aborted || error?.status === 400) break;
         if (error?.status === 429) {
           await new Promise((r) => setTimeout(r, 3000));
           continue;
@@ -867,7 +892,7 @@ async function gdSearch(query: string): Promise<any[]> {
 }
 
 async function gdDownload(s: ResolvedCover, parentCfg: any, query: string): Promise<any | null> {
-  const rows = await gdSearch(query);
+  const rows = await gdSearch(query, s.signal);
   if (!rows.length) return null;
   rows.sort((a, b) => scoreSong(b.name, b.artist, query) - scoreSong(a.name, a.artist, query));
   const dest = destPath(s, query);
@@ -878,16 +903,17 @@ async function gdDownload(s: ResolvedCover, parentCfg: any, query: string): Prom
     tried += 1;
     if (tried > 3) break;
     for (const br of [320, 128]) {
+      if (s.signal?.aborted) return null;
       let j: any;
       try {
-        j = await gdJson(`${GD_API}?types=url&source=${encodeURIComponent(cand.source)}&id=${encodeURIComponent(cand.id)}&br=${br}`);
+        j = await gdJson(`${GD_API}?types=url&source=${encodeURIComponent(cand.source)}&id=${encodeURIComponent(cand.id)}&br=${br}`, s.signal);
       } catch {
         continue;
       }
       const u = String(j?.url ?? "").trim();
       if (!u) continue;
       try {
-        await downloadUrl(u, dest);
+        await downloadUrl(u, dest, s.signal);
       } catch {
         continue;
       }
@@ -905,7 +931,7 @@ async function gdDownload(s: ResolvedCover, parentCfg: any, query: string): Prom
 }
 
 /** B 站优先，GD 音乐台兜底；返回第一个确认有人声歌词的版本。 */
-export async function onlineFetch(s: ResolvedCover, parentCfg: any, query: string, source = "auto"): Promise<any> {
+export async function onlineFetch(s: ResolvedCover, parentCfg: any, query: string, source = ""): Promise<any> {
   const q = String(query ?? "").trim().replace(/^[《"'“]+|[》"'”]+$/g, "");
   if (!q) return { ok: false, reason: "没给歌名" };
   const src = String(source || s.downloadSource || "auto").toLowerCase();
@@ -917,11 +943,10 @@ export async function onlineFetch(s: ResolvedCover, parentCfg: any, query: strin
         size: (await stat(existing)).size, cached: true,
       };
     }
-    await unlink(existing).catch(() => undefined);
   }
   if (["auto", "bili", "bilibili", "b站"].includes(src)) {
     try {
-      let rows = await biliSearch(q);
+      let rows = await biliSearch(q, s.signal);
       rows = rows.filter((r) => r.duration >= 20 && r.duration <= 900 && !isInstrumental(r.title, r.author));
       rows.sort((a, b) => scoreSong(b.title, b.author, q, b.play) - scoreSong(a.title, a.author, q, a.play));
       const dest = destPath(s, q);
@@ -953,7 +978,7 @@ export async function onlineFetch(s: ResolvedCover, parentCfg: any, query: strin
       /* ignore */
     }
   }
-  return { ok: false, reason: "哔哩哔哩和 GD 音乐台都没有找到带人声歌词的可下载版本" };
+  return { ok: false, reason: "来源 " + src + " 搜索或下载失败，或没有可唱版本" };
 }
 
 /** 只搜不下载：按来源列出网上的候选（曲库检索用）。 */
@@ -1006,10 +1031,10 @@ export async function downloadCandidate(s: ResolvedCover, parentCfg: any, cand: 
   if (cand?.kind === "gd" && cand.id && cand.source) {
     for (const br of [320, 128]) {
       try {
-        const j = await gdJson(`${GD_API}?types=url&source=${encodeURIComponent(String(cand.source))}&id=${encodeURIComponent(String(cand.id))}&br=${br}`);
+        const j = await gdJson(`${GD_API}?types=url&source=${encodeURIComponent(String(cand.source))}&id=${encodeURIComponent(String(cand.id))}&br=${br}`, s.signal);
         const u = String(j?.url ?? "").trim();
         if (!u) continue;
-        await downloadUrl(u, dest);
+        await downloadUrl(u, dest, s.signal);
         if ((await checkHasLyrics(s, parentCfg, dest)) === false) {
           await unlink(dest).catch(() => undefined);
           return { ok: false, reason: "下载到的版本没有人声歌词（纯音乐/伴奏）" };
@@ -1044,6 +1069,8 @@ function labelVoice(name: string): string {
 // ── 翻唱服务 ────────────────────────────────────────────
 
 export type CoverHooks = {
+  onOutput?: (path: string) => void;
+  onDownloadEnd?: () => void;
   log?: (message: string, extra?: unknown) => void;
 };
 
@@ -1053,10 +1080,7 @@ export class CoverService {
   ctx: Ctx;
   hooks: CoverHooks;
   busy = "";
-  child: ChildProcess | null = null;
-  private jobSignal: AbortSignal | null = null;
-  /** 本次任务被 killCurrent()（页面「中止当前任务」/ 插件卸载）中止过；下一次任务开始时清零。 */
-  cancelRequested = false;
+  private controller = new AbortController();
 
   constructor(ctx: Ctx, hooks: CoverHooks = {}) {
     this.ctx = ctx;
@@ -1118,16 +1142,20 @@ export class CoverService {
   async libraryFetch(cand: any, query: string): Promise<string> {
     if (this.busy) return "正在处理上一首，等它结束再来（一次只能处理一首）。";
     this.busy = "download";
+    this.controller = new AbortController();
     try {
       const { s, parent } = await this.context();
+      s.signal = this.controller.signal;
       await ensureCoverDirs(s);
       const res = await downloadCandidate(s, parent, cand, query);
+      if (s.signal.aborted) return "下载已取消。";
       if (!res.ok) return `没下成：${res.reason}`;
       const mb = ((Number(res.size) || 0) / 1048576).toFixed(1);
       const who = res.artist ? `（${res.artist}）` : "";
       return `已从 ${res.source} 下载《${res.title || query}》${who}，保存到 ${res.path}（${mb} MB）。现在可以在「翻唱」页填这首歌直接唱。`;
     } finally {
       this.busy = "";
+      this.hooks.onDownloadEnd?.();
     }
   }
 
@@ -1213,17 +1241,19 @@ export class CoverService {
   }
 
   async download(args: any): Promise<string> {
-    const { s, parent } = await this.context();
     const q = String(args?.song ?? "").trim();
     if (!q) return "要下载哪首歌？请把歌名说清楚。";
     if (this.busy) return `正在${this.busy === "cover" ? "翻唱" : "下载"}上一首，等它结束再来（一次只能处理一首）。`;
     this.busy = "download";
+    this.controller = new AbortController();
     try {
+      const { s, parent } = await this.context();
+      s.signal = this.controller.signal;
       await ensureCoverDirs(s);
       const res = await onlineFetch(s, parent, q, String(args?.source || ""));
+      if (s.signal.aborted) return "下载已取消。";
       if (!res.ok) {
-        return `网上没找到《${q}》带歌词可唱的版本：${res.reason}。纯音乐/伴奏/无人声的版本会被过滤掉；`
-          + "可以换个歌名或加上歌手名再试，或直接告诉用户只找到纯音乐/伴奏、唱不了，请用户换一首带歌词的歌。";
+        return `《${q}》没下成：${res.reason}。可以稍后再试，或加上歌手名。`;
       }
       const title = res.title || q;
       const who = res.artist || "";
@@ -1233,6 +1263,7 @@ export class CoverService {
         + `现在可以调 cover_song，song 参数填「${q}」来翻唱。`;
     } finally {
       this.busy = "";
+      this.hooks.onDownloadEnd?.();
     }
   }
 
@@ -1241,6 +1272,7 @@ export class CoverService {
     const rows = await scanSongs(s);
     const { song, cands } = findSong(songQ, rows);
     const okLocal = async (c: SongRow): Promise<boolean> => {
+      s.signal?.throwIfAborted();
       if (isInstrumental(c.stem)) return false;
       return (await checkHasLyrics(s, parent, c.path, (m) => this.log(m))) !== false;
     };
@@ -1255,38 +1287,31 @@ export class CoverService {
           return { song: c, err: "", note: "《" + song.stem + "》没有可唱的人声，改用了曲库里的另一个版本《" + c.stem + "》（" + c.path + "）。" };
         }
       }
-      if (s.autoDownload) {
-        const online = await onlineFetch(s, parent, songQ);
-        if (online.ok) return { song: asSong(online, songQ), err: "" };
-      }
-      return {
-        song: null,
-        err: `《${song.stem}》是纯音乐/伴奏（没有歌词人声），唱不了；上网也没找到带人声的版本。`
-          + "回复用户时说明这首是纯音乐/伴奏唱不了，请用户换一首有歌词的歌。",
-      };
     }
     const good: SongRow[] = [];
-    for (const c of cands) if (await okLocal(c)) good.push(c);
+    if (!song) for (const c of cands) if (await okLocal(c)) good.push(c);
     if (good.length === 1) return { song: good[0], err: "" };
     if (good.length > 1) {
       const picked = pickBestVersion(good);
       return { song: picked, err: "", note: dupNote(songQ, picked, good) };
     }
+    s.signal?.throwIfAborted();
+    let reason = "未开启自动下载";
     if (s.autoDownload) {
       const online = await onlineFetch(s, parent, songQ);
       if (online.ok) return { song: asSong(online, songQ), err: "" };
+      reason = online.reason;
     }
     if (cands.length) {
       const names = cands.slice(0, 6).map((c) => `《${c.stem}》`).join("、");
       return {
         song: null,
-        err: `「${songQ}」在曲库里只找到纯音乐/伴奏（${names}），上网也没找到带人声歌词的版本。`
-          + "回复用户时说明只找到纯音乐/伴奏唱不了，请用户换一首带歌词的歌。",
+        err: `「${songQ}」的本地版本（${names}）无人声歌词或无法读取。${reason}。`,
       };
     }
     return {
       song: null,
-      err: `曲库里没有「${songQ}」这首歌，上网也没找到带人声歌词的可下载版本。`
+      err: `曲库里没有「${songQ}」这首歌。${reason}。`
         + "可以调 cover_list_songs 看看有哪些，或请用户换个歌名。",
     };
   }
@@ -1303,8 +1328,11 @@ export class CoverService {
     const run = await runProcess(s.ffmpeg, [
       "-y", "-hide_banner", "-loglevel", "error", "-i", final, "-vn", "-ac", "2",
       "-ar", "44100", "-codec:a", "libmp3lame", "-b:a", "96k", mp3,
-    ], { timeoutMs: 300_000, env: childEnv(s, parent) });
-    if (run.code === 0 && existsSync(mp3) && (await stat(mp3)).size > 1024) return mp3;
+    ], { timeoutMs: 300_000, env: childEnv(s, parent), signal: s.signal });
+    if (run.code === 0 && !run.timedOut) {
+      const info = await lstat(mp3).catch(() => null);
+      if (info?.isFile() && info.size > 1024) return mp3;
+    }
     return final;
   }
 
@@ -1312,13 +1340,21 @@ export class CoverService {
     const songQ = String(args?.song ?? "").trim();
     if (!songQ) return "要唱哪首歌？请告诉歌名（可以先调 cover_list_songs 看看曲库里有什么）。";
     if (this.busy) return "正在唱上一首，等它唱完再来（一次只能翻唱一首）。";
-    this.cancelRequested = false;
     this.busy = "cover";
+    this.controller = new AbortController();
+    const active = signal ? AbortSignal.any([signal, this.controller.signal]) : this.controller.signal;
+    const cancelled = `翻唱《${songQ}》已取消，没有成品。`;
     try {
       const { s, parent } = await this.context();
+      s.signal = active;
+      const steps = coverSteps(args?.steps, s.steps);
+      args.steps = steps; // 队列与工具均传入任务私有副本，历史保留本次实际步数。
+      if (active.aborted) return cancelled;
       if (!existsSync(s.coverScript)) return `找不到翻唱脚本：${s.coverScript}`;
       await ensureCoverDirs(s);
+      if (active.aborted) return cancelled;
       const { song, err, note } = await this.resolveCoverSong(s, parent, songQ);
+      if (active.aborted) return cancelled;
       if (!song) return err;
       const names = await refNames(s);
       const voice = findCoverVoice(s, names, parent, args?.voice);
@@ -1327,13 +1363,13 @@ export class CoverService {
         return `没有叫「${args?.voice}」的音色。可用：${avail.join("、")}`;
       }
       const pitch = clampInt(args?.pitch, -12, 12, 0);
-      const steps = clampInt(args?.steps, 10, 80, s.steps || 50);
       const { start: clipStart, preview: clipSec } = clipParams(args);
       const { chorus, seconds: chorusSec } = chorusParams(args);
-      const remixOnly = Boolean(args?.remix_only);
+      const remixOnly = normBool(args?.remix_only, false);
       const voiceStem = voice.label.replace(/[\\/:*?"<>|]+/g, "_");
       const safeSong = song.stem.replace(/[^\w\u4e00-\u9fff.-]+/g, "_").slice(0, 60);
-      const outPath = join(s.outDir, `${safeSong}_${voiceStem}${chorus ? "_高潮" : clipSec ? "_片段" : ""}${remixOnly ? "_重混" : ""}.wav`);
+      const suffix = randomBytes(8).toString("hex");
+      const outPath = join(s.outDir, `${safeSong}_${voiceStem}${chorus ? "_高潮" : clipSec ? "_片段" : ""}${remixOnly ? "_重混" : ""}_hub-${suffix}.wav`);
       this.log(`[voice-hub] 开始翻唱 ${song.path} -> ${outPath} (${voice.label})`);
       const started = Date.now();
       const run = await runProcess(s.python, [
@@ -1358,26 +1394,30 @@ export class CoverService {
       ], {
         env: childEnv(s, parent),
         timeoutMs: s.waitMs,
-        signal,
+        signal: active,
         onLine: (line) => this.log(`[cover] ${line}`),
       });
       const elapsed = (Date.now() - started) / 1000;
-      if (this.cancelRequested) return `翻唱《${song.stem}》已取消，没有成品。`;
+      if (active.aborted) return cancelled;
       if (run.timedOut) return `翻唱《${song.stem}》超时（超过 ${Math.floor(s.waitMs / 1000)} 秒），已中止。`;
       if (run.code !== 0) {
         const tail = run.output.trim().split(/\r?\n/).slice(-4).join("\n");
         return `翻唱《${song.stem}》失败（退出码 ${run.code}）：${tail.slice(-400)}`;
       }
       const m = /^OUTPUT:\s*(.+\.wav)\s*$/m.exec(run.output);
-      const final = m ? m[1].trim() : outPath;
-      if (!existsSync(final) || (await stat(final)).size < 1024) return `翻唱跑完了但没有产出有效音频：${final}`;
+      const final = resolve(outPath);
+      if (m && relative(final, m[1].trim())) return "翻唱脚本报告的成品路径与指定路径不一致。";
+      const info = await lstat(final).catch(() => null);
+      if (!info?.isFile() || info.size < 1024) return `翻唱跑完了但没有产出有效音频：${final}`;
       const sendPath = await this.compressForSend(s, parent, final);
-      const sizeMb = (await stat(final)).size / 1048576;
+      if (active.aborted) return cancelled;
+      const sizeMb = info.size / 1048576;
       const noAcc = run.output.includes("NO_ACCOMPANIMENT");
       this.log(`[voice-hub] 翻唱完成 ${final} (${sizeMb.toFixed(1)}MB, ${elapsed.toFixed(0)}s)`);
       const chM = chorus ? /^CHORUS:\s*([\d.]+)\s+([\d.]+)\s*$/m.exec(run.output) : null;
       const mmss = (x: number) => `${Math.floor(x / 60)}:${String(Math.floor(x % 60)).padStart(2, "0")}`;
       const chInfo = chM ? `（高潮片段：从 ${mmss(Number(chM[1]))} 起，共 ${Math.round(Number(chM[2]) - Number(chM[1]))} 秒）` : "";
+      this.hooks.onOutput?.(sendPath);
       return `翻唱《${song.stem}》${chorus ? "高潮片段" : clipSec ? "试听片段" : ""}已完成（成品 ${sizeMb.toFixed(1)} MB，用时 ${elapsed.toFixed(0)} 秒）${chorus ? chInfo : clipSec ? `（片段：${clipStart} 秒起，取 ${clipSec} 秒）` : ""}。`
         + (chorus ? "只唱了自动找的高潮片段；用户想要整首时去掉 chorus 再唱即可。\n" : clipSec ? "这是试听片段，用户满意后可以去掉 preview_seconds 再唱整首。\n" : "")
         + (note ? "（" + note + "）\n" : "")
@@ -1385,18 +1425,15 @@ export class CoverService {
         + `[[voice:${sendPath}]]\n`
         + (noAcc ? "（注意：这首歌是清唱素材，本身没有伴奏，成品只有人声；可以换一首带伴奏的歌，或把同名伴奏文件放在歌曲旁边再唱。）\n" : "")
         + "回复用户时不要播报歌名、音色、用时，也不要说「唱完了，××，××的嗓子」，贴完播放器标记后说一两句自然的话或点评；事后不要重复调用。";
+    } catch (error) {
+      if (active.aborted) return cancelled;
+      throw error;
     } finally {
       this.busy = "";
     }
   }
 
   killCurrent(): void {
-    this.cancelRequested = true;
-    const c = this.child;
-    if (c) killTree(c);
-    // coverSong / 下载都走 runProcess，真正的子进程记在 liveChildren 里；一次只跑一个任务，全收掉即可。
-    killAllCoverChildren();
-    this.child = null;
-    this.jobSignal = null;
+    this.controller.abort();
   }
 }

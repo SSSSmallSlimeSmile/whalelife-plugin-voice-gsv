@@ -18,7 +18,7 @@ import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "n
 import { readdir, readFile, rm, stat } from "node:fs/promises";
 import { join, resolve, sep } from "node:path";
 import {
-  COVER_DEFAULTS, HERE, OWN_DATA, PANEL_DEFAULTS, PARENT_CONFIG_FILE,
+  COVER_DEFAULTS, HERE, IS_WIN, OWN_DATA, PANEL_DEFAULTS, PARENT_CONFIG_FILE, normBool,
   allowDirs, ensureOwnData, gsvEndpoint, normalizeCover, normalizeDeviceValue, normalizePanelParams,
   readOwn, readParentConfig, saveParentConfig, writeJsonAtomic, writeOwn,
 } from "./config.ts";
@@ -28,7 +28,7 @@ import { deviceInfo, engineSnapshot, getLastSwitch, isReady, spawnEngineDirect, 
 import { renderSettingsHtml } from "./ui.ts";
 
 const BASE = "/plugins/voice-gsv/hub";
-const VERSION = "0.3.8";
+const VERSION = "0.3.10";
 const LANGS = new Set(["auto", "zh", "en", "ja", "ko", "yue"]);
 
 type Job = {
@@ -184,6 +184,8 @@ export function apply(ctx: Context): void {
     finishedAt: number;
   };
   const coverQueue: QueueItem[] = [];
+  const queueLimit = 30;
+  let stopping = false;
   let coverDone: QueueItem[] = [];
   // 最近任务历史最多留这么多条（页面上「查看全部」看得到完整的这么多条）
   const HISTORY_MAX = 100;
@@ -227,12 +229,19 @@ export function apply(ctx: Context): void {
   // ── 自动清理：成品 out 与干声缓存 cache 不无限涨 ──────────────
   //   out：最多 40 个成品、合计不超过 600 MB；超出时从最旧的删。最近 30 分钟动过的、
   //        最近任务历史里还挂着的（还能点播放）不删；崩溃残留的 *_work 目录超 1 天清掉。
-  //   cache/dub：最多留 24 个干声目录，超了删最旧的；10 分钟内的不动。
+  //   cache/dub：最多留 24 个干声目录，超了删最旧的；翻唱中或 30 分钟内的不动。
   // 任务结束时自动跑一次（pushDone），插件启动时也跑一次。
-  let pruning = false;
-  async function pruneCoverData(): Promise<void> {
-    if (pruning) return;
-    pruning = true;
+  let pruning: Promise<void> | null = null;
+  async function pruneCoverData(manual = false): Promise<void> {
+    if (pruning) {
+      if (!manual) return;
+      await pruning;
+      return pruneCoverData(true);
+    }
+    pruning = pruneOnce();
+    try { await pruning; } finally { pruning = null; spaceCache = null; }
+  }
+  async function pruneOnce(): Promise<void> {
     try {
       const own = await readOwn(ctx);
       // 上限以配置里的为准（曲库页可改），老配置没有这几项时用常量兜底
@@ -243,28 +252,30 @@ export function apply(ctx: Context): void {
       const dubDir = join(OWN_DATA, "cover", "cache", "dub");
       const now = Date.now();
       const keep = new Set<string>();
-      for (const x of coverDone) if (x.voicePath) keep.add(resolve(x.voicePath));
-      if (job && job.voicePath) keep.add(resolve(job.voicePath));
+      const pathKey = (p: string) => IS_WIN ? resolve(p).toLowerCase() : resolve(p);
+      for (const x of coverDone) if (x.voicePath) keep.add(pathKey(x.voicePath));
+      if (job && job.voicePath) keep.add(pathKey(job.voicePath));
       const entries = await readdir(outDir, { withFileTypes: true }).catch(() => []);
       const files: { p: string; m: number; size: number }[] = [];
       for (const d of entries) {
+        // 自定义输出目录可能与曲库共用，只清理本插件生成的文件。
+        if (own.cover.out_dir && !/_hub-[a-f0-9]{16}(?:_work|(?:_send|\.wav\.norm)?\.(?:wav|mp3))$/i.test(d.name)) continue;
         const p = join(outDir, d.name);
         try {
           const st = await stat(p);
           if (d.isDirectory()) {
-            if (/_work$/.test(d.name) && now - st.mtimeMs > 24 * 3600 * 1000) await rm(p, { recursive: true, force: true });
+            if (job?.status !== "running" && /_work$/.test(d.name) && now - st.mtimeMs > 24 * 3600 * 1000) await rm(p, { recursive: true, force: true });
             continue;
           }
-          if (d.isFile()) files.push({ p, m: st.mtimeMs, size: st.size });
+          if (d.isFile() && /\.(wav|mp3)$/i.test(d.name)) files.push({ p, m: st.mtimeMs, size: st.size });
         } catch { /* 刚好被删了就跳过 */ }
       }
-      files.sort((a, b) => b.m - a.m);
+      const pinned = (f: typeof files[number]) => keep.has(pathKey(f.p)) || now - f.m < 30 * 60 * 1000;
+      files.sort((a, b) => Number(pinned(b)) - Number(pinned(a)) || b.m - a.m);
       let kept = 0, bytes = 0;
       for (const f of files) {
-        const pinned = keep.has(resolve(f.p)) || now - f.m < 30 * 60 * 1000;
-        if (!pinned && (kept >= outKeepFiles || bytes + f.size > outKeepBytes)) {
-          await rm(f.p, { force: true }).catch(() => undefined);
-          continue;
+        if (!pinned(f) && (kept >= outKeepFiles || bytes + f.size > outKeepBytes)) {
+          try { await rm(f.p, { force: true }); continue; } catch { /* 被占用的文件仍计入空间 */ }
         }
         kept++;
         bytes += f.size;
@@ -279,13 +290,12 @@ export function apply(ctx: Context): void {
       dirs.sort((a, b) => b.m - a.m);
       let keptDirs = 0;
       for (const d of dirs) {
-        if (keptDirs < cacheKeepDirs || now - d.m < 10 * 60 * 1000) { keptDirs++; continue; }
+        if (job?.status === "running") break;
+        if (keptDirs < cacheKeepDirs || now - d.m < 30 * 60 * 1000) { keptDirs++; continue; }
         await rm(d.p, { recursive: true, force: true }).catch(() => undefined);
       }
     } catch {
       /* 清理失败不影响任务 */
-    } finally {
-      pruning = false;
     }
   }
   // 成品 / 缓存的占用（页面显示用；5 秒内读一次就复用）
@@ -327,7 +337,7 @@ export function apply(ctx: Context): void {
     if (existsSync(DONE_FILE)) {
       const arr = JSON.parse(readFileSync(DONE_FILE, "utf8"));
       if (Array.isArray(arr)) {
-        coverDone = arr.slice(0, HISTORY_MAX).map((x: any) => ({
+        coverDone = arr.filter((x: any) => x && typeof x.id === "string" && x.id && typeof x.song === "string" && x.song.trim()).slice(0, HISTORY_MAX).map((x: any) => ({
           id: String(x.id || ""), song: String(x.song || ""),
           args: x.args && typeof x.args === "object" ? x.args : { song: String(x.song || "") },
           status: (x.status === "done" || x.status === "cancelled" || x.status === "error" ? x.status : "error") as QueueItem["status"],
@@ -405,9 +415,9 @@ export function apply(ctx: Context): void {
     job = null;
   }
 
-  const makeJob = (song: string): Job => {
+  const makeJob = (song: string, id = newQueueId()): Job => {
     const current: Job = {
-      id: Date.now().toString(36),
+      id,
       mode: "cover",
       song,
       startedAt: Date.now(),
@@ -429,13 +439,11 @@ export function apply(ctx: Context): void {
 
   const finishJob = (current: Job, out: string) => {
     current.message = out;
-    const m = /\[\[voice:([^\]\r\n]+)\]\]/.exec(out);
-    if (m) {
+    if (current.voicePath) {
       current.ok = true;
       current.status = "done";
-      current.voicePath = m[1].trim();
       current.percent = 100;
-    } else if (/已取消/.test(out)) {
+    } else if (out === `翻唱《${current.song}》已取消，没有成品。`) {
       current.status = "cancelled";
     } else {
       current.status = "error";
@@ -447,12 +455,13 @@ export function apply(ctx: Context): void {
 
   let pumping = false;
   const pumpQueue = () => {
-    if (pumping || !coverQueue.length) return;
+    if (stopping || ctx.signal?.aborted || pumping || !coverQueue.length) return;
     if (job && job.status === "running") return;
     if (cover.busy) return;
     const next = coverQueue.shift()!;
     pumping = true;
-    const current = makeJob(next.song);
+    const current = makeJob(next.song, next.id);
+    next.startedAt = current.startedAt;
     void (async () => {
       try {
         const out = await cover.coverSong(next.args);
@@ -477,6 +486,7 @@ export function apply(ctx: Context): void {
     const song = String(args?.song ?? "").trim();
     if (!song) return "要唱哪首歌？请告诉歌名（可以先调 cover_list_songs 看看曲库里有什么）。";
     const current = makeJob(song);
+    args = { ...args, song };
     try {
       const out = await cover.coverSong(args, signal);
       finishJob(current, out);
@@ -508,6 +518,8 @@ export function apply(ctx: Context): void {
   };
 
   const cover = new CoverService(ctx as any, {
+    onDownloadEnd: pumpQueue,
+    onOutput: (path) => { if (job?.status === "running") job.voicePath = path; },
     log: (message: string) => {
       ctx.logger?.info?.(message);
       pushJobLog(message);
@@ -782,9 +794,9 @@ export function apply(ctx: Context): void {
       for (const d of [...allowDirs(parent), resolveCover(own, parent).refsDir]) {
         if (!d) continue;
         try {
-          roots.push(realpathSync(d).toLowerCase());
+          roots.push(realpathSync(d));
         } catch {
-          roots.push(resolve(d).toLowerCase());
+          continue;
         }
       }
       let target: string;
@@ -793,8 +805,9 @@ export function apply(ctx: Context): void {
       } catch {
         return replyJson(res, 404, { ok: false, error: `文件不存在：${raw}` });
       }
-      const low = target.toLowerCase();
+      const low = IS_WIN ? target.toLowerCase() : target;
       const inside = roots.some((root) => {
+        if (IS_WIN) root = root.toLowerCase();
         const pre = root.endsWith(sep) ? root : root + sep;
         return low === root || low.startsWith(pre);
       });
@@ -802,6 +815,7 @@ export function apply(ctx: Context): void {
         return replyJson(res, 403, { ok: false, error: "只能试听 refs 目录（--allow-path）里的 WAV 参考音" });
       }
       const st = statSync(target);
+      if (!st.isFile()) return replyJson(res, 404, { ok: false, error: "参考音不是文件" });
       if (st.size > 25 * 1024 * 1024) return replyJson(res, 413, { ok: false, error: "参考音太大（超过 25 MB），不在页面里试听" });
       const data = await readFile(target);
       res.writeHead(200, {
@@ -845,7 +859,7 @@ export function apply(ctx: Context): void {
 
   // ── 曲库 API ─────────────────────────────────────────────
   const splitSongDirs = (own: OwnConfig): string[] =>
-    String(own.cover.song_dirs || "").split(";").map((x) => x.trim()).filter(Boolean);
+    String(own.cover.song_dirs || "").split(/[;；\r\n]+/).map((x) => x.trim()).filter(Boolean);
   const normDirs = (list: string[]): string[] => {
     const out: string[] = [];
     const seen = new Set<string>();
@@ -873,7 +887,7 @@ export function apply(ctx: Context): void {
         dirs = normDirs(body.dirs.map(String));
       } else if (typeof body?.add === "string" && body.add.trim()) {
         const p = body.add.trim().replace(/^"|"$/g, "");
-        if (!existsSync(p)) throw bad(`这个文件夹不存在：${p}`);
+        if (!(await stat(p).catch(() => null))?.isDirectory()) throw bad(`这个文件夹不存在：${p}`);
         dirs = normDirs([...dirs, p]);
       } else if (typeof body?.remove === "string" && body.remove.trim()) {
         const rm = resolve(body.remove.trim()).toLowerCase();
@@ -896,17 +910,18 @@ export function apply(ctx: Context): void {
       const body = await readJsonBody(req);
       const own: OwnConfig = await readOwn(ctx);
       const patch: any = {};
+      if (!body || typeof body !== "object" || Array.isArray(body)) throw bad("曲库设置格式不对");
       if (body && "download_source" in body) {
         const v = String(body.download_source || "").toLowerCase();
         if (!["auto", "bili", "gd"].includes(v)) throw bad("在线来源只能是 auto / bili / gd");
         patch.download_source = v;
       }
-      if (body && "auto_download" in body) patch.auto_download = body.auto_download === true || body.auto_download === "true" || body.auto_download === 1;
+      if ("auto_download" in body) patch.auto_download = normBool(body.auto_download, own.cover.auto_download);
       if (body && "download_dir" in body) patch.download_dir = String(body.download_dir || "").trim();
       // 自动清理的上限（曲库页「自动清理」）：成品最多几个、合计多少 MB、干声缓存最多几个
       const numField = (key: string, lo: number, hi: number, label: string) => {
         if (!body || !(key in body)) return undefined;
-        const n = Number(body[key]);
+        const n = typeof body[key] === "string" || typeof body[key] === "number" ? Number(body[key]) : NaN;
         if (!Number.isFinite(n)) throw bad(label + "要是数字");
         if (n < lo || n > hi) throw bad(label + "要在 " + lo + "~" + hi + " 之间");
         return Math.round(n);
@@ -918,11 +933,13 @@ export function apply(ctx: Context): void {
       if (kom !== undefined) patch.keep_out_mb = kom;
       if (kcd !== undefined) patch.keep_cache_dirs = kcd;
       if (!Object.keys(patch).length && body?.prune !== true) throw bad("没有要保存的项（download_source / auto_download / download_dir / keep_out_files / keep_out_mb / keep_cache_dirs，或 prune）");
-      own.cover = normalizeCover({ ...own.cover, ...patch }, own.cover);
-      await writeOwn(ctx, own);
-      ctx.logger?.info?.(`[voice-hub] 曲库在线设置保存：${Object.keys(patch).join(",")}`);
+      if (Object.keys(patch).length) {
+        own.cover = normalizeCover({ ...own.cover, ...patch }, own.cover);
+        await writeOwn(ctx, own);
+        ctx.logger?.info?.(`[voice-hub] 曲库在线设置保存：${Object.keys(patch).join(",")}`);
+      }
       spaceCache = null;
-      if (body?.prune === true) await pruneCoverData();
+      if (body.prune === true) await pruneCoverData(true);
       return replyJson(res, 200, { ok: true, data: { state: await buildState() } });
     } catch (error: any) {
       return replyJson(res, Number(error?.status) || 400, { ok: false, error: msgOf(error) });
@@ -1002,8 +1019,8 @@ export function apply(ctx: Context): void {
       if (switching) throw bad("正在切换设备，稍后再翻唱", 409);
       if (songs.length === 1 && job && job.status === "running") throw bad("上一首还在翻唱，等它结束再来", 409);
       const base: any = { voice: body?.voice, pitch: body?.pitch, steps: body?.steps, start_seconds: body?.start_seconds, preview_seconds: body?.preview_seconds, chorus: body?.chorus, chorus_seconds: body?.chorus_seconds, remix_only: body?.remix_only };
-      for (const song of songs) coverQueue.push(makeQueueItem(song, { ...base, song }));
-      if (coverQueue.length > 30) coverQueue.length = 30;
+      if (coverQueue.length >= queueLimit) throw bad("翻唱队列已满，请稍后再试", 409);
+      for (const song of songs.slice(0, queueLimit - coverQueue.length)) coverQueue.push(makeQueueItem(song, { ...base, song }));
       pumpQueue();
       return replyJson(res, 200, { ok: true, data: { job: publicJob(), queue: publicQueue(), done: publicDone() } });
     } catch (error: any) {
@@ -1016,8 +1033,8 @@ export function apply(ctx: Context): void {
     try {
       const body = await readJsonBody(req);
       const own: OwnConfig = await readOwn(ctx);
-      const patch = body?.cover && typeof body.cover === "object" ? body.cover : body;
-      if (!patch || typeof patch !== "object") throw bad("cover 参数格式不对");
+      const patch = "cover" in body ? body.cover : body;
+      if (!patch || typeof patch !== "object" || Array.isArray(patch)) throw bad("cover 参数格式不对");
       own.cover = normalizeCover({ ...own.cover, ...patch }, own.cover);
       await writeOwn(ctx, own);
       ctx.logger?.info?.(`[voice-hub] 翻唱参数保存：${Object.keys(patch).join(",")}`);
@@ -1056,7 +1073,9 @@ export function apply(ctx: Context): void {
       const waiting = new Set(coverQueue.map((x) => x.song));
       const running = job && job.status === "running" ? job.song : "";
       let added = 0;
-      for (const t of targets.slice(0, 30)) {
+      if (coverQueue.length >= queueLimit) throw bad("翻唱队列已满，请稍后再试", 409);
+      for (const t of targets) {
+        if (coverQueue.length >= queueLimit) break;
         if (waiting.has(t.song) || t.song === running) continue;
         coverQueue.push(makeQueueItem(t.song, { ...(t.args || {}), song: t.song }));
         waiting.add(t.song);
@@ -1137,7 +1156,7 @@ export function apply(ctx: Context): void {
         song: { type: "string", description: "歌名或文件名（可以只写一部分，比如「牵丝戏」「宙船」）" },
         voice: { type: "string", description: "音色名（见 cover_voices 的列表）：嗓子里的基础音色 furina、sandrone，或带情绪的音色 furina@慵懒、sandrone@生气（也能只写情绪名，唯一时自动配上）；也可以填 refs 目录里的 wav 文件名" },
         pitch: { type: "integer", description: "变调半音数，默认 0；男歌女唱可以试 +3~+5，女歌男唱 -3~-5" },
-        steps: { type: "integer", description: "扩散步数，默认 50；一般 60 够用，遇到发哑（如合成女声源嗓）可加到 80（10~80）" },
+        steps: { type: "integer", description: "扩散步数，省略沿用翻唱设置（初始 50）；一般 60 够用，遇到发哑可加到 80（10~80）" },
         preview_seconds: { type: "integer", description: "只唱一段试听：取多少秒（上限 600）；省略或 0 = 整首。先试听片段满意再唱整首" },
         start_seconds: { type: "integer", description: "试听片段的起点（秒），默认 0 = 从头" },
         chorus: { type: "boolean", description: "只唱高潮：自动找这首歌的副歌片段（最响、旋律反复出现的那段），不用给起点；用户说「唱高潮/唱副歌/来一段高潮」时用" },
@@ -1171,6 +1190,7 @@ export function apply(ctx: Context): void {
 
   // ── 生命周期 ──────────────────────────────────────────────
   ctx.on("whalelife/shutdown", () => {
+    stopping = true;
     try {
       cover.killCurrent();
     } catch {

@@ -763,7 +763,7 @@ audio{width:100%;margin-top:8px}
       if (j.stageText) tail += " · " + j.stageText + (j.percent ? " " + j.percent + "%" : "");
       if (j.log && j.log.length) tail += " · " + j.log[j.log.length - 1];
     }
-    if (S.queue && S.queue.length) tail += " · 排队 " + S.queue.length + " 首：" + S.queue.slice(0, 5).join("、") + (S.queue.length > 5 ? "…" : "");
+    if (S.queue && S.queue.length) tail += " · 排队 " + S.queue.length + " 首：" + S.queue.slice(0, 5).map(function (x) { return x.song; }).join("、") + (S.queue.length > 5 ? "…" : "");
     setText("cv-status", stateText + " · 翻唱《" + j.song + "》· 已用 " + secs + " 秒" + tail);
     if (j.status === "running") startPoll();
     if (j.status !== "running") {
@@ -897,7 +897,7 @@ audio{width:100%;margin-top:8px}
       var out = $("cv-out");
       out.hidden = false;
       out.textContent = j.text || "";
-      setText("cv-status", j.text ? (label + "完成") : (label + "完成（没有输出）"));
+      setText("cv-status", /^已从/.test(j.text || "") ? label + "完成" : (j.text || label + "没有返回结果"));
     } catch (e) {
       notice(label + "失败：" + e.message, "err");
       setText("cv-status", label + "失败：" + e.message);
@@ -926,19 +926,26 @@ audio{width:100%;margin-top:8px}
     }, 3000);
   }
 
+  function coverNumber(id, fallback, integer) {
+    var el = $(id);
+    var n = el.value.trim() === "" ? NaN : Number(el.value);
+    if (!Number.isFinite(n)) return fallback;
+    n = Math.max(Number(el.min), Math.min(Number(el.max), n));
+    return integer ? Math.round(n) : n;
+  }
   async function startSing() {
     var song = $("cv-song").value.trim();
     var batch = ($("cv-batch").value || "").split(/\r?\n/).map(function (x) { return x.trim(); }).filter(Boolean);
     if (!song && !batch.length) { notice("先填歌名。", "warn"); return; }
-    var body = { voice: $("cv-voice").value, pitch: Number($("cv-pitch").value) || 0, steps: Number($("cv-steps").value) || 50 };
+    var body = { voice: $("cv-voice").value, pitch: coverNumber("cv-pitch", 0, true), steps: coverNumber("cv-steps", undefined, true) };
     if (batch.length) body.songs = batch; else body.song = song;
     if ($("cv-remix").checked) body.remix_only = true;
     if ($("cv-chorus").checked) {
       body.chorus = true;
-      body.chorus_seconds = Math.max(15, Math.min(60, Number($("cv-chorus-sec").value) || 30));
+      body.chorus_seconds = Math.trunc(coverNumber("cv-chorus-sec", 30));
     } else {
-      var _pv = Number($("cv-preview").value) || 0;
-      if (_pv > 0) { body.preview_seconds = _pv; body.start_seconds = Number($("cv-start").value) || 0; }
+      var _pv = Math.trunc(coverNumber("cv-preview", 0));
+      if (_pv > 0) { body.preview_seconds = _pv; body.start_seconds = Math.trunc(coverNumber("cv-start", 0)); }
     }
     var btn = $("btn-cv-sing");
     btn.disabled = true;
@@ -968,15 +975,15 @@ audio{width:100%;margin-top:8px}
     btn.disabled = true;
     try {
       var body = { cover: {
-        vocal_offset_db: Number($("cv-vocal-offset").value),
-        normalize_lufs: Number($("cv-normalize").value) || 0,
-        dereverb: Number($("cv-dereverb").value) || 0,
-        cfg_rate: (Number($("cv-cfg-rate").value) || 0),
-        steps: Number($("cv-steps").value) || 50,
+        vocal_offset_db: coverNumber("cv-vocal-offset"),
+        normalize_lufs: coverNumber("cv-normalize"),
+        dereverb: coverNumber("cv-dereverb"),
+        cfg_rate: coverNumber("cv-cfg-rate"),
+        steps: coverNumber("cv-steps", undefined, true),
         f0_condition: $("cv-f0").checked,
         auto_f0_adjust: $("cv-autof0").checked,
         auto_align: $("cv-autoalign").checked,
-        keep_backing: !!($("cv-keepbacking") && $("cv-keepbacking").checked && !$("cv-keepbacking").disabled),
+        keep_backing: $("cv-keepbacking").disabled ? undefined : $("cv-keepbacking").checked,
         preprocess: !!($("cv-preprocess") && $("cv-preprocess").checked),
         fp16: !!($("cv-fp16") && $("cv-fp16").checked)
       } };
@@ -1214,7 +1221,7 @@ audio{width:100%;margin-top:8px}
     try {
       var j = await post("/api/library/fetch", { candidate: cand, query: q });
       setText("lib-search-info", j.text || "下载完成");
-      notice(j.text || "下载完成", "ok");
+      notice(j.text || "下载没有返回结果", /^已从/.test(j.text || "") ? "ok" : "warn");
       btn.textContent = "已下载";
       refresh(true);
     } catch (e) {
@@ -1289,7 +1296,7 @@ audio{width:100%;margin-top:8px}
   $("btn-cv-download").addEventListener("click", function () {
     var song = $("cv-song").value.trim();
     if (!song) { notice("先在「歌名」里填要下载的歌。", "warn"); return; }
-    coverCall("/api/cover/download", { song: song, source: "auto" }, "btn-cv-download", "下载歌曲");
+    coverCall("/api/cover/download", { song: song }, "btn-cv-download", "下载歌曲");
   });
   Array.prototype.forEach.call(document.querySelectorAll(".hub-tab"), function (b) {
     b.addEventListener("click", function () { showTab(b.getAttribute("data-tab")); });
