@@ -101,9 +101,15 @@ def free_ollama():
         return []
 
 
-def to_wav(src, dst, channels=2):
-    code, out, err = run([FFMPEG, '-y', '-hide_banner', '-loglevel', 'error', '-i', src,
-                          '-vn', '-ac', str(channels), '-ar', '44100', '-c:a', 'pcm_s16le', dst], timeout=600)
+def to_wav(src, dst, channels=2, start=0.0, duration=0.0):
+    cmd = [FFMPEG, '-y', '-hide_banner', '-loglevel', 'error']
+    if start and start > 0:
+        cmd += ['-ss', '%.3f' % start]
+    cmd += ['-i', src, '-vn']
+    if duration and duration > 0:
+        cmd += ['-t', '%.3f' % duration]
+    cmd += ['-ac', str(channels), '-ar', '44100', '-c:a', 'pcm_s16le', dst]
+    code, out, err = run(cmd, timeout=600)
     if code != 0:
         raise RuntimeError('ffmpeg 转码失败：' + (err or out)[-300:])
 
@@ -174,6 +180,8 @@ def main():
                     help='人声相对伴奏的响度差（LUFS）：默认 -2，即人声只比伴奏低 2 LU（人声清楚靠前）；范围 -12~0，越接近 0 人声越大')
     ap.add_argument('--work-dir', default=None)
     ap.add_argument('--keep-work', action='store_true')
+    ap.add_argument('--start', type=float, default=0.0, help='片段起点（秒），0 = 从头')
+    ap.add_argument('--duration', type=float, default=0.0, help='只取这么多秒（秒），0 = 整首')
     ap.add_argument('--sep-model', default='htdemucs')
     ap.add_argument('--no-free', action='store_true')
     args = ap.parse_args()
@@ -196,8 +204,11 @@ def main():
 
     # 1. 规整成 44.1k 立体声 wav
     src_wav = os.path.join(work, 'source.wav')
-    log('prep', '转码为 44.1kHz 立体声 WAV…')
-    if os.path.normcase(os.path.abspath(inp)) != os.path.normcase(os.path.abspath(src_wav)):
+    if args.start > 0 or args.duration > 0:
+        log('prep', '转码并截取片段：从 %.1f 秒起，取 %.1f 秒' % (args.start, args.duration))
+        to_wav(inp, src_wav, 2, args.start, args.duration)
+    elif os.path.normcase(os.path.abspath(inp)) != os.path.normcase(os.path.abspath(src_wav)):
+        log('prep', '转码为 44.1kHz 立体声 WAV…')
         to_wav(inp, src_wav, 2)
     else:
         log('prep', '输入就是工作目录里的 source.wav，跳过转码')
@@ -226,7 +237,7 @@ def main():
         alt = find_accompaniment(inp)
         if alt:
             log('separate', '原曲里没检出伴奏，改用同目录的伴奏文件：%s' % os.path.basename(alt))
-            to_wav(alt, acc, 2)
+            to_wav(alt, acc, 2, args.start, args.duration)
         else:
             log('separate', '注意：这首歌是清唱素材，没检测到伴奏（伴奏轨 mean_volume %.1f dB），成品只会有人声。' % acc_db)
             print('NO_ACCOMPANIMENT', flush=True)

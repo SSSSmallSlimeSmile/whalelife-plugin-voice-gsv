@@ -50,7 +50,9 @@ export type CoverConfig = {
   tmp_dir: string;
   ollama: string;
   zh_steps: number;
-  /** host 模式选哪个对话模型（空 = 第一个可用的）；可填宿主模型 id/name */
+  /** 改词模型怎么选：follow = 跟随当前对话人格的模型，manual = 用 llm_model 指定的 */
+  llm_mode: "follow" | "manual";
+  /** manual 时选哪个对话模型（空 = 第一个可用的）；可填宿主模型 id/name */
   llm_model: string;
 };
 
@@ -94,6 +96,7 @@ export const COVER_DEFAULTS: CoverConfig = {
   tmp_dir: "",
   ollama: "http://127.0.0.1:11434",
   zh_steps: 8,
+  llm_mode: "follow",
   llm_model: "",
 };
 
@@ -162,6 +165,7 @@ export function normalizeCover(raw: any, base: CoverConfig = COVER_DEFAULTS): Co
     tmp_dir: str(r.tmp_dir, base.tmp_dir),
     ollama: str(r.ollama, base.ollama) || base.ollama,
     zh_steps: num(r.zh_steps, 4, 32, base.zh_steps, true),
+    llm_mode: r.llm_mode === "manual" ? "manual" : r.llm_mode === "follow" ? "follow" : base.llm_mode,
     llm_model: str(r.llm_model, base.llm_model),
   };
 }

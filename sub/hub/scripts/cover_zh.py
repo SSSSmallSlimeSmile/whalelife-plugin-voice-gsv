@@ -151,9 +151,15 @@ def run(cmd, cwd=None, timeout=None, env=None):
 
 
 # ---------------------------------------------------------------- 基础音频工具
-def to_wav(src, dst, channels=2):
-    code, out, err = run([FFMPEG, "-y", "-hide_banner", "-loglevel", "error", "-i", src,
-                          "-vn", "-ac", str(channels), "-ar", "44100", "-c:a", "pcm_s16le", dst], timeout=900)
+def to_wav(src, dst, channels=2, start=0.0, duration=0.0):
+    cmd = [FFMPEG, "-y", "-hide_banner", "-loglevel", "error"]
+    if start and start > 0:
+        cmd += ["-ss", "%.3f" % start]
+    cmd += ["-i", src, "-vn"]
+    if duration and duration > 0:
+        cmd += ["-t", "%.3f" % duration]
+    cmd += ["-ac", str(channels), "-ar", "44100", "-c:a", "pcm_s16le", dst]
+    code, out, err = run(cmd, timeout=900)
     if code != 0:
         raise RuntimeError("ffmpeg 转码失败：" + (err or out)[-300:])
 
@@ -2099,6 +2105,8 @@ def main():
     ap.add_argument("--no-polish", action="store_true", help="不润色：中文原词照用、外语歌只做忠实直译")
     ap.add_argument("--lyrics-json", default="", help="跳过识别/填词，直接用之前存好的 units 文件（调试用）")
     ap.add_argument("--text", default="", help="直接指定每句中文歌词，用 | 分隔（调试用）")
+    ap.add_argument("--start", type=float, default=0.0, help="片段起点（秒），0 = 从头")
+    ap.add_argument("--duration", type=float, default=0.0, help="只取这么多秒（秒），0 = 整首")
     ap.add_argument("--sep-model", default="htdemucs")
     ap.add_argument("--accompaniment", default="")
     args = ap.parse_args()
@@ -2123,8 +2131,11 @@ def main():
 
     # 1) 转码
     src_wav = os.path.join(work, "source.wav")
-    log("prep", "转码为 44.1kHz 立体声 WAV…")
-    if os.path.normcase(os.path.abspath(inp)) != os.path.normcase(os.path.abspath(src_wav)):
+    if args.start > 0 or args.duration > 0:
+        log("prep", "转码并截取片段：从 %.1f 秒起，取 %.1f 秒" % (args.start, args.duration))
+        to_wav(inp, src_wav, 2, args.start, args.duration)
+    elif os.path.normcase(os.path.abspath(inp)) != os.path.normcase(os.path.abspath(src_wav)):
+        log("prep", "转码为 44.1kHz 立体声 WAV…")
         to_wav(inp, src_wav, 2)
     else:
         log("prep", "输入就是工作目录里的 source.wav，跳过转码")
@@ -2157,7 +2168,7 @@ def main():
     elif acc_db_mean is None or acc_db_mean < -50.0:
         alt = find_accompaniment(inp)
         if alt:
-            to_wav(alt, acc, 2)
+            to_wav(alt, acc, 2, args.start, args.duration)
             log("separate", "原曲里没检出伴奏，改用同目录伴奏文件：%s" % os.path.basename(alt))
         else:
             no_acc = True

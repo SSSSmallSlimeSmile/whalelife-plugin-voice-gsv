@@ -186,6 +186,10 @@ audio{width:100%;margin-top:8px}
           </label>
           <label class="field"><span>变调半音 <em>男歌女唱 +3~+5，女歌男唱 -3~-5</em></span><input id="cv-pitch" type="number" min="-12" max="12" step="1" value="0"></label>
         </div>
+        <div class="row2">
+          <label class="field"><span>片段起点（秒） <em>只唱一段试听时用；留空 = 从头</em></span><input id="cv-start" type="number" min="0" max="36000" step="1" placeholder="0"></label>
+          <label class="field"><span>片段时长（秒） <em>先试听片段再唱整首；留空或 0 = 整首（最多 600）</em></span><input id="cv-preview" type="number" min="0" max="600" step="1" placeholder="整首"></label>
+        </div>
         <div id="cv-cover-only">
           <label class="field"><span>扩散步数 <em>默认 30，越大越细但越慢（10–60）</em></span><input id="cv-steps" type="number" min="10" max="60" step="1" value="30"></label>
         </div>
@@ -193,10 +197,17 @@ audio{width:100%;margin-top:8px}
           <label class="field"><span>指定中文歌词 <em>可选，每句用 | 或换行分隔</em></span><textarea id="cv-lyrics" rows="2" spellcheck="false" placeholder="留空则由插件识别原词并译成中文"></textarea></label>
           <label class="check"><input type="checkbox" id="cv-polish" checked><span>允许对中文歌词轻度润色</span></label>
           <div class="row2">
-            <label class="field" id="cv-llm-model-wrap"><span>改词模型 <em>中文翻唱填词用 WhaleLife 宿主模型服务里的对话模型；留空 = 第一个可用的</em></span>
-              <select id="cv-llm-model"><option value="">自动（第一个可用的）</option></select>
+            <label class="field"><span>改词模型 <em>中文翻唱填词用 WhaleLife 宿主模型服务里的对话模型</em></span>
+              <select id="cv-llm-mode">
+                <option value="follow">跟随对话模型</option>
+                <option value="manual">手动选择</option>
+              </select>
+            </label>
+            <label class="field" id="cv-llm-model-wrap"><span>手动选择 <em>选一个宿主里的对话模型；留空 = 第一个可用的</em></span>
+              <select id="cv-llm-model"><option value="">第一个可用的</option></select>
             </label>
           </div>
+          <p class="hint" id="cv-llm-follow-hint"></p>
         </div>
         <div class="row">
           <button class="btn primary" id="btn-cv-sing" type="button">开始翻唱</button>
@@ -364,25 +375,44 @@ audio{width:100%;margin-top:8px}
   function fillLlm() {
     var el = S && S.llm;
     if (!el) return;
+    var modeSel = $("cv-llm-mode");
+    modeSel.value = String(el.mode || "follow") === "manual" ? "manual" : "follow";
     var mod = $("cv-llm-model");
     var models = el.models || [];
     var want = String(el.model || "");
-    var opts = ["<option value=\"\">自动（第一个可用的）</option>"];
+    var opts = ['<option value="">第一个可用的</option>'];
     var seen = false;
     models.forEach(function (m) {
       var id = String(m.id || "");
       if (!id) return;
       if (id === want) seen = true;
-      opts.push("<option value=\"" + esc(id) + "\">" + esc(m.name && m.name !== id ? m.name + "（" + id + "）" : id) + "</option>");
+      opts.push('<option value="' + esc(id) + '">' + esc(m.name && m.name !== id ? m.name + "（" + id + "）" : id) + '</option>');
     });
-    if (want && !seen) opts.push("<option value=\"" + esc(want) + "\">" + esc(want) + "（不在可用列表里）</option>");
+    if (want && !seen) opts.push('<option value="' + esc(want) + '">' + esc(want) + '（不在可用列表里）</option>');
     mod.innerHTML = opts.join("");
     mod.value = want;
+    applyLlmMode();
+  }
+
+  function applyLlmMode() {
+    var mode = $("cv-llm-mode").value === "manual" ? "manual" : "follow";
+    $("cv-llm-model-wrap").style.display = mode === "manual" ? "" : "none";
+    var hint = $("cv-llm-follow-hint");
+    if (!hint) return;
+    hint.style.display = mode === "follow" ? "" : "none";
+    if (mode !== "follow") return;
+    var f = (S && S.llm && S.llm.follow) || null;
+    if (f && f.model) {
+      var who = f.persona_name ? f.persona_name + "（" + f.persona + "）" : (f.persona || "");
+      var tail = f.fallback ? "；当前人格没单独绑可用模型，用第一个可用的" : "";
+      setText("cv-llm-follow-hint", "当前跟随对话模型：" + (who ? who + " → " : "") + (f.model_name && f.model_name !== f.model ? f.model_name + "（" + f.model + "）" : f.model) + tail);
+    } else {
+      setText("cv-llm-follow-hint", "没有可用的对话模型：" + ((f && f.reason) || "宿主模型服务里没配 chat 模型"));
+    }
   }
 
   async function saveLlm() {
-    var body = { model: $("cv-llm-model").value };
-    fillLlm();
+    var body = { mode: $("cv-llm-mode").value, model: $("cv-llm-model").value };
     try {
       var j = await post("/api/llm", body);
       if (j.data && j.data.state) { S = j.data.state; render(); }
@@ -569,6 +599,8 @@ audio{width:100%;margin-top:8px}
     if (!song) { notice("先填歌名。", "warn"); return; }
     var mode = $("cv-mode").value;
     var body = { song: song, mode: mode, voice: $("cv-voice").value, pitch: Number($("cv-pitch").value) || 0 };
+    var _pv = Number($("cv-preview").value) || 0;
+    if (_pv > 0) { body.preview_seconds = _pv; body.start_seconds = Number($("cv-start").value) || 0; }
     if (mode === "zh") {
       body.lyrics = $("cv-lyrics").value;
       body.polish = $("cv-polish").checked;
@@ -640,6 +672,7 @@ audio{width:100%;margin-top:8px}
   $("btn-ref-play").addEventListener("click", playRef);
   $("ref-player").addEventListener("error", function () { notice("这个参考音放不了：可能不在嗓子允许的 refs 目录里，或不是有效的 wav。", "warn"); });
   $("cv-mode").addEventListener("change", applyMode);
+  $("cv-llm-mode").addEventListener("change", saveLlm);
   $("cv-llm-model").addEventListener("change", saveLlm);
   $("btn-cv-sing").addEventListener("click", startSing);
   $("btn-cv-cancel").addEventListener("click", cancelCover);

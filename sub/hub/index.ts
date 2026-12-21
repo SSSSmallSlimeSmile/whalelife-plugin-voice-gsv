@@ -176,10 +176,60 @@ export function apply(ctx: Context): void {
   // 改词模型桥：中文翻唱填词走 WhaleLife 宿主的对话模型（说 Ollama 那套接口）
   const llmBridge = startLlmBridge(ctx as any, (message: string) => ctx.logger?.info?.(message));
 
+  // 当前对话模型：Web 控制台当前人格绑定的对话模型（persona.model 是宿主模型配置 id）。
+  type FollowChatModel = { persona: string; persona_name: string; model: string; model_name: string; ok: boolean; fallback: boolean; reason: string };
+  const followChatModel = async (): Promise<FollowChatModel> => {
+    const empty: FollowChatModel = { persona: "", persona_name: "", model: "", model_name: "", ok: false, fallback: false, reason: "" };
+    let pid = "";
+    try {
+      const fn = (ctx as any)?.sessions?.currentPersona;
+      if (typeof fn === "function") pid = String((await fn.call((ctx as any).sessions)) || "");
+    } catch (error: any) {
+      return { ...empty, reason: `读不到当前人格：${msgOf(error)}` };
+    }
+    let personas: any[] = [];
+    try { personas = (ctx as any)?.personas?.list?.() || []; } catch { personas = []; }
+    const persona = personas.find((p: any) => p && String(p.id) === pid) || null;
+    const models = hostChatModels(ctx as any);
+    const first = models[0] || null;
+    const bound = String(persona?.model || "").trim();
+    const head = { persona: pid, persona_name: String(persona?.name || pid || "") };
+    // 最准的是当前会话实际在用的模型：ctx.sessions.context(current, persona).model.id
+    try {
+      const cur = (ctx as any)?.sessions?.current;
+      const view = (ctx as any)?.sessions?.context;
+      if (typeof cur === "function" && typeof view === "function") {
+        const sid = String((await cur.call((ctx as any).sessions)) || "");
+        const info: any = await view.call((ctx as any).sessions, sid, pid);
+        const actual = String(info?.model?.id || "").trim();
+        if (actual) {
+          const hit = models.find((m) => m.id === actual);
+          return { ...head, model: actual, model_name: hit ? hit.name : String(info?.model?.name || actual), ok: true, fallback: false, reason: "" };
+        }
+      }
+    } catch { /* 读不到会话模型就往下退 */ }
+    if (bound) {
+      const hit = models.find((m) => m.id === bound);
+      if (hit) return { ...head, model: hit.id, model_name: hit.name, ok: true, fallback: false, reason: "" };
+    }
+    if (first) {
+      return { ...head, model: first.id, model_name: first.name, ok: true, fallback: true,
+        reason: bound ? `当前人格绑的模型（${bound}）不在可用的对话模型里，用第一个可用的` : "没读到当前会话的模型，用第一个可用的" };
+    }
+    return { ...head, model: "", model_name: "", ok: false, fallback: false, reason: "宿主模型服务里没有可用的对话模型" };
+  };
+
+  const effectiveLlmModel = async (own: OwnConfig): Promise<string> => {
+    if (own.cover.llm_mode === "manual") return own.cover.llm_model;
+    const f = await followChatModel();
+    return f.ok ? f.model : "";
+  };
+
   const cover = new CoverService(ctx as any, {
     ensureEngine,
     engineHealthy,
     llmBridgeUrl: () => llmBridge.url(),
+    llmModelFor: (own: OwnConfig) => effectiveLlmModel(own),
     log: (message: string) => {
       ctx.logger?.info?.(message);
       pushJobLog(message);
@@ -303,8 +353,11 @@ export function apply(ctx: Context): void {
       job: publicJob(),
       switching,
       llm: {
+        mode: own.cover.llm_mode,
         model: own.cover.llm_model,
         models: hostChatModels(ctx),
+        follow: await followChatModel(),
+        effective: await effectiveLlmModel(own),
       },
       parent_config: { exists: Boolean(parent), path: PARENT_CONFIG_FILE, error: parentError },
       paths: { own_data: OWN_DATA, parent_config: PARENT_CONFIG_FILE, scripts: join(HERE, "scripts"), views: join(HERE, "views") },
@@ -357,9 +410,10 @@ export function apply(ctx: Context): void {
     try {
       const body = await readJsonBody(req);
       const own: OwnConfig = await readOwn(ctx);
+      if (body?.mode !== undefined) own.cover.llm_mode = String(body.mode ?? "").trim() === "manual" ? "manual" : "follow";
       if (body?.model !== undefined) own.cover.llm_model = String(body.model ?? "").trim().slice(0, 200);
       await writeOwn(ctx, own);
-      ctx.logger?.info?.(`[voice-hub] 改词模型保存：${own.cover.llm_model || "（自动）"}`);
+      ctx.logger?.info?.(`[voice-hub] 改词模型保存：${own.cover.llm_mode === "manual" ? "手动 " + (own.cover.llm_model || "（第一个可用的）") : "跟随对话模型"}`);
       return replyJson(res, 200, { ok: true, data: { state: await buildState() } });
     } catch (error: any) {
       return replyJson(res, Number(error?.status) || 400, { ok: false, error: msgOf(error) });
@@ -550,7 +604,7 @@ export function apply(ctx: Context): void {
       if (job && job.status === "running") throw bad("上一首还在翻唱，等它结束再来", 409);
       if (switching) throw bad("正在切换设备，稍后再翻唱", 409);
       const mode: "cover" | "zh" = String(body?.mode || "cover") === "zh" ? "zh" : "cover";
-      const args: any = { song, voice: body?.voice, pitch: body?.pitch };
+      const args: any = { song, voice: body?.voice, pitch: body?.pitch, start_seconds: body?.start_seconds, preview_seconds: body?.preview_seconds };
       if (mode === "zh") {
         args.polish = body?.polish;
         args.lyrics = body?.lyrics;
@@ -666,6 +720,8 @@ export function apply(ctx: Context): void {
         voice: { type: "string", description: "音色名（见 cover_voices 的列表，如 furina、sandrone）" },
         pitch: { type: "integer", description: "变调半音数，默认 0；男歌女唱可以试 +3~+5，女歌男唱 -3~-5" },
         steps: { type: "integer", description: "扩散步数，默认 30；越大越细但越慢（10~60）" },
+        preview_seconds: { type: "integer", description: "只唱一段试听：取多少秒（上限 600）；省略或 0 = 整首。先试听片段满意再唱整首" },
+        start_seconds: { type: "integer", description: "试听片段的起点（秒），默认 0 = 从头" },
       },
       required: ["song"],
     },
@@ -690,6 +746,8 @@ export function apply(ctx: Context): void {
         pitch: { type: "integer", description: "整体升降调半音数，默认 0" },
         polish: { type: "boolean", description: "是否允许稍微润色中文歌词，默认 true；用户说「不要改词/忠实原意」时传 false" },
         lyrics: { type: "string", description: "可选：用户自己指定的中文歌词，每句用 | 或换行分隔，按顺序对应原曲各句" },
+        preview_seconds: { type: "integer", description: "只唱一段试听：取多少秒（上限 600）；省略或 0 = 整首。先试听片段满意再唱整首" },
+        start_seconds: { type: "integer", description: "试听片段的起点（秒），默认 0 = 从头" },
       },
       required: ["song"],
     },

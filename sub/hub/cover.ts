@@ -136,6 +136,14 @@ function clampInt(v: any, lo: number, hi: number, fallback: number): number {
   return Math.max(lo, Math.min(hi, Math.trunc(n)));
 }
 
+/** 片段试听：start_seconds 起点（秒，默认 0 = 从头）；preview_seconds 只取多少秒（0/省略 = 整首，上限 600）。 */
+function clipParams(args: any): { start: number; preview: number } {
+  const pos = (v: any) => { const x = Number(v); return Number.isFinite(x) && x > 0 ? Math.floor(x) : 0; };
+  const start = Math.min(36000, pos(args?.start_seconds));
+  const preview = Math.min(600, pos(args?.preview_seconds ?? args?.preview_sec));
+  return { start, preview };
+}
+
 // ── 设置解析 ────────────────────────────────────────────
 
 export type ResolvedCover = {
@@ -858,6 +866,8 @@ export type CoverHooks = {
   engineHealthy?: () => Promise<boolean>;
   /** 改词模型桥（宿主对话模型）的地址；替代 Ollama 地址。 */
   llmBridgeUrl?: () => Promise<string>;
+  /** 这一趟中文翻唱用哪个改词模型（跟随对话模型 / 手动选择，由 index.ts 解析）。 */
+  llmModelFor?: (own: OwnConfig) => Promise<string> | string;
   log?: (message: string, extra?: unknown) => void;
 };
 
@@ -894,6 +904,13 @@ export class CoverService {
         s.ollama = await this.hooks.llmBridgeUrl();
       } catch (error: any) {
         this.log(`[voice-hub] 改词模型桥不可用，中文改词会失败：${String(error?.message ?? error)}`);
+      }
+    }
+    if (this.hooks.llmModelFor) {
+      try {
+        s.llmModel = String((await this.hooks.llmModelFor(own)) ?? "").trim();
+      } catch (error: any) {
+        this.log(`[voice-hub] 改词模型解析失败：${String(error?.message ?? error)}`);
       }
     }
     return { own, parent, s };
@@ -1083,9 +1100,10 @@ export class CoverService {
       if (!refName) return `没有叫「${args?.voice}」的音色。可用：${names.join("、")}`;
       const pitch = clampInt(args?.pitch, -12, 12, 0);
       const steps = clampInt(args?.steps, 10, 60, 30);
+      const { start: clipStart, preview: clipSec } = clipParams(args);
       const voiceStem = basename(refName, extname(refName));
       const safeSong = song.stem.replace(/[^\w\u4e00-\u9fff.-]+/g, "_").slice(0, 60);
-      const outPath = join(s.outDir, `${safeSong}_${voiceStem}.wav`);
+      const outPath = join(s.outDir, `${safeSong}_${voiceStem}${clipSec ? "_片段" : ""}.wav`);
       this.log(`[voice-hub] 开始翻唱 ${song.path} -> ${outPath} (${refName})`);
       const started = Date.now();
       const run = await runProcess(s.python, [
@@ -1096,6 +1114,7 @@ export class CoverService {
         "--steps", String(steps),
         "--pitch", String(pitch),
         "--vocal-offset-db", String(s.vocalOffsetDb),
+        ...(clipSec || clipStart ? ["--start", String(clipStart), "--duration", String(clipSec)] : []),
       ], {
         env: childEnv(s, parent),
         timeoutMs: s.waitMs,
@@ -1115,7 +1134,8 @@ export class CoverService {
       const sizeMb = (await stat(final)).size / 1048576;
       const noAcc = run.output.includes("NO_ACCOMPANIMENT");
       this.log(`[voice-hub] 翻唱完成 ${final} (${sizeMb.toFixed(1)}MB, ${elapsed.toFixed(0)}s)`);
-      return `翻唱《${song.stem}》已完成（成品 ${sizeMb.toFixed(1)} MB，用时 ${elapsed.toFixed(0)} 秒）。`
+      return `翻唱《${song.stem}》${clipSec ? "试听片段" : ""}已完成（成品 ${sizeMb.toFixed(1)} MB，用时 ${elapsed.toFixed(0)} 秒）${clipSec ? `（片段：${clipStart} 秒起，取 ${clipSec} 秒）` : ""}。`
+        + (clipSec ? "这是试听片段，用户满意后可以去掉 preview_seconds 再唱整首。\n" : "")
         + "把下面这一行原样放进回复里，页面上会出现播放器：\n"
         + `[[voice:${sendPath}]]\n`
         + (noAcc ? "（注意：这首歌是清唱素材，本身没有伴奏，成品只有人声；可以换一首带伴奏的歌，或把同名伴奏文件放在歌曲旁边再唱。）\n" : "")
@@ -1143,8 +1163,9 @@ export class CoverService {
       const pitch = clampInt(args?.pitch, -12, 12, 0);
       const polish = args?.polish === undefined || args?.polish === null ? true : Boolean(args.polish);
       const lyricsArg = String(args?.lyrics ?? "").trim();
+      const { start: clipStart, preview: clipSec } = clipParams(args);
       const safeSong = song.stem.replace(/[^\w\u4e00-\u9fff.-]+/g, "_").slice(0, 60);
-      const outPath = join(s.outDir, `${safeSong}_中文翻唱_${voiceId}.wav`);
+      const outPath = join(s.outDir, `${safeSong}_中文翻唱_${voiceId}${clipSec ? "_片段" : ""}.wav`);
 
       // 中文翻唱要逐句调嗓子 /tts：先确保引擎在跑，翻唱过程中由 caretaker 负责被脚本结束后拉回来。
       try {
@@ -1166,6 +1187,7 @@ export class CoverService {
       ];
       if (lyricsArg) cmd.push("--text", lyricsArg);
       else if (!polish) cmd.push("--no-polish");
+      if (clipSec || clipStart) cmd.push("--start", String(clipStart), "--duration", String(clipSec));
       this.log(`[voice-hub] 开始中文翻唱 ${song.path} -> ${outPath} (${voiceLabel}, polish=${polish})`);
       const started = Date.now();
       const run = await runProcess(s.python, cmd, {
@@ -1197,7 +1219,8 @@ export class CoverService {
       const sendPath = await this.compressForSend(s, parent, final);
       const sizeMb = (await stat(final)).size / 1048576;
       this.log(`[voice-hub] 中文翻唱完成 ${final} (${sizeMb.toFixed(1)}MB, ${elapsed.toFixed(0)}s)`);
-      let reply = `中文翻唱《${song.stem}》已完成（成品 ${sizeMb.toFixed(1)} MB，用时 ${elapsed.toFixed(0)} 秒）。`
+      let reply = `中文翻唱《${song.stem}》${clipSec ? "试听片段" : ""}已完成（成品 ${sizeMb.toFixed(1)} MB，用时 ${elapsed.toFixed(0)} 秒）${clipSec ? `（片段：${clipStart} 秒起，取 ${clipSec} 秒）` : ""}。`
+        + (clipSec ? "这是试听片段，用户满意后可以去掉 preview_seconds 再唱整首。\n" : "")
         + "把下面这一行原样放进回复里，页面上会出现播放器：\n"
         + `[[voice:${sendPath}]]\n`;
       if (noAcc) reply += "（注意：这首歌是清唱素材，本身没有伴奏，成品只有人声；可以换一首带伴奏的歌，或把同名伴奏文件放在歌曲旁边再唱。）\n";
