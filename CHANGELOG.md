@@ -1,5 +1,10 @@
 # 变更日志
 
+## 0.8.11
+
+- 翻唱子插件拆出：嗓子不再内置翻唱（`sub/hub/` 移除，`plugin.yaml` 去掉 `sub: [hub]` 和 `console.groupChildren`）。安装顺序改为「先装嗓子，再装翻唱子插件（完整 ID `voice-gsv/hub`，0.3.10）」
+- 新增 `公开接口约定-翻唱.md`：嗓子给翻唱的公开接口（`voice.tone` 服务 apiVersion 1.0.0、`data/config.json` 字段、引擎 HTTP 端点、浏览器共享键）、向后兼容约定和冒烟清单；README 的子插件一节改成单独安装并指向它
+
 ## 0.8.10
 
 - 翻唱失败路径审查修复（19 组，Codex 审查 + 人工复跑）

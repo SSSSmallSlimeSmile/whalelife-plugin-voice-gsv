@@ -1,8 +1,5 @@
 id: voice-gsv
 name: 嗓子 · GSV
-description: 语音一套管完：gsv.cpp 引擎启停 + 合成 + 念出来（清洗分段、自动念、聊天页「念」按钮、参考音检查、音色库回填、打开文件夹；独立「部署」分页：十七项检查 / 下载入口 / 本地包安装；前端四个目录变量、就绪看 /health、停服务按可执行文件路径认归属）；语音规则 + 语音标记清洗（/api/clean、工具 voice_clean；规则默认关）；子插件「翻唱」（sub/hub）：设置面板 + CPU/GPU 运行设备切换、翻唱（曲库没有时先搜 B 站再搜音乐台下载后翻唱）
-version: 0.8.10
+description: 语音一套管完：gsv.cpp 引擎启停 + 合成 + 念出来（清洗分段、自动念、聊天页「念」按钮、参考音检查、音色库回填、打开文件夹；独立「部署」分页：十七项检查 / 下载入口 / 本地包安装；前端四个目录变量、就绪看 /health、停服务按可执行文件路径认归属）；语音规则 + 语音标记清洗（/api/clean、工具 voice_clean；规则默认关）；翻唱子插件（voice-gsv/hub）不内置：先装嗓子，再单独装翻唱子插件；接口见 公开接口约定-翻唱.md
+version: 0.8.11
 apiVersion: "1"
-sub: [hub]
-console:
-  groupChildren: true

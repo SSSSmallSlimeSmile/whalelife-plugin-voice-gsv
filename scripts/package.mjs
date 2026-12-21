@@ -24,7 +24,7 @@ const source = root;
 
 const SENSITIVE_FILE = /^(?:credentials?|cookies?|secrets?|tokens?)(?:\.(?:json|txt|ya?ml|sqlite|db))?$|^(?:id_rsa|id_ecdsa|id_ed25519)$|\.(?:key|pfx|p12|ppk|jks|kdbx|sqlite|db|log|wlpkg\.gz)$/i;
 const DROP_SEGMENTS = new Set(['data', '.tmp', 'tests', '.artifacts', 'node_modules', '.git', 'f9']);
-const TOP_DROP = new Set(['scripts', ...DROP_SEGMENTS]); // 顶层的 scripts 是开发脚本，不带；子插件 sub/hub/scripts 要带
+const TOP_DROP = new Set(['scripts', ...DROP_SEGMENTS]); // 顶层的 scripts 是开发脚本，不带
 
 function keep(rel) {
   const parts = rel.split('/');

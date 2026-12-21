@@ -10,7 +10,9 @@
 
 ## 子插件：翻唱（voice-gsv/hub）
 
-随嗓子一起安装的子插件（`plugins/voice-gsv/sub/hub/`，完整 ID `voice-gsv/hub`，v0.3.0），由 AstrBot 三合一插件 `astrbot_plugin_voice_hub` 移植而来。设置页在侧边栏「翻唱」（`/plugins/voice-gsv/hub/settings`），也可以停用子插件、不影响嗓子本体。
+**先装嗓子，再装翻唱子插件。** 翻唱（`plugins/voice-gsv/sub/hub/`，完整 ID `voice-gsv/hub`，v0.3.10）不再随嗓子发行包内置，要在插件商店单独安装；没有嗓子用不了。它早先由 AstrBot 三合一插件 `astrbot_plugin_voice_hub` 移植而来。设置页在侧边栏「翻唱」（`/plugins/voice-gsv/hub/settings`），停用或卸载子插件都不影响嗓子本体。
+
+子插件用到的嗓子接口（`voice.tone` 服务 apiVersion `1.0.0`、`data/config.json` 字段、引擎 HTTP 端点、浏览器共享的 localStorage 键）、向后兼容约定和冒烟清单，写在[公开接口约定-翻唱.md](公开接口约定-翻唱.md)。
 
 - **嗓子设置面板**：参考音 / 参考文本 / 参考语种 / 输出语种 / 语速 / 采样步数 + 合成参数（temperature、top_k、top_p、cfg_rate、repetition_penalty、fragment_interval、seed、text_split_method）+ 合成试听 + 参考音试听。参考音与合成参数保存时写回嗓子配置（写前备份到 `sub/hub/data/backups/`）并调引擎 `/change_refer`；本子插件的参数存在 `sub/hub/data/config.json`。
 - **运行设备切换（CPU / GPU）**：改写嗓子配置 `gsv.args` 里的 `--device` / `--threads`（写前备份）→ 停旧引擎 → 叫嗓子按需拉起新引擎 → 等 `/health` 就绪 → 同步默认参考音。`gpu` 走 Vulkan，显存不够起不来时切回 CPU 即可。
