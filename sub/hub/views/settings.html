@@ -235,7 +235,7 @@ audio{width:100%;margin-top:8px}
         </div>
         <div class="row2">
           <label class="field"><span>变调半音 <em>男歌女唱 +3~+5，女歌男唱 -3~-5</em></span><input id="cv-pitch" type="number" min="-12" max="12" step="1" value="0"></label>
-          <label class="field"><span>扩散步数 <em>默认 30，越大越细但越慢（10–60）</em></span><input id="cv-steps" type="number" min="10" max="60" step="1" value="30"></label>
+          <label class="field"><span>扩散步数 <em>默认 50，越大越细但越慢（10–60）</em></span><input id="cv-steps" type="number" min="10" max="60" step="1" value="50"></label>
         </div>
         <div class="hr sep"></div>
         <h3 class="sub-h">唱哪一段 <small>整首 / 手动片段 / 自动找高潮</small></h3>
@@ -258,6 +258,9 @@ audio{width:100%;margin-top:8px}
         </div>
         <div class="row2">
           <label class="field"><span>换声前去混响 <em>0 = 关（0~1）；人声发糊、尾巴长时试 0.3~0.5</em></span><input id="cv-dereverb" type="number" min="0" max="1" step="0.05"></label>
+          <label class="field"><span>音色引导强度（CFG） <em>默认 0.5（0~1.5）；高了更像参考音但旋律线容易发机械</em></span><input id="cv-cfg-rate" type="number" min="0" max="1.5" step="0.05" value="0.5"></label>
+        </div>
+        <div class="row2">
           <div class="field"><span>换声开关 <em>f0：跟随原唱音高；自动调音：音高中位数对齐原唱；自动对齐：换声后对照原唱修正时间偏移</em></span>
             <div class="checkrow">
               <label class="check"><input type="checkbox" id="cv-f0"><span>跟随原唱音高（f0）</span></label>
@@ -590,6 +593,7 @@ audio{width:100%;margin-top:8px}
       setv("cv-vocal-offset", cp.vocalOffsetDb);
       setv("cv-normalize", cp.normalizeLufs);
       setv("cv-dereverb", cp.dereverb);
+      setv("cv-cfg-rate", cp.cfgRate);
       var setc = function (id, v) { var el = $(id); if (el) el.checked = !!v; };
       setc("cv-f0", cp.f0Condition);
       setc("cv-autof0", cp.autoF0Adjust);
@@ -925,7 +929,7 @@ audio{width:100%;margin-top:8px}
     var song = $("cv-song").value.trim();
     var batch = ($("cv-batch").value || "").split(/\r?\n/).map(function (x) { return x.trim(); }).filter(Boolean);
     if (!song && !batch.length) { notice("先填歌名。", "warn"); return; }
-    var body = { voice: $("cv-voice").value, pitch: Number($("cv-pitch").value) || 0, steps: Number($("cv-steps").value) || 30 };
+    var body = { voice: $("cv-voice").value, pitch: Number($("cv-pitch").value) || 0, steps: Number($("cv-steps").value) || 50 };
     if (batch.length) body.songs = batch; else body.song = song;
     if ($("cv-remix").checked) body.remix_only = true;
     if ($("cv-chorus").checked) {
@@ -966,6 +970,7 @@ audio{width:100%;margin-top:8px}
         vocal_offset_db: Number($("cv-vocal-offset").value),
         normalize_lufs: Number($("cv-normalize").value) || 0,
         dereverb: Number($("cv-dereverb").value) || 0,
+        cfg_rate: (Number($("cv-cfg-rate").value) || 0),
         f0_condition: $("cv-f0").checked,
         auto_f0_adjust: $("cv-autof0").checked,
         auto_align: $("cv-autoalign").checked,
@@ -1264,7 +1269,7 @@ audio{width:100%;margin-top:8px}
   $("ref-player").addEventListener("error", function () { notice("这个参考音放不了：可能不在嗓子允许的 refs 目录里，或不是有效的 wav。", "warn"); });
   $("btn-cv-sing").addEventListener("click", startSing);
   if ($("btn-cv-savecfg")) $("btn-cv-savecfg").addEventListener("click", saveCoverCfg);
-  ["cv-vocal-offset", "cv-normalize", "cv-dereverb", "cv-f0", "cv-autof0", "cv-autoalign", "cv-keepbacking", "cv-preprocess", "cv-fp16"].forEach(function (id) {
+  ["cv-vocal-offset", "cv-normalize", "cv-dereverb", "cv-cfg-rate", "cv-f0", "cv-autof0", "cv-autoalign", "cv-keepbacking", "cv-preprocess", "cv-fp16"].forEach(function (id) {
     var el = $(id);
     if (!el) return;
     var onEdit = function () { coverCfgDirty = true; };
