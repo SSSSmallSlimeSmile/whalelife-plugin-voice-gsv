@@ -89,6 +89,20 @@ audio{width:100%;margin-top:8px}
 .jobrow .jmsg{color:var(--muted);font-size:12px;flex:1;min-width:80px;word-break:break-word}
 .jobrow .btn{padding:4px 10px;font-size:12px}
 .jobs .jhead{font-size:12.5px;color:var(--muted);margin:4px 0 0}
+.hub-page [hidden]{display:none!important}
+.hub-tabs{display:inline-flex;gap:2px;padding:2px;border:1px solid var(--line);border-radius:10px;background:var(--soft);margin:0 0 14px}
+.hub-tab{appearance:none;border:0;background:transparent;color:var(--muted);font:inherit;font-size:13.5px;padding:7px 20px;border-radius:8px;cursor:pointer;font-family:inherit}
+.hub-tab:hover{color:var(--ink)}
+.hub-tab.on{background:var(--accent);color:var(--accent-ink);font-weight:600}
+.lib-row{display:flex;gap:8px;align-items:center;padding:6px 10px;border:1px solid var(--line);border-radius:9px;background:var(--soft);font-size:13px;margin:6px 0;word-break:break-all}
+.lib-row .lp{flex:1;min-width:0}
+.lib-row .btn{padding:4px 10px;font-size:12px}
+.lib-list{margin:8px 0 0;display:flex;flex-direction:column;gap:6px}
+.lib-item{display:flex;gap:8px;align-items:center;padding:6px 10px;border:1px solid var(--line);border-radius:9px;background:var(--paper);font-size:13px}
+.lib-item .ln{flex:1;min-width:0;word-break:break-all}
+.lib-item .lm{color:var(--muted);font-size:12px;white-space:nowrap}
+.lib-item .btn{padding:4px 10px;font-size:12px}
+.chip:disabled{opacity:.7;cursor:default}
 </style>
 </head>
 <body>
@@ -117,7 +131,12 @@ audio{width:100%;margin-top:8px}
 
   <!--__HUB_MESSAGE__-->
 
-  <div class="grid">
+  <div class="hub-tabs" role="tablist" aria-label="翻唱 / 曲库">
+    <button type="button" class="hub-tab on" id="tab-cover" data-tab="cover">翻唱</button>
+    <button type="button" class="hub-tab" id="tab-library" data-tab="library">曲库</button>
+  </div>
+
+  <div class="grid" id="pg-cover">
     <!-- ───────────── 左列 ───────────── -->
     <div class="col">
       <section class="card">
@@ -204,6 +223,10 @@ audio{width:100%;margin-top:8px}
           <label class="field"><span>片段起点（秒） <em>只唱一段试听时用；留空 = 从头</em></span><input id="cv-start" type="number" min="0" max="36000" step="1" placeholder="0"></label>
           <label class="field"><span>片段时长（秒） <em>先试听片段再唱整首；留空或 0 = 整首（最多 600）</em></span><input id="cv-preview" type="number" min="0" max="600" step="1" placeholder="整首"></label>
         </div>
+        <div class="row2">
+          <label class="check"><input type="checkbox" id="cv-chorus"><span>只唱高潮 <em>自动找副歌那一小段（最响、旋律重复出现的部分）；勾上后忽略上面的起点/时长，不用猜几分几秒</em></span></label>
+          <label class="field"><span>高潮时长（秒） <em>勾了「只唱高潮」才用；默认 30（15–60）</em></span><input id="cv-chorus-sec" type="number" min="15" max="60" step="1" placeholder="30"></label>
+        </div>
         <label class="check"><input type="checkbox" id="cv-remix"><span>只重混音 <em>复用上次唱好的干声和伴奏，不重新分离/换声/合成；改了混音参数（人声相对伴奏的响度）后想快速重出成品时勾</em></span></label>
         <label class="check"><input type="checkbox" id="cv-keepbacking" disabled><span>和声保留 <em>把和声从人声里拆出来原样保留（不换声），和声不会被染成同一把嗓子；需要 audio_separator，额外耗时十几秒到几十秒、内存占用更高</em></span></label>
         <p class="hub-hint" id="cv-kb-info"></p>
@@ -238,6 +261,63 @@ audio{width:100%;margin-top:8px}
         <div id="cv-jobs" class="jobs" hidden></div>
         <p class="hub-hint">普通翻唱整首约 3~5 分钟（先填片段时长试听，约几十秒出结果）；一次只能唱一首。B 站下载用 yt-dlp（只有带 <code>yt_dlp</code> 的 Python 能用），GD 音乐台走 <code>music-api.gdstudio.xyz</code> 兜底；纯音乐/伴奏/无人声版本会被过滤掉。</p>
       </section>
+    </div>
+  </div>
+
+  <div id="pg-library" hidden>
+    <div class="grid">
+      <div class="col">
+        <section class="card">
+          <h2>本地歌曲文件夹 <small>翻唱前先在这里的曲库里找歌 · 可录入多个文件夹（QQ音乐 / 网易云音乐 / 本地音乐）</small></h2>
+          <p class="hub-hint" id="lib-summary">读取中…</p>
+          <div id="lib-dirs"></div>
+          <div class="row">
+            <input id="lib-add" type="text" placeholder="粘贴文件夹路径，例如 K:/mp3 或 C:/Users/.../Music/CloudMusic" style="flex:1;min-width:200px">
+            <button class="btn" id="btn-lib-add" type="button">添加文件夹</button>
+            <button class="btn ghost" id="btn-lib-rescan" type="button">重新扫描</button>
+          </div>
+          <p class="hub-hint" id="lib-add-info"></p>
+          <div class="hr"></div>
+          <p class="hub-hint">常见音乐软件的默认文件夹（本机已找到的，点一下加进曲库；已加入的会标出来）：</p>
+          <div class="chips" id="lib-presets"></div>
+          <p class="hub-hint">支持 mp3 / wav / flac / m4a / ogg / wma / aac / opus / ape，递归扫描子文件夹。</p>
+        </section>
+        <section class="card">
+          <h2>曲库检索 <small>翻唱前先搜本地有没有；本地没有再去网上找</small></h2>
+          <div class="row">
+            <input id="lib-q" type="text" placeholder="歌名（可只写一部分，如：牵丝戏）" style="flex:1;min-width:200px">
+            <button class="btn primary" id="btn-lib-search" type="button">搜曲库</button>
+            <button class="btn" id="btn-lib-online" type="button">上网找</button>
+          </div>
+          <label class="check"><input type="checkbox" id="lib-search-online" checked><span>本地没命中时自动列出网上候选 <em>只列候选；点「下载」才真的下载</em></span></label>
+          <p class="hub-hint" id="lib-search-info"></p>
+          <div class="lib-list" id="lib-local-list"></div>
+          <div class="hr"></div>
+          <p class="hub-hint" id="lib-online-title"></p>
+          <div class="lib-list" id="lib-online-list"></div>
+        </section>
+      </div>
+      <div class="col">
+        <section class="card">
+          <h2>在线找歌设置 <small>本地曲库搜不到时，去网上找带人声歌词的版本</small></h2>
+          <label class="check"><input type="checkbox" id="lib-autodl"><span>自动上网找歌 <em>翻唱 / 下载时曲库里没有（或只有纯音乐 / 伴奏），就自动上网找并下载</em></span></label>
+          <div class="row2">
+            <label class="field"><span>在线来源 <em>先试哪个</em></span>
+              <select id="lib-source">
+                <option value="auto">自动（B 站优先 → GD 音乐台兜底）</option>
+                <option value="bili">只搜 B 站（yt-dlp）</option>
+                <option value="gd">只搜 GD 音乐台（网易云 / QQ音乐 / 酷我 / 酷狗 / 咪咕）</option>
+              </select>
+            </label>
+            <label class="field"><span>下载保存到 <em>留空 = 曲库第一个文件夹下的「新增」</em></span><input id="lib-dl-dir" type="text" placeholder="例如 K:/mp3/新增"></label>
+          </div>
+          <div class="row">
+            <button class="btn primary" id="btn-lib-save" type="button">保存在线设置</button>
+            <span class="hub-hint" id="lib-save-info"></span>
+          </div>
+          <p class="hub-hint">纯音乐 / 伴奏 / 无人声版本会被过滤掉（标题关键词 + Whisper 歌词检测）；下载后自动进入曲库，翻唱时就能搜到。</p>
+        </section>
+      </div>
     </div>
   </div>
   </div>
@@ -322,6 +402,7 @@ audio{width:100%;margin-top:8px}
     }
     fillPanel();
     fillCover();
+    fillLibrary();
   }
 
   var testVoice = "";
@@ -733,8 +814,13 @@ audio{width:100%;margin-top:8px}
     var body = { voice: $("cv-voice").value, pitch: Number($("cv-pitch").value) || 0, steps: Number($("cv-steps").value) || 30 };
     if (batch.length) body.songs = batch; else body.song = song;
     if ($("cv-remix").checked) body.remix_only = true;
-    var _pv = Number($("cv-preview").value) || 0;
-    if (_pv > 0) { body.preview_seconds = _pv; body.start_seconds = Number($("cv-start").value) || 0; }
+    if ($("cv-chorus").checked) {
+      body.chorus = true;
+      body.chorus_seconds = Math.max(15, Math.min(60, Number($("cv-chorus-sec").value) || 30));
+    } else {
+      var _pv = Number($("cv-preview").value) || 0;
+      if (_pv > 0) { body.preview_seconds = _pv; body.start_seconds = Number($("cv-start").value) || 0; }
+    }
     var btn = $("btn-cv-sing");
     btn.disabled = true;
     try {
@@ -796,6 +882,194 @@ audio{width:100%;margin-top:8px}
     }
   }
 
+  // ── 曲库板块 ──────────────────────────────────────────
+  var libDirty = false;
+  var libState = null;
+
+  function fillLibrary() {
+    var c = (S && S.cover) || {};
+    if (c.error) { setText("lib-summary", "翻唱状态读取失败：" + c.error); return; }
+    var info = c.songDirInfo || [];
+    setText("lib-summary", "曲库共 " + (c.songs == null ? "-" : c.songs) + " 首 · 扫描目录 " + info.length + " 个");
+    var box = $("lib-dirs");
+    if (box) {
+      box.innerHTML = "";
+      if (!info.length) box.innerHTML = '<p class="hub-hint">还没有录入任何文件夹，先在下面添加（或点常见文件夹）。</p>';
+      info.forEach(function (d) {
+        var row = document.createElement("div");
+        row.className = "lib-row";
+        var sp = document.createElement("span");
+        sp.className = "lp";
+        sp.textContent = d.path + (d.exists ? "" : " （不存在）");
+        if (!d.exists) sp.title = "这个文件夹不存在，扫描时会跳过";
+        row.appendChild(sp);
+        var b = document.createElement("button");
+        b.type = "button"; b.className = "btn ghost"; b.textContent = "移除";
+        b.addEventListener("click", function () { libDirs({ remove: d.path }, "已从曲库移除：" + d.path); });
+        row.appendChild(b);
+        box.appendChild(row);
+      });
+    }
+    var pbox = $("lib-presets");
+    if (pbox) {
+      pbox.innerHTML = "";
+      var added = info.map(function (d) { return String(d.path).toLowerCase(); });
+      var found = (c.dirPresets || []).filter(function (x) { return x.exists; });
+      if (!found.length) pbox.innerHTML = '<span class="hub-hint">本机常见位置没找到音乐软件的文件夹，手动粘贴路径吧。</span>';
+      found.forEach(function (x) {
+        var b = document.createElement("button");
+        b.type = "button";
+        b.className = "chip";
+        var already = added.indexOf(String(x.path).toLowerCase()) >= 0;
+        b.textContent = x.label + " · " + x.path + (already ? "（已加入）" : "");
+        b.title = x.path;
+        if (already) b.disabled = true;
+        else b.addEventListener("click", function () { libDirs({ add: x.path }, "已添加曲库文件夹：" + x.path); });
+        pbox.appendChild(b);
+      });
+    }
+    if (!libDirty) {
+      var ad = $("lib-autodl"); if (ad) ad.checked = c.autoDownload !== false;
+      var ls = $("lib-source"); if (ls) ls.value = c.downloadSource || "auto";
+      var dd = $("lib-dl-dir"); if (dd) dd.value = c.downloadDir || "";
+    }
+  }
+
+  async function libDirs(body, okMsg) {
+    try {
+      var j = await post("/api/library/dirs", body);
+      if (j.data && j.data.state) { S = j.data.state; render(); }
+      fillLibrary();
+      if (okMsg) notice(okMsg, "ok");
+      return true;
+    } catch (e) {
+      notice("曲库文件夹：" + e.message, "err");
+      setText("lib-add-info", e.message);
+      return false;
+    }
+  }
+
+  async function libAddFromInput() {
+    var v = ($("lib-add").value || "").trim();
+    if (!v) { notice("先填要添加的文件夹路径。", "warn"); return; }
+    if (await libDirs({ add: v }, "已添加曲库文件夹并重新扫描。")) {
+      $("lib-add").value = "";
+      setText("lib-add-info", "已添加：" + v);
+    }
+  }
+
+  async function libRescan() {
+    try { await refresh(true); } catch (e) { /* 忽略 */ }
+    fillLibrary();
+    setText("lib-add-info", "已重新读取曲库状态。");
+    notice("曲库已重新读取（扫描最多缓存 60 秒，刚加的文件夹马上能看到）。", "info");
+  }
+
+  async function libSaveSettings() {
+    var btn = $("btn-lib-save"); btn.disabled = true;
+    try {
+      var j = await post("/api/library/settings", {
+        auto_download: $("lib-autodl").checked,
+        download_source: $("lib-source").value,
+        download_dir: $("lib-dl-dir").value.trim()
+      });
+      libDirty = false;
+      if (j.data && j.data.state) { S = j.data.state; render(); }
+      fillLibrary();
+      setText("lib-save-info", "已保存");
+      notice("在线找歌设置已保存。", "ok");
+    } catch (e) {
+      notice("保存在线设置失败：" + e.message, "err");
+      setText("lib-save-info", "保存失败");
+    } finally { btn.disabled = false; }
+  }
+
+  function libRenderRows(list, kind) {
+    var box = $(kind === "local" ? "lib-local-list" : "lib-online-list");
+    if (!box) return;
+    box.innerHTML = "";
+    (list || []).forEach(function (r) {
+      var row = document.createElement("div");
+      row.className = "lib-item";
+      var nm = document.createElement("span");
+      nm.className = "ln";
+      var meta = document.createElement("span");
+      meta.className = "lm";
+      var b = document.createElement("button");
+      b.type = "button"; b.className = "btn";
+      if (kind === "local") {
+        nm.textContent = r.stem;
+        meta.textContent = fmtBytes(r.size);
+        b.textContent = "用来翻唱";
+        b.addEventListener("click", function () {
+          $("cv-song").value = r.stem;
+          showTab("cover");
+          notice("已把《" + r.stem + "》填进翻唱页的「歌名」，调好音色后点开始翻唱。", "info");
+        });
+      } else {
+        var tag = r.kind === "bili" ? "B站" : ("GD·" + (r.source || "音乐台"));
+        nm.textContent = "[" + tag + "] " + (r.title || r.name || "") + (r.artist ? " — " + r.artist : "");
+        meta.textContent = r.duration ? (Math.floor(r.duration / 60) + ":" + String(r.duration % 60).padStart(2, "0")) : "";
+        b.textContent = "下载";
+        b.addEventListener("click", function () { libFetchCandidate(r, b); });
+      }
+      row.appendChild(nm); row.appendChild(meta); row.appendChild(b);
+      box.appendChild(row);
+    });
+  }
+
+  async function libSearch(forceOnline) {
+    var q = ($("lib-q").value || "").trim();
+    if (!q) { notice("先在「曲库检索」里填歌名。", "warn"); return; }
+    var btn = $(forceOnline ? "btn-lib-online" : "btn-lib-search");
+    btn.disabled = true;
+    setText("lib-search-info", forceOnline ? "正在上网找…" : "正在搜曲库…");
+    try {
+      var j = await post("/api/library/search", { query: q, online: $("lib-search-online").checked, force_online: !!forceOnline });
+      var d = j.data || {};
+      libState = d;
+      var local = d.local || [], onlineRows = d.online || [];
+      libRenderRows(local, "local");
+      libRenderRows(onlineRows, "online");
+      setText("lib-search-info", "本地匹配 " + local.length + " 首（曲库共 " + (d.total == null ? "-" : d.total) + " 首）"
+        + (onlineRows.length ? " · 网上候选 " + onlineRows.length + " 个" : "")
+        + (!d.hit && !onlineRows.length && !forceOnline ? " · 本地没有直接命中；勾上「自动列出网上候选」或点「上网找」" : ""));
+      setText("lib-online-title", onlineRows.length ? "网上候选（点「下载」存进曲库；在线来源：" + (d.source || "auto") + "）" : "");
+    } catch (e) {
+      notice("曲库检索失败：" + e.message, "err");
+      setText("lib-search-info", "检索失败：" + e.message);
+    } finally { btn.disabled = false; }
+  }
+
+  async function libFetchCandidate(cand, btn) {
+    var q = ($("lib-q").value || "").trim();
+    btn.disabled = true;
+    btn.textContent = "下载中…";
+    try {
+      var j = await post("/api/library/fetch", { candidate: cand, query: q });
+      setText("lib-search-info", j.text || "下载完成");
+      notice(j.text || "下载完成", "ok");
+      btn.textContent = "已下载";
+      refresh(true);
+    } catch (e) {
+      notice("下载失败：" + e.message, "err");
+      setText("lib-search-info", "下载失败：" + e.message);
+      btn.disabled = false;
+      btn.textContent = "下载";
+    }
+  }
+
+  function showTab(tab) {
+    var t = tab === "library" ? "library" : "cover";
+    $("pg-cover").hidden = t !== "cover";
+    $("pg-library").hidden = t !== "library";
+    Array.prototype.forEach.call(document.querySelectorAll(".hub-tab"), function (b) {
+      b.classList.toggle("on", b.getAttribute("data-tab") === t);
+    });
+    try { localStorage.setItem("voicehub.tab", t); } catch (e) { /* 隐私模式就算了 */ }
+    if (t === "library") fillLibrary();
+  }
+
   // ── 绑定 ──────────────────────────────────────────────
   var PANEL_INPUTS = ["f-temperature", "f-top_k", "f-top_p", "f-cfg_rate", "f-repetition_penalty", "f-seed", "f-text_split_method"];
   PANEL_INPUTS.forEach(function (id) {
@@ -851,7 +1125,27 @@ audio{width:100%;margin-top:8px}
   $("btn-cv-voices").addEventListener("click", function () {
     coverCall("/api/cover/voices", {}, "btn-cv-voices", "查看音色");
   });
+  Array.prototype.forEach.call(document.querySelectorAll(".hub-tab"), function (b) {
+    b.addEventListener("click", function () { showTab(b.getAttribute("data-tab")); });
+  });
+  $("btn-lib-add").addEventListener("click", libAddFromInput);
+  $("btn-lib-rescan").addEventListener("click", libRescan);
+  $("btn-lib-save").addEventListener("click", libSaveSettings);
+  $("btn-lib-search").addEventListener("click", function () { libSearch(false); });
+  $("btn-lib-online").addEventListener("click", function () { libSearch(true); });
+  $("lib-q").addEventListener("keydown", function (ev) { if (ev.key === "Enter") { ev.preventDefault(); libSearch(false); } });
+  $("lib-add").addEventListener("keydown", function (ev) { if (ev.key === "Enter") { ev.preventDefault(); libAddFromInput(); } });
+  ["lib-autodl", "lib-source", "lib-dl-dir"].forEach(function (id) {
+    var el = $(id);
+    if (!el) return;
+    var onEdit = function () { libDirty = true; };
+    el.addEventListener("input", onEdit);
+    el.addEventListener("change", onEdit);
+  });
 
+  var savedTab = "cover";
+  try { savedTab = localStorage.getItem("voicehub.tab") || "cover"; } catch (e) { /* 隐私模式就算了 */ }
+  showTab(savedTab);
   if (S) {
     render();
     if (S.job && S.job.status === "running") startPoll();

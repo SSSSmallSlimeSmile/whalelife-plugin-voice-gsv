@@ -28,7 +28,7 @@ import { deviceInfo, engineSnapshot, getLastSwitch, isReady, spawnEngineDirect, 
 import { renderSettingsHtml } from "./ui.ts";
 
 const BASE = "/plugins/voice-gsv/hub";
-const VERSION = "0.3.4";
+const VERSION = "0.3.5";
 const LANGS = new Set(["auto", "zh", "en", "ja", "ko", "yue"]);
 
 type Job = {
@@ -735,6 +735,104 @@ export function apply(ctx: Context): void {
     }
   });
 
+  // ── 曲库 API ─────────────────────────────────────────────
+  const splitSongDirs = (own: OwnConfig): string[] =>
+    String(own.cover.song_dirs || "").split(";").map((x) => x.trim()).filter(Boolean);
+  const normDirs = (list: string[]): string[] => {
+    const out: string[] = [];
+    const seen = new Set<string>();
+    for (const raw of list) {
+      const p = String(raw ?? "").trim().replace(/^"|"$/g, "").replace(/^'|'$/g, "");
+      if (!p) continue;
+      let abs = p;
+      try { abs = resolve(p); } catch { continue; }
+      const k = abs.toLowerCase();
+      if (seen.has(k)) continue;
+      seen.add(k);
+      out.push(abs);
+      if (out.length >= 20) break;
+    }
+    return out;
+  };
+
+  // 曲库文件夹：body { dirs: [...] } 整份替换，或 { add: 路径 } 加一个，或 { remove: 路径 } 删一个
+  ctx.web.api(`${BASE}/api/library/dirs`, async (req: any, res: any) => {
+    try {
+      const body = await readJsonBody(req);
+      const own: OwnConfig = await readOwn(ctx);
+      let dirs = splitSongDirs(own);
+      if (Array.isArray(body?.dirs)) {
+        dirs = normDirs(body.dirs.map(String));
+      } else if (typeof body?.add === "string" && body.add.trim()) {
+        const p = body.add.trim().replace(/^"|"$/g, "");
+        if (!existsSync(p)) throw bad(`这个文件夹不存在：${p}`);
+        dirs = normDirs([...dirs, p]);
+      } else if (typeof body?.remove === "string" && body.remove.trim()) {
+        const rm = resolve(body.remove.trim()).toLowerCase();
+        dirs = normDirs(dirs.filter((d) => resolve(d).toLowerCase() !== rm));
+      } else {
+        throw bad("要给 dirs（整份列表）、add（加一个文件夹）或 remove（删一个文件夹）");
+      }
+      own.cover = normalizeCover({ ...own.cover, song_dirs: dirs.join(";") }, own.cover);
+      await writeOwn(ctx, own);
+      ctx.logger?.info?.(`[voice-hub] 曲库文件夹保存：${dirs.length} 个`);
+      return replyJson(res, 200, { ok: true, data: { dirs, state: await buildState() } });
+    } catch (error: any) {
+      return replyJson(res, Number(error?.status) || 400, { ok: false, error: msgOf(error) });
+    }
+  });
+
+  // 在线找歌设置：body { download_source, auto_download, download_dir }
+  ctx.web.api(`${BASE}/api/library/settings`, async (req: any, res: any) => {
+    try {
+      const body = await readJsonBody(req);
+      const own: OwnConfig = await readOwn(ctx);
+      const patch: any = {};
+      if (body && "download_source" in body) {
+        const v = String(body.download_source || "").toLowerCase();
+        if (!["auto", "bili", "gd"].includes(v)) throw bad("在线来源只能是 auto / bili / gd");
+        patch.download_source = v;
+      }
+      if (body && "auto_download" in body) patch.auto_download = body.auto_download === true || body.auto_download === "true" || body.auto_download === 1;
+      if (body && "download_dir" in body) patch.download_dir = String(body.download_dir || "").trim();
+      if (!Object.keys(patch).length) throw bad("没有要保存的项（download_source / auto_download / download_dir）");
+      own.cover = normalizeCover({ ...own.cover, ...patch }, own.cover);
+      await writeOwn(ctx, own);
+      ctx.logger?.info?.(`[voice-hub] 曲库在线设置保存：${Object.keys(patch).join(",")}`);
+      return replyJson(res, 200, { ok: true, data: { state: await buildState() } });
+    } catch (error: any) {
+      return replyJson(res, Number(error?.status) || 400, { ok: false, error: msgOf(error) });
+    }
+  });
+
+  // 曲库检索：body { query, online?, force_online? } —— 先搜本地，本地没命中（或 force_online）时列出网上候选
+  ctx.web.api(`${BASE}/api/library/search`, async (req: any, res: any) => {
+    try {
+      const body = await readJsonBody(req);
+      const query = String(body?.query ?? "").trim();
+      if (!query) throw bad("要搜哪首歌？请填歌名");
+      const online = body?.online !== false;
+      const forceOnline = body?.force_online === true;
+      const data = await cover.librarySearch(query, online, forceOnline);
+      return replyJson(res, 200, { ok: true, data });
+    } catch (error: any) {
+      return replyJson(res, Number(error?.status) || 500, { ok: false, error: msgOf(error) });
+    }
+  });
+
+  // 下载曲库检索里选中的候选：body { candidate, query }
+  ctx.web.api(`${BASE}/api/library/fetch`, async (req: any, res: any) => {
+    try {
+      const body = await readJsonBody(req);
+      const cand = body?.candidate;
+      if (!cand || typeof cand !== "object") throw bad("要下载哪个候选？请传 candidate");
+      const text = await cover.libraryFetch(cand, String(body?.query ?? "").trim());
+      return replyJson(res, 200, { ok: true, text });
+    } catch (error: any) {
+      return replyJson(res, Number(error?.status) || 500, { ok: false, error: msgOf(error) });
+    }
+  });
+
   // ── 翻唱面板 API ──────────────────────────────────────────
   ctx.web.api(`${BASE}/api/cover/list`, async (req: any, res: any) => {
     try {
@@ -779,7 +877,7 @@ export function apply(ctx: Context): void {
       if (!songs.length) throw bad("要唱哪首歌？请填歌名");
       if (switching) throw bad("正在切换设备，稍后再翻唱", 409);
       if (songs.length === 1 && job && job.status === "running") throw bad("上一首还在翻唱，等它结束再来", 409);
-      const base: any = { voice: body?.voice, pitch: body?.pitch, steps: body?.steps, start_seconds: body?.start_seconds, preview_seconds: body?.preview_seconds, remix_only: body?.remix_only };
+      const base: any = { voice: body?.voice, pitch: body?.pitch, steps: body?.steps, start_seconds: body?.start_seconds, preview_seconds: body?.preview_seconds, chorus: body?.chorus, chorus_seconds: body?.chorus_seconds, remix_only: body?.remix_only };
       for (const song of songs) coverQueue.push(makeQueueItem(song, { ...base, song }));
       if (coverQueue.length > 30) coverQueue.length = 30;
       pumpQueue();
@@ -906,6 +1004,7 @@ export function apply(ctx: Context): void {
     description:
       "翻唱一首歌：用 demucs 分离人声与伴奏，Seed-VC 把嗓音换成指定音色，再混回伴奏，返回成品的 [[voice:路径]] 标记；把那一行标记原样写进回复，页面上就会出现播放器。"
       + "耗时较长（30 秒片段约 40 秒，整首歌 3~5 分钟），一次只能唱一首，调用后耐心等结果、不要重复调用。"
+      + "chorus=true 只唱高潮：脚本自动找副歌那一小段，几十秒出结果——用户说「唱高潮」「来一段副歌」「只唱高潮部分」时就带 chorus 和 chorus_seconds（默认 30 秒），不用猜几分几秒。"
       + "曲库里没有这首歌、或只有纯音乐/伴奏/没人声歌词的版本时，会自动先去哔哩哔哩搜索下载、再去 GD 音乐台搜索下载带人声歌词的版本（存到下载目录）然后直接翻唱；"
       + "若结果说没有可唱的版本，就告诉用户这首歌只找到纯音乐/伴奏、唱不了，请用户换一首有歌词的歌。",
     schema: {
@@ -917,6 +1016,8 @@ export function apply(ctx: Context): void {
         steps: { type: "integer", description: "扩散步数，默认 30；越大越细但越慢（10~60）" },
         preview_seconds: { type: "integer", description: "只唱一段试听：取多少秒（上限 600）；省略或 0 = 整首。先试听片段满意再唱整首" },
         start_seconds: { type: "integer", description: "试听片段的起点（秒），默认 0 = 从头" },
+        chorus: { type: "boolean", description: "只唱高潮：自动找这首歌的副歌片段（最响、旋律反复出现的那段），不用给起点；用户说「唱高潮/唱副歌/来一段高潮」时用" },
+        chorus_seconds: { type: "integer", description: "高潮片段取多少秒，默认 30（15~60）；配合 chorus 使用" },
         remix_only: { type: "boolean", description: "只重混音：复用上次唱好的干声和伴奏，不重新分离/换声/合成，只按当前的混音参数重出成品（改了人声相对伴奏的响度后想快速重混时用）；上一次必须先完整唱过一次" },
       },
       required: ["song"],

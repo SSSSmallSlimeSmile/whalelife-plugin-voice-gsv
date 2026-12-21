@@ -139,6 +139,15 @@ function clipParams(args: any): { start: number; preview: number } {
   return { start, preview };
 }
 
+/** 高潮片段：chorus=true 时由脚本自动找副歌（不用给起点）；chorus_seconds 取多少秒，默认 30（15–60）。 */
+function chorusParams(args: any): { chorus: boolean; seconds: number } {
+  const raw = args?.chorus;
+  const chorus = raw === true || raw === "true" || raw === 1;
+  const n = Number(args?.chorus_seconds ?? args?.chorus_sec);
+  const seconds = Number.isFinite(n) && n > 0 ? Math.max(15, Math.min(60, Math.trunc(n))) : 30;
+  return { chorus, seconds };
+}
+
 // ── 设置解析 ────────────────────────────────────────────
 
 export type ResolvedCover = {
@@ -161,6 +170,7 @@ export type ResolvedCover = {
   dereverb: number;
   keepBacking: boolean;
   autoDownload: boolean;
+  downloadSource: string;
   ffmpeg: string;
   tmpDir: string;
   gsvUrl: string;
@@ -257,6 +267,7 @@ export function resolveCover(own: OwnConfig, parentCfg: any): ResolvedCover {
     dereverb: c.dereverb,
     keepBacking: c.keep_backing === true,
     autoDownload: c.auto_download !== false,
+    downloadSource: ["auto", "bili", "gd"].includes(String(c.download_source || "").toLowerCase()) ? String(c.download_source).toLowerCase() : "auto",
     ffmpeg: c.ffmpeg || process.env.WHALELIFE_FFMPEG || "ffmpeg",
     tmpDir: c.tmp_dir || join(OWN_DATA, "tmp"),
     gsvUrl: endpoint.base,
@@ -492,6 +503,34 @@ export async function scanSongs(s: ResolvedCover, force = false): Promise<SongRo
   rows.sort((a, b) => a.stem.localeCompare(b.stem, "zh-CN"));
   songsCache = { at: Date.now(), rows };
   return rows;
+}
+
+export type DirPreset = { key: string; label: string; path: string; exists: boolean };
+
+/** 本机常见音乐软件的默认歌曲文件夹（QQ音乐 / 网易云音乐 / 本地音乐库）；只列候选，exists 表示在不在。 */
+export function songDirPresets(): DirPreset[] {
+  const home = process.env.USERPROFILE || process.env.HOME || "";
+  if (!home) return [];
+  const cands: { key: string; label: string; path: string }[] = [
+    { key: "music", label: "本地音乐（音乐库）", path: join(home, "Music") },
+    { key: "music-cn", label: "本地音乐（音乐）", path: join(home, "音乐") },
+    { key: "netease", label: "网易云音乐（CloudMusic）", path: join(home, "Music", "CloudMusic") },
+    { key: "netease-alt", label: "网易云音乐", path: join(home, "CloudMusic") },
+    { key: "qq", label: "QQ音乐（VipSongsDownload）", path: join(home, "Music", "VipSongsDownload") },
+    { key: "qqmusic", label: "QQ音乐（QQMusic）", path: join(home, "Music", "QQMusic") },
+    { key: "qq-docs", label: "QQ音乐（文档目录）", path: join(home, "Documents", "QQMusic") },
+  ];
+  const out: DirPreset[] = [];
+  const seen = new Set<string>();
+  for (const c of cands) {
+    let p = "";
+    try { p = resolve(c.path); } catch { continue; }
+    const k = p.toLowerCase();
+    if (!p || seen.has(k)) continue;
+    seen.add(k);
+    out.push({ key: c.key, label: c.label, path: p, exists: existsSync(p) });
+  }
+  return out;
 }
 
 export function findSong(query: string, rows: SongRow[]): { song: SongRow | null; cands: SongRow[] } {
@@ -803,7 +842,7 @@ async function gdDownload(s: ResolvedCover, parentCfg: any, query: string): Prom
 export async function onlineFetch(s: ResolvedCover, parentCfg: any, query: string, source = "auto"): Promise<any> {
   const q = String(query ?? "").trim().replace(/^[《"'“]+|[》"'”]+$/g, "");
   if (!q) return { ok: false, reason: "没给歌名" };
-  const src = String(source || "auto").toLowerCase();
+  const src = String(source || s.downloadSource || "auto").toLowerCase();
   const existing = await findExistingDownload(s, q);
   if (existing) {
     if ((await checkHasLyrics(s, parentCfg, existing)) !== false) {
@@ -849,6 +888,74 @@ export async function onlineFetch(s: ResolvedCover, parentCfg: any, query: strin
     }
   }
   return { ok: false, reason: "哔哩哔哩和 GD 音乐台都没有找到带人声歌词的可下载版本" };
+}
+
+/** 只搜不下载：按来源列出网上的候选（曲库检索用）。 */
+export async function onlineSearch(query: string, source = "auto"): Promise<any[]> {
+  const q = String(query ?? "").trim().replace(/^[《"'“]+|[》"'”]+$/g, "");
+  if (!q) return [];
+  const src = String(source || "auto").toLowerCase();
+  const out: any[] = [];
+  if (["auto", "bili", "bilibili", "b站"].includes(src)) {
+    try {
+      let rows = await biliSearch(q);
+      rows = rows.filter((r) => r.duration >= 20 && r.duration <= 900 && !isInstrumental(r.title, r.author));
+      rows.sort((a, b) => scoreSong(b.title, b.author, q, b.play) - scoreSong(a.title, a.author, q, a.play));
+      for (const r of rows.slice(0, 8)) {
+        if (scoreSong(r.title, r.author, q, r.play) < -20) continue;
+        out.push({ kind: "bili", bvid: r.bvid, title: r.title, artist: r.author, duration: r.duration, play: r.play });
+      }
+    } catch {
+      /* 搜索失败就当没结果 */
+    }
+  }
+  if (["auto", "gd", "gdstudio", "music"].includes(src)) {
+    try {
+      const rows = await gdSearch(q);
+      rows.sort((a, b) => scoreSong(b.name, b.artist, q) - scoreSong(a.name, a.artist, q));
+      for (const r of rows.slice(0, 8)) {
+        if (scoreSong(r.name, r.artist, q) < -20) continue;
+        out.push({ kind: "gd", id: r.id, source: r.source, name: r.name, artist: r.artist, album: r.album });
+      }
+    } catch {
+      /* 搜索失败就当没结果 */
+    }
+  }
+  return out;
+}
+
+/** 下载曲库检索里选中的那个候选（B 站 bvid / GD source+id），并确认有人声歌词。 */
+export async function downloadCandidate(s: ResolvedCover, parentCfg: any, cand: any, query: string): Promise<any> {
+  const q = String(query || cand?.title || cand?.name || "").trim();
+  const dest = destPath(s, q || String(cand?.bvid || "song"));
+  if (cand?.kind === "bili" && cand.bvid) {
+    const ok = await biliDownload(s, parentCfg, String(cand.bvid), dest);
+    if (!ok) return { ok: false, reason: "B 站下载失败（yt-dlp 没拿到音频）" };
+    if ((await checkHasLyrics(s, parentCfg, dest)) === false) {
+      await unlink(dest).catch(() => undefined);
+      return { ok: false, reason: "下载到的版本没有人声歌词（纯音乐/伴奏）" };
+    }
+    return { ok: true, path: dest, title: cand.title || q, artist: cand.artist || "", source: `bili/${cand.bvid}`, size: (await stat(dest)).size };
+  }
+  if (cand?.kind === "gd" && cand.id && cand.source) {
+    for (const br of [320, 128]) {
+      try {
+        const j = await gdJson(`${GD_API}?types=url&source=${encodeURIComponent(String(cand.source))}&id=${encodeURIComponent(String(cand.id))}&br=${br}`);
+        const u = String(j?.url ?? "").trim();
+        if (!u) continue;
+        await downloadUrl(u, dest);
+        if ((await checkHasLyrics(s, parentCfg, dest)) === false) {
+          await unlink(dest).catch(() => undefined);
+          return { ok: false, reason: "下载到的版本没有人声歌词（纯音乐/伴奏）" };
+        }
+        return { ok: true, path: dest, title: cand.name || q, artist: cand.artist || "", source: `gd/${cand.source}`, br, size: (await stat(dest)).size };
+      } catch {
+        /* 换下一档码率 */
+      }
+    }
+    return { ok: false, reason: "GD 音乐台拿不到可下载的链接" };
+  }
+  return { ok: false, reason: "候选里没有可用的下载信息" };
 }
 
 // ── 音色 ────────────────────────────────────────────────
@@ -907,6 +1014,57 @@ export class CoverService {
     return { own, parent, s };
   }
 
+  /** 曲库检索：先搜本地；本地没有直接命中且 online 为真时，列出网上的候选（forceOnline 直接列网上）。 */
+  async librarySearch(query: string, online = true, forceOnline = false): Promise<any> {
+    const { s } = await this.context();
+    const q = String(query ?? "").trim();
+    const rows = await scanSongs(s, true);
+    const local: { stem: string; path: string; dir: string; size: number }[] = [];
+    const seen = new Set<string>();
+    const push = (r: SongRow) => {
+      if (seen.has(r.path)) return;
+      seen.add(r.path);
+      local.push({ stem: r.stem, path: r.path, dir: r.dir, size: r.size });
+    };
+    let hit = false;
+    if (q) {
+      const { song, cands } = findSong(q, rows);
+      if (song) hit = true;
+      if (song) push(song);
+      for (const c of cands) push(c);
+      const ql = q.toLowerCase();
+      for (const r of rows) if (r.stem.toLowerCase().includes(ql)) push(r);
+    } else {
+      for (const r of rows) push(r);
+    }
+    const wantOnline = forceOnline || (online && !hit);
+    let onlineRows: any[] = [];
+    if (wantOnline && q) {
+      try {
+        onlineRows = await onlineSearch(q, s.downloadSource || "auto");
+      } catch {
+        onlineRows = [];
+      }
+    }
+    return { query: q, total: rows.length, hit, local: local.slice(0, 30), online: onlineRows, source: s.downloadSource || "auto", downloadDir: s.downloadDir };
+  }
+
+  async libraryFetch(cand: any, query: string): Promise<string> {
+    if (this.busy) return "正在处理上一首，等它结束再来（一次只能处理一首）。";
+    this.busy = "download";
+    try {
+      const { s, parent } = await this.context();
+      await ensureCoverDirs(s);
+      const res = await downloadCandidate(s, parent, cand, query);
+      if (!res.ok) return `没下成：${res.reason}`;
+      const mb = ((Number(res.size) || 0) / 1048576).toFixed(1);
+      const who = res.artist ? `（${res.artist}）` : "";
+      return `已从 ${res.source} 下载《${res.title || query}》${who}，保存到 ${res.path}（${mb} MB）。现在可以在「翻唱」页填这首歌直接唱。`;
+    } finally {
+      this.busy = "";
+    }
+  }
+
   async panelInfo(): Promise<any> {
     const { own, parent, s } = await this.context();
     let songs = 0;
@@ -933,6 +1091,9 @@ export class CoverService {
       coverScriptOk: existsSync(s.coverScript),
       lyricScriptOk: existsSync(s.lyricScript),
       autoDownload: s.autoDownload,
+      downloadSource: s.downloadSource,
+      songDirInfo: s.songDirs.map((p) => ({ path: p, exists: existsSync(p) })),
+      dirPresets: songDirPresets(),
       coverParams: {
         vocalOffsetDb: s.vocalOffsetDb,
         normalizeLufs: s.normalizeLufs,
@@ -989,7 +1150,7 @@ export class CoverService {
     this.busy = "download";
     try {
       await ensureCoverDirs(s);
-      const res = await onlineFetch(s, parent, q, String(args?.source || "auto"));
+      const res = await onlineFetch(s, parent, q, String(args?.source || ""));
       if (!res.ok) {
         return `网上没找到《${q}》带歌词可唱的版本：${res.reason}。纯音乐/伴奏/无人声的版本会被过滤掉；`
           + "可以换个歌名或加上歌手名再试，或直接告诉用户只找到纯音乐/伴奏、唱不了，请用户换一首带歌词的歌。";
@@ -1093,10 +1254,11 @@ export class CoverService {
       const pitch = clampInt(args?.pitch, -12, 12, 0);
       const steps = clampInt(args?.steps, 10, 60, 30);
       const { start: clipStart, preview: clipSec } = clipParams(args);
+      const { chorus, seconds: chorusSec } = chorusParams(args);
       const remixOnly = Boolean(args?.remix_only);
       const voiceStem = voice.label.replace(/[\\/:*?"<>|]+/g, "_");
       const safeSong = song.stem.replace(/[^\w\u4e00-\u9fff.-]+/g, "_").slice(0, 60);
-      const outPath = join(s.outDir, `${safeSong}_${voiceStem}${clipSec ? "_片段" : ""}${remixOnly ? "_重混" : ""}.wav`);
+      const outPath = join(s.outDir, `${safeSong}_${voiceStem}${chorus ? "_高潮" : clipSec ? "_片段" : ""}${remixOnly ? "_重混" : ""}.wav`);
       this.log(`[voice-hub] 开始翻唱 ${song.path} -> ${outPath} (${voice.label})`);
       const started = Date.now();
       const run = await runProcess(s.python, [
@@ -1112,7 +1274,7 @@ export class CoverService {
         "--dereverb", String(s.dereverb),
         "--normalize-lufs", String(s.normalizeLufs),
         ...(s.autoAlign ? ["--auto-align"] : []),
-        ...(clipSec || clipStart ? ["--start", String(clipStart), "--duration", String(clipSec)] : []),
+        ...(chorus ? ["--chorus", "--chorus-seconds", String(chorusSec)] : clipSec || clipStart ? ["--start", String(clipStart), "--duration", String(clipSec)] : []),
         ...(remixOnly ? ["--remix-only"] : []),
         ...(s.keepBacking ? ["--keep-backing"] : []),
       ], {
@@ -1135,8 +1297,11 @@ export class CoverService {
       const sizeMb = (await stat(final)).size / 1048576;
       const noAcc = run.output.includes("NO_ACCOMPANIMENT");
       this.log(`[voice-hub] 翻唱完成 ${final} (${sizeMb.toFixed(1)}MB, ${elapsed.toFixed(0)}s)`);
-      return `翻唱《${song.stem}》${clipSec ? "试听片段" : ""}已完成（成品 ${sizeMb.toFixed(1)} MB，用时 ${elapsed.toFixed(0)} 秒）${clipSec ? `（片段：${clipStart} 秒起，取 ${clipSec} 秒）` : ""}。`
-        + (clipSec ? "这是试听片段，用户满意后可以去掉 preview_seconds 再唱整首。\n" : "")
+      const chM = chorus ? /^CHORUS:\s*([\d.]+)\s+([\d.]+)\s*$/m.exec(run.output) : null;
+      const mmss = (x: number) => `${Math.floor(x / 60)}:${String(Math.floor(x % 60)).padStart(2, "0")}`;
+      const chInfo = chM ? `（高潮片段：从 ${mmss(Number(chM[1]))} 起，共 ${Math.round(Number(chM[2]) - Number(chM[1]))} 秒）` : "";
+      return `翻唱《${song.stem}》${chorus ? "高潮片段" : clipSec ? "试听片段" : ""}已完成（成品 ${sizeMb.toFixed(1)} MB，用时 ${elapsed.toFixed(0)} 秒）${chorus ? chInfo : clipSec ? `（片段：${clipStart} 秒起，取 ${clipSec} 秒）` : ""}。`
+        + (chorus ? "只唱了自动找的高潮片段；用户想要整首时去掉 chorus 再唱即可。\n" : clipSec ? "这是试听片段，用户满意后可以去掉 preview_seconds 再唱整首。\n" : "")
         + "把下面这一行原样放进回复里，页面上会出现播放器：\n"
         + `[[voice:${sendPath}]]\n`
         + (noAcc ? "（注意：这首歌是清唱素材，本身没有伴奏，成品只有人声；可以换一首带伴奏的歌，或把同名伴奏文件放在歌曲旁边再唱。）\n" : "")

@@ -45,6 +45,7 @@ export type CoverConfig = {
   keep_backing: boolean;       // 和声保留：拆出和声不换声（audio_separator，默认关闭）
   wait_ms: number;
   auto_download: boolean;
+  download_source: string;     // 本地曲库没有时上网找歌的来源：auto（B站→GD）| bili | gd
   cover_script: string;
   lyric_check_script: string;
   whisper_root: string;
@@ -88,6 +89,7 @@ export const COVER_DEFAULTS: CoverConfig = {
   keep_backing: false,
   wait_ms: 900000,
   auto_download: true,
+  download_source: "auto",
   cover_script: "",
   lyric_check_script: "",
   whisper_root: "",
@@ -156,6 +158,7 @@ export function normalizeCover(raw: any, base: CoverConfig = COVER_DEFAULTS): Co
     keep_backing: normBool(r.keep_backing, base.keep_backing),
     wait_ms: num(r.wait_ms, 60000, 3600000, base.wait_ms, true),
     auto_download: normBool(r.auto_download, base.auto_download),
+    download_source: (() => { const v = str(r.download_source, base.download_source).toLowerCase(); return ["auto", "bili", "gd"].includes(v) ? v : "auto"; })(),
     cover_script: str(r.cover_script, base.cover_script),
     lyric_check_script: str(r.lyric_check_script, base.lyric_check_script),
     whisper_root: str(r.whisper_root, base.whisper_root),

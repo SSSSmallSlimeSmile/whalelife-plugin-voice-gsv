@@ -64,6 +64,7 @@ AUDIO_EXTS = {'.mp3', '.wav', '.flac', '.m4a', '.ogg', '.aac', '.wma', '.opus', 
 ACC_KEYS = ('伴奏', 'instrumental', 'off vocal', 'offvocal', 'off-vocal', 'karaoke')
 
 COVER_CACHE = os.environ.get('WHALELIFE_COVER_CACHE') or os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'data', 'cover', 'cache')
+CHORUS_SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'chorus.py')
 
 
 def file_sig(path):
@@ -320,6 +321,8 @@ def main():
     ap.add_argument('--normalize-lufs', type=float, default=0.0, help='成品响度归一到这么多 LUFS（如 -14；0 = 不归一）')
     ap.add_argument('--auto-align', action='store_true', help='换声后对照原唱人声自动做时间偏移微调')
     ap.add_argument('--keep-backing', action='store_true', help='和声保留：把和声从人声里拆出来单独保留（不换声）再并回伴奏；需要 audio_separator')
+    ap.add_argument('--chorus', action='store_true', help='只唱高潮：自动找副歌片段（响度较满 + 旋律重复），自动算起点和时长')
+    ap.add_argument('--chorus-seconds', type=float, default=30.0, help='高潮片段取多少秒（默认 30）')
     args = ap.parse_args()
 
     t0 = time.time()
@@ -333,6 +336,35 @@ def main():
     os.makedirs(os.path.dirname(out), exist_ok=True)
     work = os.path.abspath(args.work_dir) if args.work_dir else os.path.splitext(out)[0] + '_work'
     os.makedirs(work, exist_ok=True)
+
+    # 高潮片段：调 chorus.py 自动找副歌（响度较满 + 旋律重复），覆盖 --start/--duration
+    if args.chorus:
+        cs = max(5.0, min(600.0, float(args.chorus_seconds or 30.0)))
+        log('prep', '自动定位高潮片段（约 %.0f 秒）…' % cs)
+        t_c = time.time()
+        try:
+            c_code, c_out, c_err = run([sys.executable, CHORUS_SCRIPT, '--input', inp, '--seconds', str(cs)], timeout=300)
+        except Exception as e:
+            c_code, c_out, c_err = 1, '', str(e)
+        cm = re.search(r'^CHORUS_JSON:\s*(\{.*\})\s*$', c_out, re.M)
+        ci = None
+        if c_code == 0 and cm:
+            try:
+                ci = json.loads(cm.group(1))
+            except Exception:
+                ci = None
+        if ci:
+            args.start = round(float(ci.get('start') or 0.0), 2)
+            args.duration = round(max(0.0, float(ci.get('end') or 0.0) - args.start), 2)
+            mm = lambda x: '%d:%02d' % (int(x) // 60, int(x) % 60)
+            log('prep', '高潮片段：%s–%s（从 %.1f 秒起，共 %.1f 秒；原曲 %.1f 秒，检测用时 %.1f 秒）'
+                % (mm(args.start), mm(args.start + args.duration), args.start, args.duration,
+                   float(ci.get('total') or 0.0), time.time() - t_c))
+            print('CHORUS: %.2f %.2f' % (args.start, args.start + args.duration), flush=True)
+        else:
+            log('prep', '高潮检测失败，改为从头取 %.0f 秒：%s' % (cs, ((c_err or c_out) or '').strip()[-200:]))
+            args.start, args.duration = 0.0, cs
+            print('CHORUS: %.2f %.2f' % (args.start, args.start + args.duration), flush=True)
 
     # 干声缓存：同一首歌 + 同一参考音 + 同样的换声参数 → 复用上次换好的干声和伴奏，跳过分离与换声（改混音参数直接重混）
     ckey = reuse_key(kind='cover', inp=file_sig(inp), ref=file_sig(ref),
