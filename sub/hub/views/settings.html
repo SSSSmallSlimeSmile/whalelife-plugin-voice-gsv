@@ -55,7 +55,8 @@ input:focus,textarea:focus,select:focus{outline:none;border-color:var(--accent);
 .btn.big{padding:10px 18px;font-size:13.5px}
 .btn.ghost{background:transparent;color:var(--muted)}
 .btn.active{background:var(--accent);border-color:var(--accent);color:var(--accent-ink)}
-.hint{color:var(--muted);font-size:13px;margin:5px 0;line-height:1.7}
+.hub-hint{color:var(--muted);font-size:13px;margin:5px 0;line-height:1.7}
+.hub-hint a{color:var(--accent);font-weight:600;text-decoration:underline;text-underline-offset:2px}
 .warn-text{color:var(--warn)}
 .chips{display:flex;flex-wrap:wrap;gap:6px;margin:2px 0 8px}
 .chip{appearance:none;border:1px solid var(--line);background:var(--chip);color:var(--ink);border-radius:999px;padding:4px 12px;font-size:12.5px;cursor:pointer;font-family:inherit}
@@ -109,9 +110,9 @@ audio{width:100%;margin-top:8px}
     <div class="col">
       <section class="card">
         <h2>当前嗓子设置 <small>只读 · 在嗓子插件里改</small></h2>
-        <p class="hint">参考音、参考文本、语种、语速、采样步数、句间停顿都归嗓子（voice-gsv），这里只读展示；要改请到 <a href="/plugins/voice-gsv/" target="_blank" rel="noopener">嗓子</a> 的「念出来」页。</p>
+        <p class="hub-hint">参考音、参考文本、语种、语速、采样步数、句间停顿都归嗓子（voice-gsv），这里只读展示；要改请到 <a href="/plugins/voice-gsv/" target="_blank" rel="noopener">嗓子</a> 的「念出来」页。</p>
         <div class="chips" id="voices"></div>
-        <p class="hint" id="panel-read"></p>
+        <p class="hub-hint" id="panel-read"></p>
         <div class="row">
           <button class="btn" id="btn-ref-play" type="button">试听参考音</button>
         </div>
@@ -142,7 +143,7 @@ audio{width:100%;margin-top:8px}
           <button class="btn primary big" id="btn-save" type="button">保存并生效</button>
           <button class="btn ghost" id="btn-reset" type="button">放弃改动</button>
         </div>
-        <p class="hint" id="save-info">合成参数只存本子插件；参考音、语速、采样步数、句间停顿在嗓子里改。</p>
+        <p class="hub-hint" id="save-info">合成参数只存本子插件；参考音、语速、采样步数、句间停顿在嗓子里改。</p>
       </section>
     </div>
 
@@ -154,8 +155,8 @@ audio{width:100%;margin-top:8px}
           <button class="btn" id="btn-dev-gpu" type="button">GPU 运行</button>
           <button class="btn" id="btn-dev-cpu" type="button">CPU 运行</button>
         </div>
-        <p class="hint" id="device-info">读取中…</p>
-        <p class="hint">切换会改写嗓子配置 <code>gsv.args</code> 里的 <code>--device</code> / <code>--threads</code>（写前备份），停掉旧引擎、再拉起新引擎并等 <code>/health</code> 就绪，可能几秒到几十秒。GPU 走 Vulkan，速度快但显存不足时会起不来，失败可切回 CPU。</p>
+        <p class="hub-hint" id="device-info">读取中…</p>
+        <p class="hub-hint">切换会改写嗓子配置 <code>gsv.args</code> 里的 <code>--device</code> / <code>--threads</code>（写前备份），停掉旧引擎、再拉起新引擎并等 <code>/health</code> 就绪，可能几秒到几十秒。GPU 走 Vulkan，速度快但显存不足时会起不来，失败可切回 CPU。</p>
       </section>
 
       <section class="card">
@@ -166,14 +167,14 @@ audio{width:100%;margin-top:8px}
         </label>
         <div class="row">
           <button class="btn primary" id="btn-test" type="button">合成试听</button>
-          <span class="hint" id="test-info"></span>
+          <span class="hub-hint" id="test-info"></span>
         </div>
         <audio id="player" controls preload="none" hidden></audio>
       </section>
 
       <section class="card">
         <h2>翻唱 <small>曲库没有 → B 站 → GD 音乐台下载 → 再唱</small></h2>
-        <div id="cover-info"><p class="hint">读取中…</p></div>
+        <div id="cover-info"><p class="hub-hint">读取中…</p></div>
         <div class="row2">
           <label class="field"><span>歌名 <em>可只写一部分；曲库没有会自动上网找</em></span><input id="cv-song" type="text" placeholder="例如：牵丝戏 / 宙船"></label>
           <label class="field"><span>音色 <em>嗓子里的音色（含情绪）或 refs 目录的 wav；留空 = 默认音色</em></span>
@@ -204,7 +205,7 @@ audio{width:100%;margin-top:8px}
         </div>
         <div class="row">
           <button class="btn" id="btn-cv-savecfg" type="button">保存翻唱参数</button>
-          <span class="hint" id="cv-cfg-info"></span>
+          <span class="hub-hint" id="cv-cfg-info"></span>
         </div>
         <div class="row">
           <button class="btn primary" id="btn-cv-sing" type="button">开始翻唱</button>
@@ -213,10 +214,10 @@ audio{width:100%;margin-top:8px}
           <button class="btn" id="btn-cv-voices" type="button">看音色</button>
           <button class="btn ghost" id="btn-cv-cancel" type="button">中止当前任务</button>
         </div>
-        <p class="hint" id="cv-status">还没有翻唱任务</p>
+        <p class="hub-hint" id="cv-status">还没有翻唱任务</p>
         <audio id="cv-player" controls preload="none" hidden></audio>
         <pre class="out" id="cv-out" hidden></pre>
-        <p class="hint">普通翻唱整首约 3~5 分钟（先填片段时长试听，约几十秒出结果）；一次只能唱一首。B 站下载用 yt-dlp（只有带 <code>yt_dlp</code> 的 Python 能用），GD 音乐台走 <code>music-api.gdstudio.xyz</code> 兜底；纯音乐/伴奏/无人声版本会被过滤掉。</p>
+        <p class="hub-hint">普通翻唱整首约 3~5 分钟（先填片段时长试听，约几十秒出结果）；一次只能唱一首。B 站下载用 yt-dlp（只有带 <code>yt_dlp</code> 的 Python 能用），GD 音乐台走 <code>music-api.gdstudio.xyz</code> 兜底；纯音乐/伴奏/无人声版本会被过滤掉。</p>
       </section>
     </div>
   </div>
@@ -327,7 +328,7 @@ audio{width:100%;margin-top:8px}
     var box = $("voices");
     box.innerHTML = "";
     var voices = S.voices || [];
-    if (!voices.length) box.innerHTML = '<span class="hint">嗓子配置里还没有音色（voices）</span>';
+    if (!voices.length) box.innerHTML = '<span class="hub-hint">嗓子配置里还没有音色（voices）</span>';
     voices.forEach(function (v) {
       var b = document.createElement("span");
       b.className = "chip" + (v.active ? " active" : "");
@@ -342,7 +343,7 @@ audio{width:100%;margin-top:8px}
   function fillCover() {
     var c = S.cover || {};
     if (c.error) {
-      $("cover-info").innerHTML = '<p class="hint warn-text">翻唱状态读取失败：' + esc(c.error) + '</p>';
+      $("cover-info").innerHTML = '<p class="hub-hint warn-text">翻唱状态读取失败：' + esc(c.error) + '</p>';
       return;
     }
     var scriptsOk = c.coverScriptOk && c.lyricScriptOk;
@@ -353,10 +354,10 @@ audio{width:100%;margin-top:8px}
       '<span class="badge ' + (c.ytdlpPython ? "ok" : "warn") + '">yt-dlp Python：' + esc(c.ytdlpPython || "-") + '</span>'
     ];
     var html = '<div class="badges">' + badges.join("") + '</div>';
-    html += '<p class="hint">曲库 <b>' + (c.songs == null ? "-" : c.songs) + '</b> 首 · 扫描目录：' + esc((c.songDirs || []).join("；") || "-") + '</p>';
-    html += '<p class="hint">下载目录：' + esc(c.downloadDir || "-") + ' · 成品目录：' + esc(c.outDir || "-") + ' · 自动上网找歌：' + (c.autoDownload ? "开" : "关") + '</p>';
-    html += '<p class="hint">音色目录：' + esc(c.refsDir || "-") + '（' + esc((c.voices || []).join("、") || "无 wav") + '）</p>';
-    if (c.busy) html += '<p class="hint warn-text">当前占用：' + esc(c.busy) + '</p>';
+    html += '<p class="hub-hint">曲库 <b>' + (c.songs == null ? "-" : c.songs) + '</b> 首 · 扫描目录：' + esc((c.songDirs || []).join("；") || "-") + '</p>';
+    html += '<p class="hub-hint">下载目录：' + esc(c.downloadDir || "-") + ' · 成品目录：' + esc(c.outDir || "-") + ' · 自动上网找歌：' + (c.autoDownload ? "开" : "关") + '</p>';
+    html += '<p class="hub-hint">音色目录：' + esc(c.refsDir || "-") + '（' + esc((c.voices || []).join("、") || "无 wav") + '）</p>';
+    if (c.busy) html += '<p class="hub-hint warn-text">当前占用：' + esc(c.busy) + '</p>';
     $("cover-info").innerHTML = html;
 
     var sel = $("cv-voice");
