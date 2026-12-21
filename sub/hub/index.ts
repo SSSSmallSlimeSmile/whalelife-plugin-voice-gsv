@@ -28,7 +28,7 @@ import { deviceInfo, engineSnapshot, getLastSwitch, isReady, spawnEngineDirect, 
 import { renderSettingsHtml } from "./ui.ts";
 
 const BASE = "/plugins/voice-gsv/hub";
-const VERSION = "0.3.2";
+const VERSION = "0.3.4";
 const LANGS = new Set(["auto", "zh", "en", "ja", "ko", "yue"]);
 
 type Job = {
@@ -171,8 +171,68 @@ export function apply(ctx: Context): void {
   let job: Job | null = null;
   let switching = false;
   // 批量队列：页面可以一次填多首歌，按顺序一首一首唱（一次只能跑一首）。
-  const coverQueue: { song: string; args: any }[] = [];
-  const publicQueue = () => coverQueue.map((x) => x.song);
+  // 每条记住状态和结果；唱完的进 coverDone（最近 20 条，落盘到 cover/job-history.json），失败/取消的可以重试。
+  type QueueItem = {
+    id: string;
+    song: string;
+    args: any;
+    status: "waiting" | "running" | "done" | "error" | "cancelled";
+    message: string;
+    voicePath: string;
+    addedAt: number;
+    startedAt: number;
+    finishedAt: number;
+  };
+  const coverQueue: QueueItem[] = [];
+  let coverDone: QueueItem[] = [];
+  const publicQueue = () => coverQueue.map((x) => ({ id: x.id, song: x.song, status: x.status, addedAt: x.addedAt }));
+  const publicDone = () => coverDone.slice(0, 20).map((x) => ({
+    id: x.id, song: x.song, status: x.status, message: x.message, voicePath: x.voicePath, startedAt: x.startedAt, finishedAt: x.finishedAt,
+  }));
+  const newQueueId = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+  const makeQueueItem = (song: string, args: any): QueueItem => ({
+    id: newQueueId(), song, args, status: "waiting", message: "", voicePath: "", addedAt: Date.now(), startedAt: 0, finishedAt: 0,
+  });
+  const DONE_FILE = join(OWN_DATA, "cover", "job-history.json");
+  const saveDone = () => {
+    try {
+      writeJsonAtomic(DONE_FILE, coverDone.slice(0, 20).map((x) => ({
+        id: x.id, song: x.song, args: x.args, status: x.status, message: x.message, voicePath: x.voicePath,
+        addedAt: x.addedAt, startedAt: x.startedAt, finishedAt: x.finishedAt,
+      })));
+    } catch {
+      /* 写盘失败不影响任务本身 */
+    }
+  };
+  const pushDone = (item: QueueItem) => {
+    coverDone.unshift({ ...item });
+    if (coverDone.length > 20) coverDone.length = 20;
+    saveDone();
+  };
+  const recordJob = (current: Job, args: any) => {
+    pushDone({
+      id: current.id, song: current.song, args: args || {},
+      status: current.status === "done" ? "done" : current.status === "cancelled" ? "cancelled" : "error",
+      message: String(current.message || "").slice(0, 500), voicePath: current.voicePath,
+      addedAt: current.startedAt, startedAt: current.startedAt, finishedAt: current.finishedAt || Date.now(),
+    });
+  };
+  try {
+    if (existsSync(DONE_FILE)) {
+      const arr = JSON.parse(readFileSync(DONE_FILE, "utf8"));
+      if (Array.isArray(arr)) {
+        coverDone = arr.slice(0, 20).map((x: any) => ({
+          id: String(x.id || ""), song: String(x.song || ""),
+          args: x.args && typeof x.args === "object" ? x.args : { song: String(x.song || "") },
+          status: (x.status === "done" || x.status === "cancelled" || x.status === "error" ? x.status : "error") as QueueItem["status"],
+          message: String(x.message || "").slice(0, 500), voicePath: String(x.voicePath || ""),
+          addedAt: Number(x.addedAt) || 0, startedAt: Number(x.startedAt) || 0, finishedAt: Number(x.finishedAt) || 0,
+        }));
+      }
+    }
+  } catch {
+    coverDone = [];
+  }
 
   // 任务进度 / 取消 / 中断恢复：翻唱任务（页面和工具两条路）都记在 job 里，并落盘到 cover/job.json，
   // 脚本 stdout 的「[阶段] 消息」用来更新当前阶段和百分比；插件重载后捡回来的 running 任务标成 interrupted。
@@ -294,6 +354,11 @@ export function apply(ctx: Context): void {
         finishJob(current, `错误：${msgOf(error)}`);
       } finally {
         pumping = false;
+        next.status = current.status === "done" ? "done" : current.status === "cancelled" ? "cancelled" : "error";
+        next.message = String(current.message || "").slice(0, 500);
+        next.voicePath = current.voicePath;
+        next.finishedAt = current.finishedAt || Date.now();
+        pushDone(next);
         pumpQueue();
       }
     })();
@@ -308,10 +373,13 @@ export function apply(ctx: Context): void {
     try {
       const out = await cover.coverSong(args, signal);
       finishJob(current, out);
+      recordJob(current, args);
       pumpQueue();
       return out;
     } catch (error: any) {
       finishJob(current, `错误：${msgOf(error)}`);
+      recordJob(current, args);
+      pumpQueue();
       throw error;
     }
   };
@@ -455,6 +523,8 @@ export function apply(ctx: Context): void {
       refs_dir: refsDir,
       cover: { ...(coverInfo || {}), error: coverError || (coverInfo ? "" : "翻唱状态不可用") },
       job: publicJob(),
+      queue: publicQueue(),
+      done: publicDone(),
       switching,
       parent_config: { exists: Boolean(parent), path: PARENT_CONFIG_FILE, error: parentError },
       paths: { own_data: OWN_DATA, parent_config: PARENT_CONFIG_FILE, scripts: join(HERE, "scripts"), views: join(HERE, "views") },
@@ -710,10 +780,10 @@ export function apply(ctx: Context): void {
       if (switching) throw bad("正在切换设备，稍后再翻唱", 409);
       if (songs.length === 1 && job && job.status === "running") throw bad("上一首还在翻唱，等它结束再来", 409);
       const base: any = { voice: body?.voice, pitch: body?.pitch, steps: body?.steps, start_seconds: body?.start_seconds, preview_seconds: body?.preview_seconds, remix_only: body?.remix_only };
-      for (const song of songs) coverQueue.push({ song, args: { ...base, song } });
+      for (const song of songs) coverQueue.push(makeQueueItem(song, { ...base, song }));
       if (coverQueue.length > 30) coverQueue.length = 30;
       pumpQueue();
-      return replyJson(res, 200, { ok: true, data: { job: publicJob(), queue: publicQueue() } });
+      return replyJson(res, 200, { ok: true, data: { job: publicJob(), queue: publicQueue(), done: publicDone() } });
     } catch (error: any) {
       return replyJson(res, Number(error?.status) || 500, { ok: false, error: msgOf(error) });
     }
@@ -743,9 +813,38 @@ export function apply(ctx: Context): void {
       } catch {
         info = null;
       }
-      return replyJson(res, 200, { ok: true, data: { job: publicJob(), cover: info, queue: publicQueue() } });
+      return replyJson(res, 200, { ok: true, data: { job: publicJob(), cover: info, queue: publicQueue(), done: publicDone() } });
     } catch (error: any) {
       return replyJson(res, 500, { ok: false, error: msgOf(error) });
+    }
+  });
+
+  // 重试失败/取消的批量任务：body { id } 重试某一条，或 { all: true } 重试所有失败的。沿用当时那次翻唱的参数。
+  ctx.web.api(`${BASE}/api/cover/retry`, async (req: any, res: any) => {
+    try {
+      const body = await readJsonBody(req);
+      const id = String(body?.id ?? "").trim();
+      const all = body?.all === true;
+      const failed = (x: QueueItem) => x.status === "error" || x.status === "cancelled";
+      let targets: QueueItem[] = [];
+      if (all) targets = coverDone.filter(failed);
+      else if (id) targets = coverDone.filter((x) => x.id === id && failed(x));
+      else throw bad("要给 id（历史里某条失败的）或者 all:true（重试全部失败的）");
+      if (!targets.length) throw bad("没有可重试的失败任务");
+      const waiting = new Set(coverQueue.map((x) => x.song));
+      const running = job && job.status === "running" ? job.song : "";
+      let added = 0;
+      for (const t of targets.slice(0, 30)) {
+        if (waiting.has(t.song) || t.song === running) continue;
+        coverQueue.push(makeQueueItem(t.song, { ...(t.args || {}), song: t.song }));
+        waiting.add(t.song);
+        added++;
+      }
+      if (!added) throw bad("要重试的歌正在排队或正在唱了");
+      pumpQueue();
+      return replyJson(res, 200, { ok: true, data: { added, job: publicJob(), queue: publicQueue(), done: publicDone() } });
+    } catch (error: any) {
+      return replyJson(res, Number(error?.status) || 500, { ok: false, error: msgOf(error) });
     }
   });
 
@@ -764,7 +863,7 @@ export function apply(ctx: Context): void {
         cover.killCurrent();
         if (!/清空/.test(note)) note = "已请求中止当前翻唱/下载的子进程，稍等状态更新";
       }
-      return replyJson(res, 200, { ok: true, data: { job: publicJob(), note, queue: publicQueue() } });
+      return replyJson(res, 200, { ok: true, data: { job: publicJob(), note, queue: publicQueue(), done: publicDone() } });
     } catch (error: any) {
       return replyJson(res, 500, { ok: false, error: msgOf(error) });
     }

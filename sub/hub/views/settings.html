@@ -79,6 +79,16 @@ input[type=range]{width:100%;accent-color:var(--accent)}
 pre.out{margin:8px 0 0;padding:10px;border-radius:10px;border:1px solid var(--line);background:var(--soft);font:12.5px/1.6 ui-monospace,Consolas,"Microsoft YaHei",monospace;white-space:pre-wrap;word-break:break-word;max-height:260px;overflow:auto}
 audio{width:100%;margin-top:8px}
 .hr{height:1px;background:var(--line);margin:10px 0}
+.jobs{margin-top:10px;display:flex;flex-direction:column;gap:6px}
+.jobrow{display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding:6px 10px;border:1px solid var(--line);border-radius:9px;background:var(--paper);font-size:13px}
+.jobrow .jsong{font-weight:600;color:var(--ink);word-break:break-all}
+.jobrow .jstat{font-size:12px;padding:1px 8px;border-radius:999px;border:1px solid var(--line);color:var(--muted);white-space:nowrap}
+.jobrow .jstat.done{color:var(--ok);border-color:color-mix(in srgb,var(--ok) 40%,var(--line))}
+.jobrow .jstat.error,.jobrow .jstat.cancelled{color:var(--err);border-color:color-mix(in srgb,var(--err) 40%,var(--line))}
+.jobrow .jstat.running{color:var(--accent);border-color:var(--accent)}
+.jobrow .jmsg{color:var(--muted);font-size:12px;flex:1;min-width:80px;word-break:break-word}
+.jobrow .btn{padding:4px 10px;font-size:12px}
+.jobs .jhead{font-size:12.5px;color:var(--muted);margin:4px 0 0}
 </style>
 </head>
 <body>
@@ -220,10 +230,12 @@ audio{width:100%;margin-top:8px}
           <button class="btn" id="btn-cv-list" type="button">看曲库</button>
           <button class="btn" id="btn-cv-voices" type="button">看音色</button>
           <button class="btn ghost" id="btn-cv-cancel" type="button">中止当前任务</button>
+          <button class="btn ghost" id="btn-cv-retryall" type="button" hidden>重试全部失败</button>
         </div>
         <p class="hub-hint" id="cv-status">还没有翻唱任务</p>
         <audio id="cv-player" controls preload="none" hidden></audio>
         <pre class="out" id="cv-out" hidden></pre>
+        <div id="cv-jobs" class="jobs" hidden></div>
         <p class="hub-hint">普通翻唱整首约 3~5 分钟（先填片段时长试听，约几十秒出结果）；一次只能唱一首。B 站下载用 yt-dlp（只有带 <code>yt_dlp</code> 的 Python 能用），GD 音乐台走 <code>music-api.gdstudio.xyz</code> 兜底；纯音乐/伴奏/无人声版本会被过滤掉。</p>
       </section>
     </div>
@@ -438,12 +450,106 @@ audio{width:100%;margin-top:8px}
     renderJob();
   }
 
+  var JOB_STAT = { waiting: "排队中", running: "进行中", done: "完成", error: "失败", cancelled: "已取消", interrupted: "已中断" };
+  function mkBtn(text, cls, fn) {
+    var b = document.createElement("button");
+    b.type = "button";
+    b.className = "btn " + (cls || "");
+    b.textContent = text;
+    b.addEventListener("click", fn);
+    return b;
+  }
+  function jobRow(song, status, msg, btns) {
+    var row = document.createElement("div");
+    row.className = "jobrow";
+    var s = document.createElement("span");
+    s.className = "jsong";
+    s.textContent = "《" + song + "》";
+    row.appendChild(s);
+    var st = document.createElement("span");
+    st.className = "jstat " + status;
+    st.textContent = JOB_STAT[status] || status;
+    row.appendChild(st);
+    if (msg) {
+      var m = document.createElement("span");
+      m.className = "jmsg";
+      m.textContent = msg;
+      row.appendChild(m);
+    }
+    (btns || []).forEach(function (b) { row.appendChild(b); });
+    return row;
+  }
+  function playVoicePath(path) {
+    var pl = $("cv-player");
+    pl.setAttribute("data-src", path);
+    pl.src = "/api/media?path=" + encodeURIComponent(path);
+    pl.hidden = false;
+    try { pl.play(); } catch (e) { /* 浏览器不让自动播放就算了 */ }
+  }
+  function renderJobs() {
+    var box = $("cv-jobs");
+    if (!box) return;
+    var q = (S && S.queue) || [];
+    var d = (S && S.done) || [];
+    box.textContent = "";
+    if (!q.length && !d.length) { box.hidden = true; return; }
+    box.hidden = false;
+    if (q.length) {
+      var h1 = document.createElement("div");
+      h1.className = "jhead";
+      h1.textContent = "排队中（" + q.length + " 首）";
+      box.appendChild(h1);
+      q.forEach(function (x) { box.appendChild(jobRow(x.song, x.status || "waiting", "", [])); });
+    }
+    if (d.length) {
+      var h2 = document.createElement("div");
+      h2.className = "jhead";
+      h2.textContent = "最近任务（" + d.length + " 条）";
+      box.appendChild(h2);
+      d.forEach(function (x) {
+        var btns = [];
+        if (x.status === "done" && x.voicePath) btns.push(mkBtn("播放", "", function () { playVoicePath(x.voicePath); }));
+        if (x.status === "error" || x.status === "cancelled") btns.push(mkBtn("重试", "", function () { retryJob(x.id); }));
+        box.appendChild(jobRow(x.song, x.status, x.message ? String(x.message).slice(0, 140) : "", btns));
+      });
+    }
+    var ra = $("btn-cv-retryall");
+    if (ra) ra.hidden = !d.some(function (x) { return x.status === "error" || x.status === "cancelled"; });
+  }
+  function applyJobResp(j) {
+    if (S) {
+      if (j.data.job) S.job = j.data.job;
+      if (j.data.queue) S.queue = j.data.queue;
+      if (j.data.done) S.done = j.data.done;
+    }
+    renderJob();
+    startPoll();
+  }
+  async function retryJob(id) {
+    try {
+      var j = await post("/api/cover/retry", { id: id });
+      applyJobResp(j);
+      notice("已重新排队。", "ok");
+    } catch (e) {
+      notice("重试失败：" + e.message, "err");
+    }
+  }
+  async function retryAll() {
+    try {
+      var j = await post("/api/cover/retry", { all: true });
+      applyJobResp(j);
+      notice("已重新排队 " + ((j.data && j.data.added) || 0) + " 首。", "ok");
+    } catch (e) {
+      notice("重试失败：" + e.message, "err");
+    }
+  }
   function renderJob() {
     var j = S.job;
     var pl = $("cv-player");
     if (!j) {
       setText("cv-status", "还没有翻唱任务");
       $("cv-out").hidden = true;
+      renderJobs();
       return;
     }
     var stateText = j.status === "running" ? "进行中…"
@@ -472,6 +578,7 @@ audio{width:100%;margin-top:8px}
         pl.hidden = false;
       }
     }
+    renderJobs();
   }
 
   // ── 操作 ──────────────────────────────────────────────
@@ -610,6 +717,7 @@ audio{width:100%;margin-top:8px}
         if (S) {
           S.job = j.data.job || null;
           S.queue = j.data.queue || [];
+          S.done = j.data.done || [];
           if (j.data.cover) S.cover = j.data.cover;
           fillCover();
         }
@@ -634,6 +742,7 @@ audio{width:100%;margin-top:8px}
       if (S) {
         S.job = j.data.job;
         S.queue = j.data.queue || [];
+        S.done = j.data.done || [];
         var pl = $("cv-player");
         pl.hidden = true;
         pl.removeAttribute("src");
@@ -679,6 +788,7 @@ audio{width:100%;margin-top:8px}
       var j = await post("/api/cover/cancel", {});
       if (S && j.data.job) S.job = j.data.job;
       if (S && j.data.queue) S.queue = j.data.queue;
+      if (S && j.data.done) S.done = j.data.done;
       notice(j.data.note || "已请求中止当前任务。", "info");
       renderJob();
     } catch (e) {
@@ -728,6 +838,8 @@ audio{width:100%;margin-top:8px}
     el.addEventListener("change", onEdit);
   });
   $("btn-cv-cancel").addEventListener("click", cancelCover);
+  var raBtn = $("btn-cv-retryall");
+  if (raBtn) raBtn.addEventListener("click", retryAll);
   $("btn-cv-download").addEventListener("click", function () {
     var song = $("cv-song").value.trim();
     if (!song) { notice("先在「歌名」里填要下载的歌。", "warn"); return; }
