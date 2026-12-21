@@ -8,23 +8,21 @@
  *   3. 翻唱（cover.ts）：cover_list_songs / cover_voices / cover_song / cover_song_chinese / song_download。
  *      曲库没有这首歌（或只有纯音乐/伴奏）时：先搜哔哩哔哩（yt-dlp 提取音频）→ 再搜 GD 音乐台下载，
  *      统一存到下载目录、过滤纯音乐/伴奏/无人声（标题关键词 + Whisper 歌词检测），确认有人声后直接翻唱。
- *   4. 语音标记清洗（clean.ts）：去 [[voice:...]]/<voice:...> 假标记、括号动作描写、结尾引导接话的反问钩子，
- *      并按语音规则（长度上限 / 每 N 条 / 概率 / 中文翻唱占用嗓子）判断这一条要不要发语音。
- *      宿主没有发送前改写回复的钩子，所以这里提供函数 + API（/api/clean）+ 工具（voice_clean）。
+ *   4. 语音标记清洗与语音规则 2026-12-22 起迁回嗓子本体（voice-gsv 的 voice-clean.ts、/plugins/voice-gsv/api/clean、工具 voice_clean），
+ *      这里不再保留。
  *
  * 路由统一挂在 /plugins/voice-gsv/hub/ 下（子插件路由前缀必须带完整 ID）。
  */
 import type { Context } from "../../../../core/context.ts";
-import { existsSync, readdirSync, realpathSync, statSync } from "node:fs";
+import { readdirSync, realpathSync, statSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { join, resolve, sep } from "node:path";
 import {
-  COVER_DEFAULTS, HERE, OWN_DATA, PANEL_DEFAULTS, PARENT_CONFIG_FILE, POLICY_DEFAULTS,
+  COVER_DEFAULTS, HERE, OWN_DATA, PANEL_DEFAULTS, PARENT_CONFIG_FILE,
   allowDirs, ensureOwnData, gsvEndpoint, normalizeDeviceValue, normalizePanelParams,
-  normalizePolicy, readOwn, readParentConfig, saveParentConfig, writeOwn,
+  readOwn, readParentConfig, saveParentConfig, writeOwn,
 } from "./config.ts";
 import type { OwnConfig } from "./config.ts";
-import { busyByOther, cleanReply, describePolicy, evaluatePolicy } from "./clean.ts";
 import { CoverService, resolveCover } from "./cover.ts";
 import { deviceInfo, engineSnapshot, getLastSwitch, isReady, spawnEngineDirect, switchDevice } from "./device.ts";
 import { renderSettingsHtml } from "./ui.ts";
@@ -97,22 +95,6 @@ function readJsonBody(req: any): Promise<any> {
     });
     req.on("error", () => finish({}));
   });
-}
-
-function clampNum(value: any, lo: number, hi: number, name: string): number {
-  const n = Number(value);
-  if (!Number.isFinite(n)) throw bad(`${name} 不是有效数字：${value}`);
-  if (n < lo || n > hi) throw bad(`${name} 超出范围 ${lo}–${hi}：${n}`);
-  return Math.round(n * 1000) / 1000;
-}
-
-function clampInt(value: any, lo: number, hi: number, name: string): number {
-  const n = Number(value);
-  if (!Number.isFinite(n)) throw bad(`${name} 不是有效数字：${value}`);
-  if (Math.abs(n - Math.round(n)) > 1e-6) throw bad(`${name} 需要是整数：${value}`);
-  const i = Math.round(n);
-  if (i < lo || i > hi) throw bad(`${name} 超出范围 ${lo}–${hi}：${i}`);
-  return i;
 }
 
 function pickLang(value: any, fallback: string): string {
@@ -240,31 +222,6 @@ export function apply(ctx: Context): void {
     return out.slice(0, max);
   };
 
-  const pushRefer = async (base: string, parent: any): Promise<{ ok: boolean; message: string }> => {
-    const ref = String(parent?.ref_audio || "").trim();
-    const prompt = String(parent?.prompt_text || "");
-    if (!ref || !prompt.trim()) return { ok: false, message: "配置里没有参考音或参考文本" };
-    try {
-      const r = await fetch(`${base}/change_refer`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          refer_wav_path: ref,
-          prompt_text: prompt,
-          prompt_lang: String(parent?.prompt_lang || "zh") || "zh",
-        }),
-        signal: AbortSignal.timeout(15_000),
-      });
-      if (!r.ok) {
-        const detail = (await r.text().catch(() => "")).slice(0, 160);
-        return { ok: false, message: `引擎返回 ${r.status}${detail ? "：" + detail : ""}` };
-      }
-      return { ok: true, message: "引擎默认参考音已同步" };
-    } catch (error: any) {
-      return { ok: false, message: `连不上引擎：${msgOf(error)}` };
-    }
-  };
-
   const buildState = async (): Promise<any> => {
     const own = await readOwn(ctx);
     let parent: any = null;
@@ -304,6 +261,7 @@ export function apply(ctx: Context): void {
       speed: Number.isFinite(Number(pc.speed)) && Number(pc.speed) > 0 ? Number(pc.speed) : 1.1,
       sample_steps: Number.isFinite(Number(pc.sample_steps)) && Number(pc.sample_steps) > 0 ? Math.round(Number(pc.sample_steps)) : 16,
       voice_name: String(pc.voice_name || ""),
+      fragment_interval: typeof pc.fragment_interval === "number" && Number.isFinite(pc.fragment_interval) ? Number(pc.fragment_interval) : null,
     };
     const marked = voices.map((v: any) => ({
       ...v,
@@ -336,15 +294,12 @@ export function apply(ctx: Context): void {
       voices: marked,
       refs,
       refs_dir: refsDir,
-      policy: own.voice_policy,
-      policy_text: describePolicy(own.voice_policy),
-      busy_other: busyByOther(),
       cover: { ...(coverInfo || {}), error: coverError || (coverInfo ? "" : "翻唱状态不可用") },
       job: publicJob(),
       switching,
       parent_config: { exists: Boolean(parent), path: PARENT_CONFIG_FILE, error: parentError },
       paths: { own_data: OWN_DATA, parent_config: PARENT_CONFIG_FILE, scripts: join(HERE, "scripts"), views: join(HERE, "views") },
-      defaults: { policy: POLICY_DEFAULTS, panel: PANEL_DEFAULTS, cover: COVER_DEFAULTS },
+      defaults: { panel: PANEL_DEFAULTS, cover: COVER_DEFAULTS },
     };
   };
 
@@ -372,7 +327,7 @@ export function apply(ctx: Context): void {
     }
   });
 
-  // 保存嗓子面板设置：参考音/参考文本/语种/语速/采样步数 → 父插件配置（写前备份）+ /change_refer；合成参数 → 本子插件。
+  // 保存合成参数（只存本子插件）；参考音、语速、步数、句间停顿都归嗓子，在嗓子页面里改。
   ctx.web.api(`${BASE}/api/save`, async (req: any, res: any) => {
     try {
       const body = await readJsonBody(req);
@@ -381,47 +336,8 @@ export function apply(ctx: Context): void {
       if (body?.params && typeof body.params !== "object") throw bad("params 格式不对");
       own.panel_params = normalizePanelParams({ ...own.panel_params, ...paramsIn }, own.panel_params);
       await writeOwn(ctx, own);
-
-      const pin = body?.panel && typeof body.panel === "object" ? body.panel : {};
-      const keys = ["ref_audio", "prompt_text", "prompt_lang", "text_lang", "speed", "sample_steps"];
-      const hasPanel = keys.some((k) => pin[k] !== undefined);
-      let parentSaved: { backup: string; file: string } | null = null;
-      let refer: { ok: boolean; message: string } | null = null;
-      if (hasPanel) {
-        const parent = readParentConfig();
-        const refAudio = pin.ref_audio !== undefined ? String(pin.ref_audio ?? "").trim() : String(parent.ref_audio || "").trim();
-        if (!refAudio) throw bad("参考音频不能为空");
-        if (!existsSync(refAudio)) throw bad(`参考音频不存在：${refAudio}`);
-        const promptText = pin.prompt_text !== undefined ? String(pin.prompt_text ?? "") : String(parent.prompt_text || "");
-        if (!promptText.trim()) throw bad("参考文本不能为空");
-        const promptLang = pin.prompt_lang !== undefined ? pickLang(pin.prompt_lang, "zh") : String(parent.prompt_lang || "zh");
-        const textLang = pin.text_lang !== undefined ? pickLang(pin.text_lang, "zh") : String(parent.text_lang || "zh");
-        const speed = pin.speed !== undefined ? clampNum(pin.speed, 0.25, 4, "语速") : (Number(parent.speed) || 1.1);
-        const steps = pin.sample_steps !== undefined ? clampInt(pin.sample_steps, 1, 64, "采样步数") : (Math.round(Number(parent.sample_steps)) || 16);
-        parent.ref_audio = refAudio;
-        parent.prompt_text = promptText;
-        parent.prompt_lang = promptLang;
-        parent.text_lang = textLang;
-        parent.speed = speed;
-        parent.sample_steps = steps;
-        const voiceName = String(parent.voice_name || "");
-        if (Array.isArray(parent.voices)) {
-          for (const v of parent.voices) {
-            if (v && typeof v === "object" && v.name === voiceName) {
-              v.ref_audio = refAudio;
-              v.prompt_text = promptText;
-              v.prompt_lang = promptLang;
-            }
-          }
-        }
-        parentSaved = saveParentConfig(parent);
-        refer = await pushRefer(gsvEndpoint(parent).base, parent);
-      }
-      ctx.logger?.info?.(`[voice-hub] 面板保存：params=${Object.keys(paramsIn).join(",") || "-"} panel=${hasPanel ? keys.filter((k) => pin[k] !== undefined).join(",") : "-"}${parentSaved?.backup ? ` 备份=${parentSaved.backup}` : ""}`);
-      return replyJson(res, 200, {
-        ok: true,
-        data: { parent: parentSaved, refer, state: await buildState() },
-      });
+      ctx.logger?.info?.(`[voice-hub] 合成参数保存：${Object.keys(paramsIn).join(",") || "-"}`);
+      return replyJson(res, 200, { ok: true, data: { state: await buildState() } });
     } catch (error: any) {
       return replyJson(res, Number(error?.status) || 400, { ok: false, error: msgOf(error) });
     }
@@ -460,8 +376,10 @@ export function apply(ctx: Context): void {
         top_p: p.top_p,
         cfg_rate: p.cfg_rate,
         repetition_penalty: p.repetition_penalty,
-        fragment_interval: p.fragment_interval,
       };
+      if (typeof parent.fragment_interval === "number" && Number.isFinite(parent.fragment_interval)) {
+        payload.fragment_interval = Number(parent.fragment_interval);
+      }
       const started = Date.now();
       let r: Response;
       try {
@@ -565,55 +483,6 @@ export function apply(ctx: Context): void {
       }
     } catch (error: any) {
       return replyJson(res, Number(error?.status) || 500, { ok: false, error: msgOf(error) });
-    }
-  });
-
-  // 保存语音规则。
-  ctx.web.api(`${BASE}/api/policy`, async (req: any, res: any) => {
-    try {
-      const body = await readJsonBody(req);
-      const inc = body?.policy && typeof body.policy === "object" ? body.policy : body || {};
-      const own = await readOwn(ctx);
-      own.voice_policy = normalizePolicy({ ...own.voice_policy, ...inc }, own.voice_policy);
-      await writeOwn(ctx, own);
-      return replyJson(res, 200, {
-        ok: true,
-        data: { policy: own.voice_policy, policy_text: describePolicy(own.voice_policy), busy_other: busyByOther() },
-      });
-    } catch (error: any) {
-      return replyJson(res, Number(error?.status) || 500, { ok: false, error: `保存语音规则失败：${msgOf(error)}` });
-    }
-  });
-
-  // 清洗回复文本 + 判断这次发不发语音。
-  ctx.web.api(`${BASE}/api/clean`, async (req: any, res: any) => {
-    try {
-      const body = await readJsonBody(req);
-      const raw = String(body?.text ?? "");
-      const cleaned = cleanReply(raw);
-      const own = await readOwn(ctx);
-      const countIn = Math.trunc(Number(body?.count ?? 1));
-      const count = Number.isFinite(countIn) && countIn >= 1 ? countIn : 1;
-      const rollIn = Number(body?.roll);
-      const roll = body?.roll !== undefined && body?.roll !== null && body?.roll !== "" && Number.isFinite(rollIn)
-        ? Math.max(0, Math.min(99.999, rollIn))
-        : Math.random() * 100;
-      const verdict = evaluatePolicy(own.voice_policy, cleaned.text, count, { roll });
-      return replyJson(res, 200, {
-        ok: true,
-        data: {
-          raw,
-          text: cleaned.text,
-          removed: cleaned.removed,
-          verdict: { send_voice: verdict.sendVoice, reason: verdict.reason },
-          roll,
-          count,
-          policy_text: describePolicy(own.voice_policy),
-          busy_other: busyByOther(),
-        },
-      });
-    } catch (error: any) {
-      return replyJson(res, 500, { ok: false, error: `清洗失败：${msgOf(error)}` });
     }
   });
 
@@ -754,7 +623,7 @@ export function apply(ctx: Context): void {
 
   ctx.tools.register({
     name: "cover_voices",
-    description: "列出「翻唱」可用的音色（默认 futiya_22s＝芙提雅；另有 anke=安可、futiya=芙提雅8秒版、yinse_15s=音色）。",
+    description: "列出「翻唱」可用的音色（读 refs_dir 里的 WAV，如 furina、sandrone；不传 name 时默认第一个）。",
     schema: { type: "object", properties: {} },
     danger: "safe",
     run: safe(async () => cover.voicesText()),
@@ -771,7 +640,7 @@ export function apply(ctx: Context): void {
       type: "object",
       properties: {
         song: { type: "string", description: "歌名或文件名（可以只写一部分，比如「牵丝戏」「宙船」）" },
-        voice: { type: "string", description: "音色名，默认 futiya_22s（芙提雅）；可选 anke（安可）、futiya（芙提雅8秒版）、yinse_15s" },
+        voice: { type: "string", description: "音色名（见 cover_voices 的列表，如 furina、sandrone）" },
         pitch: { type: "integer", description: "变调半音数，默认 0；男歌女唱可以试 +3~+5，女歌男唱 -3~-5" },
         steps: { type: "integer", description: "扩散步数，默认 30；越大越细但越慢（10~60）" },
       },
@@ -794,7 +663,7 @@ export function apply(ctx: Context): void {
       type: "object",
       properties: {
         song: { type: "string", description: "歌名或文件名（可以只写一部分，比如「牵丝戏」「地上之星」）" },
-        voice: { type: "string", description: "音色名，默认 futiya（芙提雅）；可选 anke（安可）" },
+        voice: { type: "string", description: "音色名（见 cover_voices 的列表，如 furina、sandrone）" },
         pitch: { type: "integer", description: "整体升降调半音数，默认 0" },
         polish: { type: "boolean", description: "是否允许稍微润色中文歌词，默认 true；用户说「不要改词/忠实原意」时传 false" },
         lyrics: { type: "string", description: "可选：用户自己指定的中文歌词，每句用 | 或换行分隔，按顺序对应原曲各句" },
@@ -808,7 +677,7 @@ export function apply(ctx: Context): void {
   ctx.tools.register({
     name: "song_download",
     description:
-      "用户点的歌不在本地曲库里时调用：上网搜索并把歌曲下载到下载目录（默认 D:\\mp3\\新增）。"
+      "用户点的歌不在本地曲库里时调用：上网搜索并把歌曲下载到子插件配置的下载目录。"
       + "优先搜哔哩哔哩（B 站视频，用 yt-dlp 提取音频），找不到再去 GD 音乐台（网易云/QQ/酷我/酷狗/咪咕，320k mp3），统一存成 mp3。"
       + "下载成功后返回保存路径；之后可用返回的歌名调 cover_song / cover_song_chinese 翻唱。"
       + "会过滤纯音乐、伴奏、无人声的版本（先看标题，再检测是否真有人声歌词），只下带歌词的版本；耗时 10~90 秒，一次下载一首，调用后等结果不要重复调。",
@@ -822,41 +691,6 @@ export function apply(ctx: Context): void {
     },
     danger: "ask",
     run: safe(async (args: any) => cover.download(args)),
-  });
-
-  ctx.tools.register({
-    name: "voice_clean",
-    description:
-      "整理准备发出去的回复文本，并按嗓子的语音规则判断这一条该不该发语音："
-      + "去掉 [[voice:...]]/<voice:...> 这类会被当成假标记的写法、去掉括号里的动作/神态描写、去掉结尾引导对方接话的反问钩子，再按语音规则（总开关 / 长度上限 / 每 N 条发 1 条 / 概率开关 / 中文翻唱是否占用嗓子）说明这次发不发语音。"
-      + "返回里的「清洗后的正文」就是要发给用户看的文字。",
-    schema: {
-      type: "object",
-      properties: {
-        text: { type: "string", description: "要清洗的回复全文" },
-        count: { type: "integer", description: "可选：这是本次会话的第几条回复，默认 1" },
-        roll: { type: "number", description: "可选：概率掷点 0–100，不填则随机" },
-      },
-      required: ["text"],
-    },
-    danger: "safe",
-    run: safe(async (args: any) => {
-      const cleaned = cleanReply(String(args?.text ?? ""));
-      const own = await readOwn(ctx);
-      const countIn = Math.trunc(Number(args?.count ?? 1));
-      const count = Number.isFinite(countIn) && countIn >= 1 ? countIn : 1;
-      const rollIn = Number(args?.roll);
-      const roll = Number.isFinite(rollIn) ? Math.max(0, Math.min(99.999, rollIn)) : Math.random() * 100;
-      const verdict = evaluatePolicy(own.voice_policy, cleaned.text, count, { roll });
-      const lines = [
-        "清洗后的正文：",
-        cleaned.text || "（空）",
-        "",
-        `去掉：语音标记 ${cleaned.removed.markers} 处 · 括号描写 ${cleaned.removed.stage} 处 · 结尾钩子 ${cleaned.removed.hooks} 句`,
-        `语音规则（${describePolicy(own.voice_policy)}）：${verdict.sendVoice ? "这次可以发语音" : "这次只发文字"} —— ${verdict.reason}（第 ${count} 条，掷点 ${roll.toFixed(1)}）`,
-      ];
-      return lines.join("\n");
-    }),
   });
 
   // ── 生命周期 ──────────────────────────────────────────────

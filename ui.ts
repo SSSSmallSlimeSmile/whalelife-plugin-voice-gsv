@@ -151,6 +151,26 @@ export function sanitize(input: any): { top: Record<string, unknown>; gsv: Recor
     const value = text((src as any)[key]);
     if (value.length <= 2000 && !/[<>]/.test(value)) top[key] = value === def ? "" : value;
   }
+  // 语音规则（「语音规则」页的 6 个控件；默认关）。页面按 vp_* 平铺提交，直接 POST 也认 voice_policy 对象。
+  {
+    const vpObj: any = src.voice_policy && typeof src.voice_policy === "object" ? src.voice_policy : null;
+    const vpFlat = ["vp_enabled", "vp_length_guard", "vp_max_chars", "vp_every_n", "vp_prob_enabled", "vp_prob_percent"].some((k) => k in src);
+    if (vpObj || vpFlat) {
+      const pick = (flatKey: string, objKey: string) => (flatKey in src ? src[flatKey] : vpObj ? vpObj[objKey] : undefined);
+      const clampInt = (v: any, lo: number, hi: number, fb: number) => {
+        const n = numberOnly(v);
+        return Number.isFinite(n) ? Math.min(hi, Math.max(lo, Math.round(n))) : fb;
+      };
+      top.voice_policy = {
+        enabled: bool(pick("vp_enabled", "enabled")),
+        length_guard: bool(pick("vp_length_guard", "length_guard")),
+        max_chars: clampInt(pick("vp_max_chars", "max_chars"), 10, 2000, 80),
+        every_n: clampInt(pick("vp_every_n", "every_n"), 1, 50, 1),
+        prob_enabled: bool(pick("vp_prob_enabled", "prob_enabled")),
+        prob_percent: clampInt(pick("vp_prob_percent", "prob_percent"), 0, 100, 50),
+      };
+    }
+  }
   if ("tune_presets" in src) {
     const list = Array.isArray(src.tune_presets) ? src.tune_presets : [];
     const kept: { name: string; params: Record<string, unknown> }[] = [];
@@ -301,38 +321,54 @@ export function sanitize(input: any): { top: Record<string, unknown>; gsv: Recor
 }
 
 const STYLE = `
+:root{--vg-accent:#7c5cff;--vg-a-ink:#6d4aff;--vg-a-hover:#5a37e8;--vg-a-rgb:124,92,255;--vg-muted:#6e7481;--vg-card-bg:rgba(124,92,255,.018);--vg-card-bd:rgba(124,92,255,.13)}
+html[data-theme="fresh"]{--vg-accent:#0f8a80;--vg-a-ink:#0c6f68;--vg-a-hover:#0a5b55;--vg-a-rgb:15,138,128;--vg-muted:#5d7b7c;--vg-card-bg:rgba(15,138,128,.010);--vg-card-bd:rgba(15,138,128,.09);--accent:#0f8a80;--accent-hover:#0c6f68;--accent-soft:#e2f4f1;--text:#22383a;--muted:#5d7b7c;--line:#d8eae7;--bg:#f2f9f7;--surface:#ffffff}
+body,body *{transition:background-color .32s ease,color .32s ease,border-color .32s ease,box-shadow .32s ease}
+@media (prefers-reduced-motion:reduce){body,body *{transition:none}}
+.vg-theme{display:inline-flex;gap:2px;padding:2px;border:1px solid var(--line);border-radius:9px;background:rgba(127,127,127,.06)}
+.vg-theme-btn{appearance:none;border:0;background:transparent;color:var(--muted);font:inherit;font-size:12.5px;line-height:1.4;padding:5px 11px;border-radius:7px;cursor:pointer;font-family:inherit}
+.vg-theme-btn:hover{color:var(--text)}
+.vg-theme-btn.on{background:var(--vg-accent);color:#fff;font-weight:600}
 .panel-body .pg-row{display:block;margin:0}
 .panel-body .pg-label{display:block!important;font-size:15px!important;font-weight:700!important;color:inherit;margin:0 0 10px;line-height:1.45}
 .panel-body .pg-row input[type=text],.panel-body .pg-row input[type=password],.panel-body .pg-row input[type=number],.panel-body .pg-row select,.panel-body .pg-row textarea{display:block;width:100%;box-sizing:border-box;padding:10px 13px;font-size:14px;line-height:1.4;border-radius:8px;border:1px solid rgba(127,127,127,.35);background:transparent;color:inherit;font-family:inherit}
-.panel-body .pg-row input:focus,.panel-body .pg-row select:focus,.panel-body .pg-row textarea:focus{outline:none;border-color:#7c5cff;box-shadow:0 0 0 3px rgba(124,92,255,.12)}
+.panel-body .pg-row input:focus,.panel-body .pg-row select:focus,.panel-body .pg-row textarea:focus{outline:none;border-color:var(--vg-accent);box-shadow:0 0 0 3px rgba(var(--vg-a-rgb),.12)}
 .panel-body .pg-row input:disabled,.panel-body .pg-row select:disabled{opacity:.55;cursor:not-allowed}
 .panel-body .pg-check{display:flex!important;align-items:center;gap:10px}
 .panel-body .pg-check .pg-label{margin:0}
 .panel-body .pg-pair{display:grid;grid-template-columns:1fr 1fr;column-gap:36px;margin:0 0 30px}
 .panel-body .pg-pair>.pg-item:only-child{grid-column:1/-1}
 .panel-body .pg-item{min-width:0}
-.panel-body .pg-hint{margin:10px 0 0;font-size:13.5px;line-height:1.72;color:#6e7481}
-.panel-body .pg-hint a{color:#6d4aff;font-weight:600;text-decoration:underline;text-underline-offset:2px}
-.panel-body .pg-hint a:hover{color:#5a37e8}
+.panel-body .pg-pg>.pg-item{margin:0 0 26px}
+.panel-body .pg-hint{margin:10px 0 0;font-size:13.5px;line-height:1.72;color:var(--vg-muted)}
+.panel-body .pg-hint a{color:var(--vg-a-ink);font-weight:600;text-decoration:underline;text-underline-offset:2px}
+.panel-body .pg-hint a:hover{color:var(--vg-a-hover)}
 .pg-actions{display:flex;align-items:center;gap:12px;margin-left:auto}
 .pg-state{margin:0 0 22px;padding:14px 16px;border-radius:10px;font-size:14px;line-height:1.7;border:1px solid transparent}
 .pg-state.on{background:rgba(5,150,105,.10);border-color:rgba(5,150,105,.35);color:#047857}
 .pg-state.off{background:rgba(127,127,127,.10);border-color:rgba(127,127,127,.35);color:#5f6673}
 .pg-result{margin:22px 0 0;padding:14px 16px;border-radius:10px;font-size:14px;line-height:1.7;white-space:pre-wrap;word-break:break-word;border:1px solid transparent}
-.pg-result.wait{background:rgba(124,92,255,.10);border-color:rgba(124,92,255,.35);color:#6d4aff}
+.pg-result.wait{background:rgba(var(--vg-a-rgb),.10);border-color:rgba(var(--vg-a-rgb),.35);color:var(--vg-a-ink)}
 .pg-result.ok{background:rgba(5,150,105,.10);border-color:rgba(5,150,105,.35);color:#047857}
 .pg-result.err{background:rgba(220,38,38,.10);border-color:rgba(220,38,38,.35);color:#b91c1c}
-.pg-tip{margin:0 0 26px;padding:14px 16px;border-radius:10px;font-size:13px;line-height:1.75;background:rgba(124,92,255,.08);border:1px solid rgba(124,92,255,.25);color:#6d4aff}
-.pg-sub{margin:0 0 14px;font-size:13px;font-weight:700;color:#6e7481;letter-spacing:.06em}
+.pg-tip{margin:0 0 26px;padding:14px 16px;border-radius:10px;font-size:13px;line-height:1.75;background:rgba(var(--vg-a-rgb),.08);border:1px solid rgba(var(--vg-a-rgb),.25);color:var(--vg-a-ink)}
+.pg-card{margin:0 0 16px;padding:16px 18px 18px;border:1px solid var(--vg-card-bd);border-radius:12px;background:var(--vg-card-bg)}
+.pg-card>.pg-card-h{margin:0 0 14px;font-size:15px;font-weight:700;display:flex;align-items:baseline;gap:8px;flex-wrap:wrap}
+.pg-card-h small{font-weight:400;color:var(--vg-muted);font-size:12.5px}
+.panel-body .pg-card .pg-item{margin:0 0 18px}
+.panel-body .pg-card .pg-item:last-child{margin-bottom:0}
+.panel-body .pg-card .pg-pair{margin:0 0 18px}
+.panel-body .pg-card .pg-pair:last-child{margin-bottom:0}
+.pg-sub{margin:0 0 14px;font-size:13px;font-weight:700;color:var(--vg-muted);letter-spacing:.06em}
 .pg-fieldset{margin:0 0 18px;padding:14px 16px 16px;border:1px solid rgba(127,127,127,.30);border-radius:10px;background:rgba(127,127,127,.05)}
-.pg-fieldset>legend{padding:0 8px;font-size:13px;font-weight:700;color:#6e7481;letter-spacing:.04em}
+.pg-fieldset>legend{padding:0 8px;font-size:13px;font-weight:700;color:var(--vg-muted);letter-spacing:.04em}
 .pg-fieldset>textarea{width:100%;box-sizing:border-box}
 .pg-btns{display:flex;gap:12px;flex-wrap:wrap;margin:0 0 10px}
 .pg-hint .btn{margin-left:8px;padding:3px 10px;font-size:12px}
 .pg-voice-list{display:flex;flex-direction:column;gap:6px}
 .pg-voice-row{text-align:left;padding:8px 12px;font-size:13.5px;line-height:1.5;border-radius:8px;border:1px solid rgba(127,127,127,.28);background:transparent;color:inherit;cursor:pointer;font-family:inherit}
 .pg-voice-row:hover{background:rgba(127,127,127,.10)}
-.pg-voice-row.on{border-color:#7c5cff;background:rgba(124,92,255,.12);color:#6d4aff;font-weight:700}
+.pg-voice-row.on{border-color:var(--vg-accent);background:rgba(var(--vg-a-rgb),.12);color:var(--vg-a-ink);font-weight:700}
 .pg-tone-log{display:flex;flex-direction:column;gap:6px}
 .pg-tone-log-row{padding:8px 12px;font-size:13.5px;line-height:1.6;border-radius:8px;border:1px solid rgba(127,127,127,.28)}
 .pg-tone-log-row.bad{opacity:.72;border-style:dashed}
@@ -343,7 +379,7 @@ const STYLE = `
 .pg-tabs{display:flex;gap:4px;flex-wrap:wrap;margin-right:auto}
 .pg-tab{padding:7px 13px;font-size:14px;line-height:1.2;border-radius:8px;border:1px solid transparent;background:transparent;color:inherit;cursor:pointer;font-family:inherit;opacity:.7}
 .pg-tab:hover{opacity:1;background:rgba(127,127,127,.10)}
-.pg-tab.on{opacity:1;font-weight:700;background:rgba(124,92,255,.12);border-color:rgba(124,92,255,.35);color:#6d4aff}
+.pg-tab.on{opacity:1;font-weight:700;background:rgba(var(--vg-a-rgb),.12);border-color:rgba(var(--vg-a-rgb),.35);color:var(--vg-a-ink)}
 .pg-pg{display:block}
 .pg-pg[hidden]{display:none!important}
 @media(max-width:760px){.panel-body .pg-pair{grid-template-columns:1fr}}
@@ -400,8 +436,8 @@ const ABOUT_STYLE = `
 .about-md table{border-collapse:collapse;margin:10px 0;font-size:13px;display:block;overflow:auto}
 .about-md th,.about-md td{border:1px solid rgba(127,127,127,.3);padding:5px 9px;text-align:left;vertical-align:top}
 .about-md th{background:rgba(127,127,127,.10)}
-.about-md blockquote{margin:8px 0;padding:2px 12px;border-left:3px solid rgba(124,92,255,.45);opacity:.85}
-.about-md a{color:#6d4aff}
+.about-md blockquote{margin:8px 0;padding:2px 12px;border-left:3px solid rgba(var(--vg-a-rgb),.45);opacity:.85}
+.about-md a{color:var(--vg-a-ink)}
 .about-md hr{border:none;border-top:1px solid rgba(127,127,127,.25);margin:18px 0}
 `;
 
@@ -488,6 +524,13 @@ export function renderPage(cfg: any, status: any = {}, ttsList: any[] = [], abou
   const fromModel = engineNow.startsWith("tts:");
   const scopeNow = c.auto_scope === "all" || c.auto_scope === "lead" ? c.auto_scope : "f9";
   const autoOn = c.auto_read === true;
+  const vp: any = (c.voice_policy && typeof c.voice_policy === "object") ? c.voice_policy : {};
+  const vpOn = vp.enabled === true;
+  const vpLen = vp.length_guard !== false;
+  const vpMax = Number.isFinite(Number(vp.max_chars)) ? Number(vp.max_chars) : 80;
+  const vpEvery = Number.isFinite(Number(vp.every_n)) ? Number(vp.every_n) : 1;
+  const vpProbOn = vp.prob_enabled === true;
+  const vpProb = Number.isFinite(Number(vp.prob_percent)) ? Number(vp.prob_percent) : 50;
   const earOn = status?.earInstalled === true;
   const dis = cloud ? "" : " disabled";
   const voiceList: any[] = Array.isArray((c as any).voices) ? ((c as any).voices as any[]) : [];
@@ -563,9 +606,10 @@ export function renderPage(cfg: any, status: any = {}, ttsList: any[] = [], abou
       }).join("<br>")
     : "（音色库还是空的）";
   return `<!doctype html>
-<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<html lang="zh-CN" data-theme="soft"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>嗓子 · 配置</title>
 <link rel="stylesheet" href="/ui/styles.css">
+<script>(function(){try{var t=localStorage.getItem("voicehub.theme");if(t!=="fresh"&&t!=="soft")t="soft";document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
 <style>${STYLE}${ABOUT_STYLE}</style></head><body>
 <main class="page">
 <section class="panel">
@@ -579,9 +623,10 @@ export function renderPage(cfg: any, status: any = {}, ttsList: any[] = [], abou
     <button class="pg-tab" type="button" data-pg="pg-engine">引擎</button>
 <button class="pg-tab" type="button" data-pg="pg-deploy">部署</button>
     <button class="pg-tab" type="button" data-pg="pg-cloud">云端</button>
+    <button class="pg-tab" type="button" data-pg="pg-policy">语音规则</button>
     <button class="pg-tab" type="button" data-pg="pg-about">关于</button>
   </div>
-  <div class="pg-actions"><button class="btn primary" type="button" id="save">保存</button></div>
+  <div class="pg-actions"><div class="vg-theme" role="group" aria-label="配色风格"><button type="button" class="vg-theme-btn" data-theme="soft" title="嗓子同款紫调，柔和一点">柔和</button><button type="button" class="vg-theme-btn" data-theme="fresh" title="薄荷青，清新一点">清新</button></div><button class="btn primary" type="button" id="save">保存</button></div>
 </div>
 <div class="panel-body">
 
@@ -597,13 +642,20 @@ export function renderPage(cfg: any, status: any = {}, ttsList: any[] = [], abou
 <section class="pg-pg" id="pg-say">
 <p class="pg-tip">念之前会自动去掉：代码块、表格、链接、Windows 路径（换成「（略）」）、图片标记。<br>长回复按句切成多段，一段念完再念下一段。</p>
 
-<div class="pg-pair">
-  <div class="pg-item"><div class="pg-row"><div class="pg-check"><input type="checkbox" id="enabled"${c.enabled ? " checked" : ""}><label class="pg-label" for="enabled">允许念出来（总开关）</label></div><p class="pg-hint">关掉就完全不出声，聊天页的「念」按钮也不响。</p></div></div>
-  <div class="pg-item"><div class="pg-row"><label class="pg-label" for="engine">合成引擎</label><select id="engine">${engineOptions(c.engine, ttsList, esc)}</select><p class="pg-hint">本地用你给的参考音色，不用等网络；云端字段在「云端」那页。</p></div></div>
-</div>
+<div class="pg-card">
+<h3 class="pg-card-h">开关 <small>允许念出来 · 自动念</small></h3>
+<div class="pg-item"><div class="pg-row"><div class="pg-check"><input type="checkbox" id="enabled"${c.enabled ? " checked" : ""}><label class="pg-label" for="enabled">允许念出来（总开关）</label></div><p class="pg-hint">关掉就完全不出声，聊天页的「念」按钮也不响。</p></div></div>
 
 <div class="pg-pair">
-  <div class="pg-item"><div class="pg-row"><div class="pg-check"><input type="checkbox" id="auto_read"${autoOn ? " checked" : ""}><label class="pg-label" for="auto_read">自动念</label></div><p class="pg-hint">勾上才自动出声，默认不勾。关着的时候网页回复不念，聊天页那颗「念」按钮照旧能点。</p></div><div class="pg-row" style="margin-top:12px"><label class="pg-label" for="auto_scope">什么时候出声</label><select id="auto_scope"${autoOn ? "" : " disabled"}><option value="f9"${scopeNow === "f9" ? " selected" : ""}${earOn ? "" : " disabled"}>只有按 F9 说话才念${earOn ? "" : "（「耳朵」没启用，选不了）"}</option><option value="all"${scopeNow === "all" ? " selected" : ""}>每一句回复都念（网页打字也念）</option><option value="lead"${scopeNow === "lead" ? " selected" : ""}>只念回复的开头第一段</option></select><p class="pg-hint">${earOn ? "同一个回复只念一次：按 F9 说的由「耳朵」交过来念，网页里打的由这里自己念。" : "「耳朵」插件现在没启用，所以「每一句回复都念」和「只念开头第一段」这两档可用。"}</p></div></div>
+  <div class="pg-item"><div class="pg-row"><div class="pg-check"><input type="checkbox" id="auto_read"${autoOn ? " checked" : ""}><label class="pg-label" for="auto_read">自动念</label></div><p class="pg-hint">勾上才自动出声，默认不勾。关着的时候网页回复不念，聊天页那颗「念」按钮照旧能点。</p></div></div>
+  <div class="pg-item"><div class="pg-row"><label class="pg-label" for="auto_scope">什么时候出声</label><select id="auto_scope"${autoOn ? "" : " disabled"}><option value="f9"${scopeNow === "f9" ? " selected" : ""}${earOn ? "" : " disabled"}>只有按 F9 说话才念${earOn ? "" : "（「耳朵」没启用，选不了）"}</option><option value="all"${scopeNow === "all" ? " selected" : ""}>每一句回复都念（网页打字也念）</option><option value="lead"${scopeNow === "lead" ? " selected" : ""}>只念回复的开头第一段</option></select><p class="pg-hint">${earOn ? "同一个回复只念一次：按 F9 说的由「耳朵」交过来念，网页里打的由这里自己念。" : "「耳朵」插件现在没启用，所以「每一句回复都念」和「只念开头第一段」这两档可用。"}</p></div></div>
+</div>
+</div>
+
+<div class="pg-card">
+<h3 class="pg-card-h">声音 <small>引擎 · 语速 · 音色 · 步数</small></h3>
+<div class="pg-pair">
+  <div class="pg-item"><div class="pg-row"><label class="pg-label" for="engine">合成引擎</label><select id="engine">${engineOptions(c.engine, ttsList, esc)}</select><p class="pg-hint">本地用你给的参考音色，不用等网络；云端字段在「云端」那页。</p></div></div>
   <div class="pg-item"><div class="pg-row"><label class="pg-label" for="speed">语速</label><input type="number" id="speed" step="0.1" min="0.5" max="2" value="${esc(c.speed)}"><p class="pg-hint">0.5 到 2.0，默认 1.1。云端不支持调语速。</p></div></div>
 </div>
 
@@ -614,30 +666,48 @@ export function renderPage(cfg: any, status: any = {}, ttsList: any[] = [], abou
 
 <div class="pg-pair">
   <div class="pg-item"><div class="pg-row"><label class="pg-label" for="url">合成地址</label><input type="text" id="url" value="${esc(c.url)}"><p class="pg-hint">默认 http://127.0.0.1:9880，端口要和「引擎」那页的「端口」一致。</p></div></div>
-  <div class="pg-item"><div class="pg-row"><label class="pg-label" for="max_chars">每段最多几个字</label><input type="number" id="max_chars" step="10" min="40" max="200" value="${esc(c.max_chars)}"><p class="pg-hint">太长容易读出怪音，一般 110 就够。</p></div></div><div class="pg-item"><div class="pg-row"><label class="pg-label" for="pronounce_keep">这些词原样念，不改中文</label><input type="text" id="pronounce_keep" value="${esc((Array.isArray(c.pronounce_keep) ? c.pronounce_keep : []).join(", "))}" placeholder="GB, MB, KB"><p class="pg-hint">中英混排时数字和字母会被读成中文（4.3 GB → 四点三吉字节）。列在这里的词原样交给引擎按英文念，逗号分隔；清空就全用中文读法。</p></div></div>
+  <div class="pg-item"><div class="pg-row"><label class="pg-label" for="max_chars">每段最多几个字</label><input type="number" id="max_chars" step="10" min="40" max="200" value="${esc(c.max_chars)}"><p class="pg-hint">太长容易读出怪音，一般 110 就够。</p></div></div>
+</div>
 </div>
 
-<div class="pg-item"><div class="pg-row"><label class="pg-label" for="pronounce_cn">这些词强制按中文念</label><input type="text" id="pronounce_cn" value="${esc((Array.isArray(c.pronounce_cn) ? c.pronounce_cn : []).join(", "))}" placeholder="ms, K, v5turbo=维五turbo"><p class="pg-hint">列在这里的词不管前后有没有汉字都按中文念，逗号分隔。只写词就查内置读法（ms → 毫秒）；想指定读法写「词=读法」。同一个词两边都写时，以这一栏为准。最多 40 个。</p></div></div>
+<div class="pg-card">
+<h3 class="pg-card-h">念法 <small>中英混排怎么念</small></h3>
+<div class="pg-pair">
+  <div class="pg-item"><div class="pg-row"><label class="pg-label" for="pronounce_keep">这些词原样念，不改中文</label><input type="text" id="pronounce_keep" value="${esc((Array.isArray(c.pronounce_keep) ? c.pronounce_keep : []).join(", "))}" placeholder="GB, MB, KB"><p class="pg-hint">中英混排时数字和字母会被读成中文（4.3 GB → 四点三吉字节）。列在这里的词原样交给引擎按英文念，逗号分隔；清空就全用中文读法。</p></div></div>
+  <div class="pg-item"><div class="pg-row"><label class="pg-label" for="pronounce_cn">这些词强制按中文念</label><input type="text" id="pronounce_cn" value="${esc((Array.isArray(c.pronounce_cn) ? c.pronounce_cn : []).join(", "))}" placeholder="ms, K, v5turbo=维五turbo"><p class="pg-hint">列在这里的词不管前后有没有汉字都按中文念，逗号分隔。只写词就查内置读法（ms → 毫秒）；想指定读法写「词=读法」。同一个词两边都写时，以这一栏为准。最多 40 个。</p></div></div>
+</div>
+</div>
+
+<div class="pg-card">
+<h3 class="pg-card-h">播放 <small>流水 · 抢占 · 默认参考音</small></h3>
 <div class="pg-item"><div class="pg-row"><div class="pg-check"><input type="checkbox" id="pipe_sentences"${c.pipe_sentences !== false ? " checked" : ""}><label class="pg-label" for="pipe_sentences">句子级流水（长文先出声）</label></div><p class="pg-hint">勾上后：第一句合成完就开始播，播的时候下一句已经在合成——等待从「每句都等」变成「只等第一句」。每句仍是完整的 wav 顺序播放，不做波形拼接。关掉就退回「合成一句、播一句」的串行。</p></div></div>
 <div class="pg-item"><div class="pg-row"><div class="pg-check"><input type="checkbox" id="interrupt_reading"${c.interrupt_reading === true ? " checked" : ""}><label class="pg-label" for="interrupt_reading">新的顶掉旧的</label></div><p class="pg-hint">勾上后：新的一段念话进来，正在念的那句当场掐掉，排队的也一起清，只念新的这一段。不勾就排队——正在念的照样念完，队列满了（两条）才丢最老的那条。</p></div></div>
 <div class="pg-item"><div class="pg-row"><div class="pg-check"><input type="checkbox" id="sync_default_refer"${c.sync_default_refer !== false ? " checked" : ""}><label class="pg-label" for="sync_default_refer">自动把当前音色设成引擎默认</label></div><p class="pg-hint">勾上后：启动服务或第一次念话时，先让引擎记住这套参考音，之后念话不再传音频路径和对应文本（少两个逐字要对上的字段）。引擎重启会丢，插件会重设一次；关掉它就每轮都带着传。</p></div></div>
-<div class="pg-item"><div class="pg-row">
-  <label class="pg-label" for="tail_silence_ms">末尾补静音（毫秒）</label>
-  <input type="number" id="tail_silence_ms" min="0" max="2000" step="50" value="${tailSilenceNow}">
-  <p class="pg-hint">默认 300。合成完在末尾补一段静到零的空白，收尾听上去是说完，不是被切断。填 0 不补。</p>
-</div></div>
+</div>
 
-<div class="pg-item"><div class="pg-row">
-  <label class="pg-label" for="fragment_interval">分段之间补静音（秒，留空=引擎默认）</label>
-  <input type="number" id="fragment_interval" min="0" max="3" step="0.1" value="${fragNow}">
-  <p class="pg-hint">留空就不传给引擎，用它自己的默认（实测 0.3 秒，只算按标点切开的段与段之间）；填 0~3 就原样当 fragment_interval 发过去。句子里逗号的停顿是模型自己念的，不归这个管；末尾那段见上面的「末尾补静音」。</p>
-</div></div>
+<div class="pg-card">
+<h3 class="pg-card-h">静音 <small>末尾和段间各补多少</small></h3>
+<div class="pg-pair">
+  <div class="pg-item"><div class="pg-row">
+    <label class="pg-label" for="tail_silence_ms">末尾补静音（毫秒）</label>
+    <input type="number" id="tail_silence_ms" min="0" max="2000" step="50" value="${tailSilenceNow}">
+    <p class="pg-hint">默认 300。合成完在末尾补一段静到零的空白，收尾听上去是说完，不是被切断。填 0 不补。</p>
+  </div></div>
+  <div class="pg-item"><div class="pg-row">
+    <label class="pg-label" for="fragment_interval">分段之间补静音（秒，留空=引擎默认）</label>
+    <input type="number" id="fragment_interval" min="0" max="3" step="0.1" value="${fragNow}">
+    <p class="pg-hint">留空就不传给引擎，用它自己的默认（实测 0.3 秒，只算按标点切开的段与段之间）；填 0~3 就原样当 fragment_interval 发过去。句子里逗号的停顿是模型自己念的，不归这个管；末尾那段见上面的「末尾补静音」。</p>
+  </div></div>
+</div>
+</div>
 </section>
+
 
 <section class="pg-pg" id="pg-voice" hidden>
 <p class="pg-tip">一只嗓子 = 一段参考音频 + 它在说什么。引擎对着这两样学声音，所以那行文本要跟音频逐字对应，写错声音会飘。</p>
 
-<p class="pg-sub">念话时用哪套</p>
+<div class="pg-card">
+<h3 class="pg-card-h">念话时用哪套</h3>
 <div class="pg-pair">
   <div class="pg-item"><div class="pg-row"><label class="pg-label" for="voice_base">用哪只嗓子</label><select id="voice_base">${voiceBaseOpts}</select><select id="voice_tone">${voiceToneOpts}</select><input type="hidden" id="voice_name" value="${esc(voiceNow)}"><p class="pg-hint">先选音色，再选情绪：同一个声音可以挂多种情绪，每种情绪各配一段带那种口气的参考音。情绪那栏里没有想要的，说明还没给这个音色存过。选「不用库」就用本页最底下折起来的「手填」。改动要保存。</p><div class="pg-btns" style="margin:8px 0 0"><button class="btn" type="button" id="check_ref">检查这套参考音</button></div><div class="pg-result" id="ref_report" hidden></div></div></div>
 </div>
@@ -649,12 +719,16 @@ export function renderPage(cfg: any, status: any = {}, ttsList: any[] = [], abou
   <p class="pg-hint"><b>手动永远优先</b>：写 <code>furina@撒娇</code> 就直接用撒娇。<br>上面选的档位决定不写具体情绪时怎么办：<br>· <b>本色</b>（不带 @）：不指定 = 本色，不调模型、不随机<br>· <b>auto</b>：不指定 = 只让下面的对话模型按要念的文字挑；挑不出 / 答「无」/ 失败 = 本色<br>· <b>semi</b>：不指定 = 只按「情绪」页的「semi 情绪识别词」快筛，句子里命中哪个词就用哪个情绪；没命中 = 本色（不调模型、不随机）<br>· <b>semi+auto</b>：先按识别词快筛，命中哪个词就用哪个情绪；没命中再让对话模型挑；挑不出 = 本色<br>· <b>random</b>：不指定 = 从该音色已有情绪里随机抽一条（避开上一次用过的）<br>调用方也可以明确写 <code>furina@auto</code> / <code>furina@semi</code> / <code>furina@semi_auto</code> / <code>furina@random</code>，含义同上。</p>
 </div></div>
 
-<p class="pg-sub">音色库 <span id="voice_count"></span></p>
+</div>
+<div class="pg-card">
+<h3 class="pg-card-h">音色库 <span id="voice_count"></span></h3>
 <div class="pg-pair">
   <div class="pg-item"><div class="pg-row"><label class="pg-label">库里的嗓子</label><div id="voice_list"></div><div class="pg-hint" id="voice_detail" style="margin-top:6px"></div><div class="pg-btns" style="margin:10px 0 0"><button class="btn" type="button" id="del_voice">删掉选中的</button><button class="btn" type="button" id="try_voice">试听参考音</button><button class="btn" type="button" id="rename_voice">改名 / 改情绪</button></div><audio id="voice_audio" controls style="width:100%;margin-top:8px" preload="none"></audio></div></div>
 </div>
 
-<p class="pg-sub">加一条新音色</p>
+</div>
+<div class="pg-card">
+<h3 class="pg-card-h">加一条新音色</h3>
 <div class="pg-pair">
   <div class="pg-item"><div class="pg-row"><label class="pg-label" for="refs" id="refs_label">参考音目录里的文件</label><select id="refs"><option value="">（点「读目录」）</option></select><div class="pg-btns" style="margin:8px 0 0"><button class="btn" type="button" id="reload_refs">读目录</button></div><p class="pg-hint">从启动参数 --allow-path 的目录里读。挑一个会填进下面的表单。</p></div></div>
   <div class="pg-item"><div class="pg-row"><label class="pg-label" for="ref_file">或者上传一个 wav</label><input type="file" id="ref_file" accept=".wav,audio/wav"><p class="pg-hint">上传到参考音目录（启动参数 --allow-path 的第一个目录），只收 wav、上限 20 MB；同名不覆盖，自动加后缀。传完自动填进下面「参考音频」。</p></div></div>
@@ -680,11 +754,14 @@ export function renderPage(cfg: any, status: any = {}, ttsList: any[] = [], abou
   <div class="pg-item"><div class="pg-row"><label class="pg-label" for="prompt_text">参考音频对应文本</label><input type="text" id="prompt_text" value="${esc(c.prompt_text)}"><p class="pg-hint">要跟上面的音频逐字对应，写错了音色会飘。</p></div></div>
 </div>
 </details>
+</div>
 </section>
 
 <section class="pg-pg" id="pg-tone" hidden>
 <p class="pg-tip">嗓子引擎没有情绪参数，情绪全靠参考音带：库里每个「音色@情绪」条目各配一段带那种口气的参考音（在「音色」页存）。念的时候用哪一种，由「音色」页选的档位（本色 / auto / random / 具体情绪）决定。</p>
 
+<div class="pg-card">
+<h3 class="pg-card-h">挑情绪的模型 <small>auto 档用</small></h3>
 <div class="pg-item"><div class="pg-row">
   <label class="pg-label" for="tone_model">挑情绪的对话模型</label>
   <select id="tone_model">${toneModelOpts}</select>
@@ -702,7 +779,10 @@ export function renderPage(cfg: any, status: any = {}, ttsList: any[] = [], abou
   <input type="number" id="short_retry" min="0" max="4" step="1" value="${shortRetryNow}">
   <p class="pg-hint">默认 0（只合一遍）。短句（≤24 字）引擎每次给的时长会差近一倍，短的那版听着像尾字被吞；尾部加静音已经兜住截断，不必再抽。想更保险就调成 1~2。</p>
 </div></div>
+</div>
 
+<div class="pg-card">
+<h3 class="pg-card-h">素材库与识别词</h3>
 <div class="pg-item"><div class="pg-row">
   <label class="pg-label" for="tone_source_dir">情绪素材库根目录</label>
   <input type="text" id="tone_source_dir" value="${esc(toneSourceNow)}">
@@ -714,7 +794,10 @@ export function renderPage(cfg: any, status: any = {}, ttsList: any[] = [], abou
   <textarea id="semi_words" rows="10" spellcheck="false">${esc(semiWordsNow)}</textarea>
   <p class="pg-hint">只在档位选 semi 或 semi+auto 时用：一行一条「情绪: 词, 词」，情绪名要是该音色已存的情绪。句子里命中哪个词就用哪个情绪（按行顺序，先命中先算）；都没命中就按本色念。不调模型、不随机。留空或原样保存 = 用内置那份。</p>
 </div></div>
+</div>
 
+<div class="pg-card">
+<h3 class="pg-card-h">提示词 <small>可改，留空 = 内置</small></h3>
 <div class="pg-item"><div class="pg-row">
   <fieldset class="pg-fieldset">
     <legend>提示词（可改；留空或原样保存 = 用内置那份）</legend>
@@ -727,31 +810,41 @@ export function renderPage(cfg: any, status: any = {}, ttsList: any[] = [], abou
     <textarea id="tone_prompt_source" rows="3" spellcheck="false">${esc(tonePromptSrcNow)}</textarea>
   </fieldset>
 </div></div>
+</div>
 
+<div class="pg-card">
+<h3 class="pg-card-h">各音色已存的情绪</h3>
 <div class="pg-item"><div class="pg-row">
-  <p class="pg-sub">各音色已存的情绪</p>
   <div class="pg-hint">${toneSummary}</div>
   <p class="pg-hint">要加新情绪：到「音色」页填「音色名 + 情绪 + 参考音频」存成音色。念的时候也可以手动指定：<code>小满@撒娇</code>。</p>
 </div></div>
+</div>
 
+<div class="pg-card">
+<h3 class="pg-card-h">新造情绪记录 <span id="tone_log_count"></span></h3>
 <div class="pg-item"><div class="pg-row">
-  <p class="pg-sub">新造情绪记录 <span id="tone_log_count"></span></p>
   <p class="pg-hint">账本保留最近 200 条记录，这里按时间倒序显示最近 80 条。成功的可以试听或撤掉，撤掉时会一并清理未被其他音色使用的自动参考音和试音样本。失败的会显示原因和剩余冷却时间。</p>
   <div id="tone_log" class="pg-tone-log"><div class="pg-hint">点「刷新」看。</div></div>
   <div class="pg-btns" style="margin:8px 0 0"><button class="btn" type="button" id="tone_log_refresh">刷新</button></div>
 </div></div>
+</div>
 
+<div class="pg-card">
+<h3 class="pg-card-h">情绪 → 采样参数预设</h3>
 <div class="pg-item"><div class="pg-row">
-  <p class="pg-sub">情绪 → 采样参数预设</p>
   <p class="pg-hint">一行一条「情绪: 参数」，例如 <code>撒娇: speed=0.95, top_k=8</code>。冒号后面留空 = 清掉这条的参数；没列出来的情绪原样不动。情绪要属于「音色」页选中的那个音色（左边那栏）。</p>
   <textarea id="tone_params_text" rows="6" spellcheck="false" placeholder="撒娇: speed=0.95, top_k=8"></textarea>
   <div class="pg-btns" style="margin:8px 0 0"><button class="btn" type="button" id="save_tone_params">写入情绪参数</button></div>
 </div></div>
+</div>
+
 </section>
 
 <section class="pg-pg" id="pg-tune" hidden>
 <p class="pg-tip">调音台：手动合成一句，用来比音色、试参数——和引擎原版那个 GUI 是同一件事，搬到网页上。<br>选参考音、填文字、调步数 / 种子 / 温度，合成完直接在这儿听。<b>留空的参数交给引擎用它自己的默认值</b>；合成的 wav 跟念话一样落在输出目录，按保留天数清理。</p>
 
+<div class="pg-card">
+<h3 class="pg-card-h">合成一句</h3>
 <div class="pg-item"><div class="pg-row"><label class="pg-label" for="tune_text">要合成的文字</label><textarea id="tune_text" rows="3" maxlength="300" placeholder="填一句想听的话，最多 300 字">嗓子调音台，现在开始试音。</textarea></div></div>
 
 <div class="pg-pair">
@@ -790,23 +883,32 @@ export function renderPage(cfg: any, status: any = {}, ttsList: any[] = [], abou
 </div>
 <div class="pg-result" id="tune_out" hidden></div>
 <audio id="tune_audio" controls style="width:100%;margin-top:12px" preload="none"></audio>
-<div class="pg-item" style="margin-top:12px"><div class="pg-row"><label class="pg-label" for="tune_preset">参数预设</label>
-  <select id="tune_preset"><option value="">（选一个预设）</option></select>
+</div>
+
+<div class="pg-card">
+<h3 class="pg-card-h">参数预设</h3>
+<div class="pg-item" style="margin-top:12px"><div class="pg-row"><select id="tune_preset"><option value="">（选一个预设）</option></select>
   <div class="pg-btns" style="margin:6px 0 0">
     <button class="btn" type="button" id="tune_preset_load">载入这个预设</button>
     <button class="btn" type="button" id="tune_preset_save">把上面这组存成预设</button>
     <button class="btn" type="button" id="tune_preset_del">删掉选中的预设</button>
   </div>
   <p class="pg-hint">把上面调好的参数（语速、步数、温度、top_p、top_k、cfg_rate、重复惩罚、种子、语种、分割、cache-dit）起个名字存起来，下次一键载入。随「保存」写进嗓子配置。</p></div></div>
+</div>
 
-<div class="pg-item" style="margin-top:12px"><div class="pg-row"><p class="pg-sub">最近合成的（点一条重放）</p><div id="tune_hist"></div></div></div>
+<div class="pg-card">
+<h3 class="pg-card-h">最近合成的</h3>
+<div class="pg-item" style="margin-top:12px"><div class="pg-row"><div id="tune_hist"></div></div></div>
+</div>
+
 </section>
 
 <section class="pg-pg" id="pg-train" hidden>
 <p class="pg-tip">用自己的数据训一个新音色。预处理（切分、转写、特征）不在这里做——先在 GPT-SoVITS 的 WebUI 里跑完，产物落在 <code>logs/&lt;数据集名&gt;</code>，这里接着训。<br>一条龙：<b>训练 LoRA → 合并 → 导出 GGUF → 注册音色</b>；跑完重启引擎（或让它重读模型）后，<code>/models</code> 里能看到新音色。训练很吃内存，16 GB 机器跑之前先停掉引擎和别的吃内存的程序。</p>
 
+<div class="pg-card">
+<h3 class="pg-card-h">第 0 步 · 数据预处理（原版 WebUI）</h3>
 <div class="pg-item"><div class="pg-row">
-  <p class="pg-sub">第 0 步 · 数据预处理（原版 WebUI）</p>
   <p class="pg-hint">切分、转写、特征都在这步做，插件不重写这层。原版页面 <code>http://127.0.0.1:9874</code>（<code>K:\\GPT-SoVITS\\repo\\webui.py</code>）；没起时在 repo 目录跑 <code>venv\\Scripts\\python.exe webui.py</code>。产物落在 <code>GPT_SoVITS\\logs\\&lt;数据集名&gt;</code>，回来在下面「数据集」里选它。</p>
   <div class="pg-btns" style="margin:6px 0 0">
     <a class="btn primary" id="tr_webui_open" href="http://127.0.0.1:9874" target="_blank" rel="noopener">打开原版 WebUI</a>
@@ -841,21 +943,34 @@ export function renderPage(cfg: any, status: any = {}, ttsList: any[] = [], abou
 </div>
 <div class="pg-result" id="tr_out" hidden></div>
 <div class="pg-hint" id="tr_checks" style="margin:8px 0 0"></div>
+</div>
 
-<div class="pg-item" style="margin-top:12px"><div class="pg-row"><p class="pg-sub">训练任务</p><div id="tr_jobs"></div></div></div>
+<div class="pg-card">
+<h3 class="pg-card-h">训练参数</h3>
+
+</div>
+
+<div class="pg-card">
+<h3 class="pg-card-h">训练任务与日志</h3>
+<div class="pg-item" style="margin-top:12px"><div class="pg-row"><div id="tr_jobs"></div></div></div>
 <div class="pg-item"><div class="pg-row"><p class="pg-sub">日志（最近 24 行）</p><pre id="tr_log" style="white-space:pre-wrap;word-break:break-all;max-height:300px;overflow:auto;font-size:12px;margin:0;padding:8px;border-radius:8px;background:rgba(127,127,127,.10)"></pre></div></div>
+</div>
+
 </section>
 
 <section class="pg-pg" id="pg-engine" hidden>
 <p class="pg-hint" style="margin:0 0 26px">启动是异步的：命令发出去就返回，模型加载还要几十秒（gsv.cpp 约 25 秒），用「刷新状态」看端口通没通。停止是按端口 ${esc(g.port)} 找进程，连子进程一起结束。</p>
 
-<p class="pg-sub">伴随行为</p>
+<div class="pg-card">
+<h3 class="pg-card-h">伴随行为</h3>
 <div class="pg-pair">
   <div class="pg-item"><div class="pg-row"><div class="pg-check"><input type="checkbox" id="auto_start"${g.auto_start ? " checked" : ""}><label class="pg-label" for="auto_start">跟随宿主启动（宿主起来时自动拉起语音服务）</label></div><p class="pg-hint">默认关着，手动点「启动服务」。勾上后宿主起来会检查端口，已经在跑就不重复拉起。</p></div></div>
   <div class="pg-item"><div class="pg-row"><div class="pg-check"><input type="checkbox" id="stop_on_exit"${g.stop_on_exit ? " checked" : ""}><label class="pg-label" for="stop_on_exit">关闭 WhaleLife 时一并关掉语音服务</label></div><p class="pg-hint">不勾的话，主程序退了服务还留着，下次起来直接复用。</p></div></div>
 </div>
 
-<p class="pg-sub">引擎程序（gsv_server.exe）</p>
+</div>
+<div class="pg-card">
+<h3 class="pg-card-h">引擎程序（gsv_server.exe）</h3>
 <div class="pg-item"><div class="pg-row"><label class="pg-label">音色与模型文件夹</label><div class="pg-btns" style="margin:0"><button class="btn" type="button" id="open_voices">打开音色文件夹</button><button class="btn" type="button" id="open_models">打开模型根目录</button></div><p class="pg-hint">路径按启动参数里的 <code>--models</code> 推，推不出来就看下面那行工作目录。<br>一套音色 = <code>voices\&lt;名字&gt;\manifest.json</code> 加对应的 cond/dit 两个 gguf。<b>加</b>：新建文件夹、放这三样，重启引擎后「检测引擎里有哪些」才列得出来。<b>删</b>：整个文件夹挪走就行，不用改配置（配置里点名的音色被删了会静默换嗓子，记得一起改）。<br>这两个按钮只在本机弹出资源管理器，不读、不改、不删任何文件。引擎跑着的时候别动它正在用的那套，改完要重启才认。</p></div></div>
 <div class="pg-pair">
   <div class="pg-item"><div class="pg-row"><label class="pg-label" for="exe">引擎程序</label><input type="text" id="exe" value="${esc(g.exe)}" placeholder="...\\gsv\\gsv_server.exe"><p class="pg-hint">gsv.cpp 的 gsv_server.exe。路径写错启动会静默失败，看下面的日志。</p></div></div>
@@ -882,33 +997,41 @@ export function renderPage(cfg: any, status: any = {}, ttsList: any[] = [], abou
 
 
 
-<p class="pg-sub">输出文件清理</p>
+</div>
+<div class="pg-card">
+<h3 class="pg-card-h">输出文件清理</h3>
 <p class="pg-hint" style="margin:0 0 16px">每次念话存下的 wav 都在 data 的 out 目录里。启动 60 秒后清一次，之后每 6 小时一次：先删超过保留天数的，剩下的还多于上限就从最旧的开始删。被删掉的那几条在聊天记录里点不开——只留你设的量。</p>
 <div class="pg-pair">
   <div class="pg-item"><div class="pg-row"><label class="pg-label" for="out_keep_days">保留几天</label><input type="number" id="out_keep_days" step="1" min="1" max="365" value="${esc(c.out_keep_days ?? 7)}"><p class="pg-hint">默认 7 天。比这个旧的 wav 会被清掉。至少要 1。</p></div></div>
   <div class="pg-item"><div class="pg-row"><label class="pg-label" for="out_max_files">最多留几个</label><input type="number" id="out_max_files" step="1" min="1" max="200000" value="${esc(c.out_max_files ?? 300)}"><p class="pg-hint">默认 300 个。天数清完还超这个数，就从最旧的往下删，直到剩这么多。</p></div></div>
 </div>
 
+</div>
 </section>
 
 <section class="pg-pg" id="pg-deploy" hidden>
 <p class="pg-tip">这一页只在「换台机器、或者给别人装」时用。<b>本机已经能念话的话，这一页可以整页不管</b>——十七项全绿就是好的，一个字都不用填。</p>
 
-<p class="pg-sub">先看自己属于哪种</p>
+<div class="pg-card">
+<h3 class="pg-card-h">先看自己属于哪种</h3>
 <div class="pg-item">
 <p class="pg-hint"><b>· 本机已有引擎（现在这种）</b>：点下面「② 解包根目录」里的「检查缺什么」，十七项全绿就完事，不用装、不用改配置。<br>
 <b>· 换台机器 / 自己重装</b>：手上有那个 3.16 GB 的完整包，走下面「③ 本地包安装」填路径 →「看一下这个包」→「从本地包安装」。<br>
 <b>· 手上什么都没有</b>：首次部署要先准备完整包。约 15 MB 的独立引擎包只有 gsv_server.exe 和四个 ggml DLL，不够用。</p>
 </div>
 
-<p class="pg-sub">① 拿到包</p>
+</div>
+<div class="pg-card">
+<h3 class="pg-card-h">① 拿到包</h3>
 <div class="pg-item">
 <p class="pg-hint"><a id="dep_dl_engine" href="${ENGINE_ASSET.url}" target="_blank" rel="noreferrer">引擎包（约 15 MB）</a> · <a id="dep_dl_page" href="${ENGINE_RELEASES}" target="_blank" rel="noreferrer">发布页</a> —— 解到 &lt;根目录&gt;\\runtime\\gsv 那一层。包里只有 exe 和四个 ggml DLL。</p>
 <p class="pg-hint">完整包 3.16 GB（exe + sidecar + 内嵌 python + 七件模型，解开正好是 runtime\\ 这一层）不在 GitHub，插件下不了——自己去整合包或网盘拿，路径填在 ③。</p>
 <p class="pg-hint">两个链接都只在新标签页打开，插件不替你下、不替你存。</p>
 </div>
 
-<p class="pg-sub">② 解包根目录（先检查，缺什么补什么）</p>
+</div>
+<div class="pg-card">
+<h3 class="pg-card-h">② 解包根目录（先检查，缺什么补什么）</h3>
 <div class="pg-item">
   <div class="pg-row"><label class="pg-label" for="dep_root">根目录</label><input type="text" id="dep_root" placeholder="...\\GSV（它下面应该是 runtime\\gsv\\gsv_server.exe）"><p class="pg-hint">请填无引号的绝对路径。留空时，从已保存的「引擎程序」路径往上推三级；若检查显示全缺，先核对报告里的根目录。检查只读取文件信息。</p></div>
   <p class="pg-hint">检查看这十七项：<code>gsv_server.exe</code>、<code>ggml-vulkan.dll</code>、<code>ggml.dll</code>、<code>ggml-base.dll</code>、<code>ggml-cpu.dll</code>、<code>text_sidecar.py</code>、<code>python.exe</code>、七件 gguf（ar / bert / hubert / cond / dit / refcode / vocoder）、<code>g2pW.onnx</code>（中文多音字）、<code>vocab.txt</code>、<code>lid.176.bin</code>（只有 en / auto 才用到）。缺哪件报哪件，带大小，最后单列几套音色。</p>
@@ -916,7 +1039,9 @@ export function renderPage(cfg: any, status: any = {}, ttsList: any[] = [], abou
   <p class="pg-hint">「直接下载引擎包」和「从本地包安装」都会写盘。下载中断后，服务器支持 Range 时会尝试从 .part 续传。SHA-256 不符时会删除分片。</p>
 </div>
 
-<p class="pg-sub">③ 本地包安装（完整包 3.16 GB 走这条）</p>
+</div>
+<div class="pg-card">
+<h3 class="pg-card-h">③ 本地包安装（完整包 3.16 GB 走这条）</h3>
 <div class="pg-item">
   <div class="pg-row"><label class="pg-label" for="dep_zip">完整包路径</label><input type="text" id="dep_zip" placeholder="...\\GSV.CPP-win64-0.1.0.zip"><p class="pg-hint">zip 的完整路径。<b>先点「看一下这个包」</b>，它会报大小和 sha256，包打不开也当场说；连大小都读不出来就别急着装。</p></div>
   <div class="pg-btns" style="margin:8px 0 0"><button class="btn" type="button" id="dep_hash">看一下这个包</button><button class="btn" type="button" id="dep_local">从本地包安装</button></div>
@@ -926,20 +1051,54 @@ export function renderPage(cfg: any, status: any = {}, ttsList: any[] = [], abou
 
 <div class="pg-result wait" id="dep_out" hidden></div>
 
-<p class="pg-sub">装完还有三步</p>
+</div>
+<div class="pg-card">
+<h3 class="pg-card-h">装完还有三步</h3>
 <div class="pg-item">
 <p class="pg-hint">一、回「引擎」页把<b>引擎程序</b>指到新的 <code>gsv_server.exe</code>，更新<b>启动参数</b>里的 <code>--models</code> 和 <code>--allow-path</code>，然后保存。<br>
 二、点「启动服务」，等二十几秒，回这一页再点一次「检查缺什么」，不对就去「引擎」页看日志文件。<br>
 三、回「音色」页点「检测引擎里有哪些」，确认原来那几套音色还在；不在就说明 <code>voices\\</code> 没跟过来，得手工拷回来。</p>
+</div>
 </div>
 </section>
 
 <section class="pg-pg" id="pg-cloud" hidden>
 <p class="pg-tip">选「本地 gsv.cpp（自己的音色）」时，这一页是灰的、填了也不生效。选「DeepSeek 云端」或某个「文字转语音」模型时才用得上。</p>
 
+<div class="pg-card">
+<h3 class="pg-card-h">云端接口</h3>
 <div class="pg-pair" id="cloudrow">
   <div class="pg-item"><div class="pg-row"><label class="pg-label" for="cloud_key">云端 API Key</label><input type="password" id="cloud_key" value="${esc(c.cloud_key)}" placeholder="用自定义地址时必填专用 Key"${dis || (fromModel ? " disabled" : "")}><p class="pg-hint">自定义地址：必须在这里填专用 Key，留空会直接报错。要复用宿主里的凭据：在「引擎」页选一个已配置的云端「文字转语音」模型，这一格不生效。</p></div></div>
   <div class="pg-item"><div class="pg-row"><label class="pg-label" for="cloud_voice">云端音色</label><select id="cloud_voice"${dis}>${voiceOptions(c.cloud_voice)}</select><p class="pg-hint">云端没有音色列表接口，点「检测」让它自己报一遍；本地引擎在跑时也能点，只作备份用<button class="btn" type="button" id="loadvoices">检测云端音色</button></p></div></div>
+</div>
+</div>
+</section>
+
+<section class="pg-pg" id="pg-policy" hidden>
+<p class="pg-tip">这一页只管「一条回复要不要发语音」的<b>判断</b>，不拦发送：模型不来问就不会生效。语音规则<b>默认关着</b>——想说就说，每条照常发语音。</p>
+
+<div class="pg-card">
+<h3 class="pg-card-h">语音规则 <small>判断一条回复要不要发语音</small></h3>
+<div class="pg-item"><div class="pg-row"><div class="pg-check"><input type="checkbox" id="vp_enabled"${vpOn ? " checked" : ""}><label class="pg-label" for="vp_enabled">启用语音规则</label></div><p class="pg-hint">不勾 = 每条回复照常发语音，下面几个条件都不看；勾上才按「长度上限 / 每 N 条发 1 条 / 概率开关」出结论。「中文翻唱正占用嗓子」那条不管开关，撞上就只发文字。</p></div></div>
+
+<div class="pg-pair">
+  <div class="pg-item"><div class="pg-row"><div class="pg-check"><input type="checkbox" id="vp_length_guard"${vpLen ? " checked" : ""}><label class="pg-label" for="vp_length_guard">长度上限</label></div><p class="pg-hint">清洗后的正文超过多少字就只发文字。</p></div></div>
+  <div class="pg-item"><div class="pg-row"><label class="pg-label" for="vp_max_chars">超过多少字不发语音</label><input type="number" id="vp_max_chars" min="10" max="2000" step="10" value="${esc(vpMax)}"><p class="pg-hint">和「念出来」页的「每段最多几个字」（110，长文分段用）不是一回事。</p></div></div>
+</div>
+
+<div class="pg-pair">
+  <div class="pg-item"><div class="pg-row"><label class="pg-label" for="vp_every_n">每 N 条发 1 条</label><input type="number" id="vp_every_n" min="1" max="50" step="1" value="${esc(vpEvery)}"><p class="pg-hint">1 = 每一条都发；填 3 = 第 3、6、9 条才发。</p></div></div>
+  <div class="pg-item"><div class="pg-row"><div class="pg-check"><input type="checkbox" id="vp_prob_enabled"${vpProbOn ? " checked" : ""}><label class="pg-label" for="vp_prob_enabled">概率开关</label></div><input type="number" id="vp_prob_percent" min="0" max="100" step="5" value="${esc(vpProb)}"><p class="pg-hint">勾上后按这个概率掷点，没中只发文字。</p></div></div>
+</div>
+
+</div>
+<div class="pg-card">
+<h3 class="pg-card-h">语音标记清洗 <small>去假标记 · 括号描写 · 结尾钩子</small></h3>
+<div class="pg-item">
+  <div class="pg-row"><label class="pg-label" for="clean_text">要清洗的回复文本</label><textarea id="clean_text" rows="4" placeholder="把准备发出去的回复贴进来：去掉 [[voice:...]] 假标记、括号里的动作描写、结尾引导接话的反问钩子，再去比一下语音规则"></textarea></div>
+  <div class="pg-btns" style="margin:10px 0 0"><button class="btn" type="button" id="btn_clean">清洗并判断</button><button class="btn" type="button" id="btn_clean_sample">载入示例</button></div>
+  <div class="pg-result" id="clean_out" hidden style="white-space:pre-wrap"></div>
+</div>
 </div>
 </section>
 
@@ -1185,7 +1344,7 @@ $("probe_model").onclick = async () => {
       btn.className = "btn";
       btn.textContent = name;
       btn.title = name === r.current ? "引擎现在加载的就是它" : "点一下填进上面的框";
-      if (name === r.current) btn.style.borderColor = "#7c5cff";
+      if (name === r.current) btn.style.borderColor = "var(--vg-accent)";
       btn.onclick = function () {
         $("voice").value = name;
         head.textContent = "已填进上面的框： " + name + "（点「保存」才生效） · ";
@@ -1248,6 +1407,37 @@ async function checkRef() {
     box.textContent = "检查失败：" + (error && error.message ? error.message : error);
   }
 }
+async function runClean() {
+  const box = $("clean_out");
+  const raw = $("clean_text").value;
+  if (!raw.trim()) { box.hidden = false; box.className = "pg-result err"; box.textContent = "先贴一段文本进来。"; return; }
+  box.hidden = false; box.className = "pg-result wait"; box.textContent = "清洗中…";
+  try {
+    const r = await post("/plugins/voice-gsv/api/clean", { text: raw });
+    const d = (r && r.data) || {};
+    const rm = d.removed || {};
+    const v = d.verdict || {};
+    box.className = "pg-result ok";
+    box.textContent = [
+      "清洗后的正文：",
+      d.text || "（空）",
+      "",
+      "去掉：语音标记 " + (rm.markers || 0) + " 处 · 括号描写 " + (rm.stage || 0) + " 处 · 结尾钩子 " + (rm.hooks || 0) + " 句",
+      "语音规则（" + (d.policy_text || "") + "）：" + (v.send_voice ? "这次可以发语音" : "这次只发文字") + " —— " + (v.reason || ""),
+    ].join("\\n");
+  } catch (error) {
+    box.className = "pg-result err";
+    box.textContent = "清洗失败：" + (error && error.message ? error.message : error);
+  }
+}
+$("btn_clean").onclick = () => { runClean(); };
+const CLEAN_SAMPLES = [
+  "（轻轻笑了笑）[[voice:这里是个假标记]] 好啦好啦，知道啦。要不要再听一段？",
+  "今天的风有点大，我把窗户关了一半，桌上那杯茶已经凉了，你回来的时候记得热一下再喝，别又直接灌下去。顺便说一下，明天早上要早起，别熬太晚。还有，昨天放在门口的那个包裹我没拆，你要是有空就帮我看看里面是什么。",
+  "嗯，我知道了，等会儿就去处理。"
+];
+let cleanSampleIdx = -1;
+$("btn_clean_sample").onclick = () => { cleanSampleIdx = (cleanSampleIdx + 1) % CLEAN_SAMPLES.length; $("clean_text").value = CLEAN_SAMPLES[cleanSampleIdx]; $("clean_out").hidden = true; };
 $("check_ref").onclick = () => { checkRef(); };
 $("reload_refs").onclick = () => { loadRefs(); };
 $("refs").onchange = () => {
@@ -1504,6 +1694,12 @@ async function saveAll() {
   const body = {
     top: {
       enabled: $("enabled").checked,
+      vp_enabled: $("vp_enabled").checked,
+      vp_length_guard: $("vp_length_guard").checked,
+      vp_max_chars: $("vp_max_chars").value,
+      vp_every_n: $("vp_every_n").value,
+      vp_prob_enabled: $("vp_prob_enabled").checked,
+      vp_prob_percent: $("vp_prob_percent").value,
       sync_default_refer: $("sync_default_refer").checked,
       pipe_sentences: $("pipe_sentences").checked,
       interrupt_reading: $("interrupt_reading").checked,
@@ -1927,6 +2123,10 @@ function pageShow(id) {
 }
 PGTABS.forEach(function (btn) { btn.onclick = function () { pageShow(btn.dataset.pg); if (btn.dataset.pg === "pg-tone") { refreshToneParamsText(); loadToneLog(); } }; });
 try { var _lastPg = localStorage.getItem("vg-last-pg"); if (_lastPg && document.getElementById(_lastPg)) pageShow(_lastPg); } catch (e) {}
+var VG_THEME_BTNS = Array.prototype.slice.call(document.querySelectorAll(".vg-theme-btn"));
+function vgApplyTheme(t) { var theme = t === "fresh" ? "fresh" : "soft"; document.documentElement.setAttribute("data-theme", theme); try { localStorage.setItem("voicehub.theme", theme); } catch (e) {} VG_THEME_BTNS.forEach(function (b) { b.classList.toggle("on", b.getAttribute("data-theme") === theme); }); }
+VG_THEME_BTNS.forEach(function (b) { b.onclick = function () { vgApplyTheme(b.getAttribute("data-theme")); }; });
+vgApplyTheme(document.documentElement.getAttribute("data-theme") || "soft");
 var TR_TIMER = null;
 var TR_JOBS = [];
 function trShow(kind, text) {

@@ -171,7 +171,11 @@ function firstExisting(list: string[]): string {
 }
 
 /** 本机 AstrBot 的 Python：带 yt_dlp（B 站下载要用）；faster_whisper 在 AstrBot 的 site-packages 里，脚本自己会加进 sys.path。 */
-const ASTRBOT_PY = "D:/AI/AstrBot/backend/python/python.exe";
+const ASTRBOT_PY = firstExisting([
+  process.env.WHALELIFE_ASTRBOT_PY || "",
+  "D:/AstrBot/backend/python/python.exe",
+  "D:/AI/AstrBot/backend/python/python.exe",
+]);
 
 let ytdlpCache: { key: string; bin: string } | null = null;
 
@@ -215,7 +219,7 @@ export function resolveCover(own: OwnConfig, parentCfg: any): ResolvedCover {
     || python;
   const ytdlpPython = resolveYtdlpPython(c, asrPython, python);
   const refsDir = c.refs_dir || join(seedVcRoot, "refs");
-  const songsRaw = c.song_dirs || [join(WL_ROOT, "plugins", "voice", "data", "songs"), "D:/mp3"].join(";");
+  const songsRaw = c.song_dirs || process.env.WHALELIFE_SONG_DIRS || join(WL_ROOT, "plugins", "voice", "data", "songs");
   const songDirs = songsRaw.split(";").map((x) => x.trim()).filter(Boolean);
   const endpoint = gsvEndpoint(parentCfg);
   return {
@@ -225,7 +229,7 @@ export function resolveCover(own: OwnConfig, parentCfg: any): ResolvedCover {
     seedVcRoot,
     refsDir,
     songDirs,
-    downloadDir: c.download_dir || "D:/mp3/新增",
+    downloadDir: c.download_dir || process.env.WHALELIFE_DOWNLOAD_DIR || (songDirs[0] ? join(songDirs[0], "新增") : join(OWN_DATA, "cover", "download")),
     outDir: c.out_dir || join(OWN_DATA, "cover", "out"),
     coverScript: c.cover_script || join(HERE, "scripts", "cover.py"),
     zhScript: c.zh_cover_script || join(HERE, "scripts", "cover_zh.py"),
@@ -241,27 +245,31 @@ export function resolveCover(own: OwnConfig, parentCfg: any): ResolvedCover {
     gsvUrl: endpoint.base,
     ollama: c.ollama || "http://127.0.0.1:11434",
     zhSteps: c.zh_steps,
-    whisperRoot: c.whisper_root || "D:/AI/whisper-models",
+    whisperRoot: c.whisper_root || process.env.WHALELIFE_WHISPER_ROOT || firstExisting([join(process.env.USERPROFILE || process.env.HOME || "", ".cache", "huggingface", "hub")]),
     asrSite: c.asr_site || "",
   };
 }
 
-/** 把嗓子配置里的音色整理成中文翻唱脚本认的两个键（futiya / anke）。 */
+/** 把嗓子配置里的基础音色（不含情绪）整理成中文翻唱脚本能用的音色表，键是小写音色名（furina、sandrone …）。 */
 export function voiceRefsForChinese(parentCfg: any): Record<string, { name?: string; ref: string; prompt: string }> {
   const out: Record<string, { name?: string; ref: string; prompt: string }> = {};
   const voices: any[] = Array.isArray(parentCfg?.voices) ? parentCfg.voices : [];
-  const top = {
-    ref: String(parentCfg?.ref_audio || ""),
-    prompt: String(parentCfg?.prompt_text || ""),
-    name: String(parentCfg?.voice_name || ""),
+  const add = (key: string, name: string, ref: string, prompt: string) => {
+    const k = key.trim().toLowerCase();
+    if (!k || !ref) return;
+    if (!out[k]) out[k] = { name, ref: ref.replace(/\\/g, "/"), prompt };
   };
-  const pick = (re: RegExp) => voices.find((v) => v && typeof v === "object"
-    && (re.test(String(v.name || "")) || re.test(String(v.ref_audio || ""))));
-  const f = pick(/芙提|弗提亚|futiya/i);
-  const fRef = f?.ref_audio || top.ref;
-  if (fRef) out.futiya = { ref: String(fRef), prompt: String(f?.prompt_text ?? top.prompt ?? ""), name: String(f?.name || top.name || "芙提雅") };
-  const a = pick(/安可|anke/i);
-  if (a?.ref_audio) out.anke = { ref: String(a.ref_audio), prompt: String(a.prompt_text ?? ""), name: String(a.name || "安可") };
+  for (const v of voices) {
+    if (!v || typeof v !== "object") continue;
+    if (String(v.tone || "").trim()) continue; // 带情绪的参考音不拿来唱整首
+    const nm = String(v.name || "").trim();
+    if (!nm) continue;
+    add(nm, nm, String(v.ref_audio || ""), String(v.prompt_text || ""));
+  }
+  if (!Object.keys(out).length && parentCfg?.ref_audio) {
+    const nm = String(parentCfg?.voice_name || "default").replace(/@.*$/, "") || "default";
+    add(nm, nm, String(parentCfg.ref_audio), String(parentCfg.prompt_text || ""));
+  }
   return out;
 }
 
@@ -827,9 +835,8 @@ export function findVoice(s: ResolvedCover, names: string[], query: any): string
   return null;
 }
 
-export function zhVoiceId(name: string | null): "futiya" | "anke" {
-  const stem = (name ? basename(name, extname(name)) : "futiya_22s").toLowerCase();
-  return stem.includes("anke") ? "anke" : "futiya";
+export function zhVoiceId(name: string | null): string {
+  return (name ? basename(name, extname(name)) : "").toLowerCase() || "furina";
 }
 
 // ── 工具结果文案 ────────────────────────────────────────
@@ -1118,7 +1125,7 @@ export class CoverService {
       if (!song) return err;
       const names = await refNames(s);
       const voiceId = zhVoiceId(findVoice(s, names, args?.voice));
-      const voiceLabel = voiceId === "anke" ? "安可" : "芙提雅";
+      const voiceLabel = voiceId;
       const pitch = clampInt(args?.pitch, -12, 12, 0);
       const polish = args?.polish === undefined || args?.polish === null ? true : Boolean(args.polish);
       const lyricsArg = String(args?.lyrics ?? "").trim();

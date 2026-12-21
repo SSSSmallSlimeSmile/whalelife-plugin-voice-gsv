@@ -190,6 +190,15 @@ function deviceArg(dev: string): string {
   return dev.startsWith("gpu:") ? "vulkan:" + dev.split(":")[1] : "vulkan";
 }
 
+function threadsFromArgs(parentCfg: any): number {
+  const args = Array.isArray(parentCfg?.gsv?.args) ? parentCfg.gsv.args.map((x: any) => String(x)) : [];
+  for (let i = 0; i < args.length; i += 1) {
+    if (args[i] === "--threads" && args[i + 1]) return Number(args[i + 1]) || 0;
+    if (args[i].startsWith("--threads=")) return Number(args[i].slice("--threads=".length)) || 0;
+  }
+  return 0;
+}
+
 function deviceFromArgs(parentCfg: any): string {
   const args = Array.isArray(parentCfg?.gsv?.args) ? parentCfg.gsv.args.map((x: any) => String(x)) : [];
   for (let i = 0; i < args.length; i += 1) {
@@ -203,7 +212,7 @@ function deviceFromArgs(parentCfg: any): string {
 
 /** 面板状态里的 device 段。 */
 export function deviceInfo(own: OwnConfig, parentCfg: any, online: boolean): any {
-  const configured = normalizeDeviceValue(own.gsv_device) || "cpu";
+  const configured = deviceFromArgs(parentCfg) || normalizeDeviceValue(own.gsv_device) || "cpu";
   const state = readDeviceState();
   // 运行设备：切换过就看设备状态文件；没切过（或文件丢了）就看嗓子启动参数里最后那个 --device。
   const runningDev = online ? ((state?.device ? normalizeDeviceValue(state.device) : "") || deviceFromArgs(parentCfg) || "") : "";
@@ -214,7 +223,7 @@ export function deviceInfo(own: OwnConfig, parentCfg: any, online: boolean): any
     running: runningDev ? deviceLabel(runningDev) : "",
     running_arg: runningArg,
     running_state: runningDev,
-    threads: own.gsv_threads,
+    threads: threadsFromArgs(parentCfg) || own.gsv_threads,
     last_switch: lastSwitch,
   };
 }

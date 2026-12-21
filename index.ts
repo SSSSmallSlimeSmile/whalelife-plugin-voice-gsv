@@ -19,6 +19,7 @@ import { probeVoices } from "./voices.ts";
 import { forSpeech, splitForSpeech, fixWavHeader, joinUrl, KEEP_DEFAULT } from "./speech.ts";
 import { checkDeploy, deployStatus, hashLocal, rootFromExe, startInstall, ENGINE_ASSET } from "./deploy.ts";
 import { trainPrecheck, trainStart, trainStop, trainOverview, webuiStart, webuiStop } from "./train.ts";
+import { normalizeVoicePolicy, cleanReply, evaluatePolicy, describePolicy, busyByOther, type VoicePolicy } from "./voice-clean.ts";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 /** 平台开关：这块代码在 Windows 上靠 powershell/taskkill，别的平台走 /proc + ss。 */
@@ -46,6 +47,8 @@ const DEFAULTS = {
   tone_timeout_ms: 8000,
   /** 「音色」页的「自动合成新情绪」：勾上才在点名一个库里没有的情绪时去素材库现造一条（默认勾上）。 */
   auto_ensure_tone: true,
+  /** 语音规则：判断一条回复要不要发语音（只给 /api/clean 和 voice_clean 用，不拦发送）。默认关：想说就说。 */
+  voice_policy: { enabled: false, length_guard: true, max_chars: 80, every_n: 1, prob_enabled: false, prob_percent: 50 } as VoicePolicy,
   /** 短句额外重抽几次取最长（0 = 只合一遍，默认）。尾部加静音已经兜住截断，想更保险再往上调。 */
   short_retry: 0,
   /** 情绪素材库根目录（按音色分目录，每份一个 list.txt：wav路径|角色|语言|文本）。自动造情绪时从这里挑参考音。 */
@@ -987,6 +990,7 @@ export async function apply(ctx: Context) {
       ...flat,
       gsv: { ...DEFAULTS.gsv, ...((flat.gsv as Partial<GsvConfig>) ?? {}) },
     };
+    cfg.voice_policy = normalizeVoicePolicy((cfg as any).voice_policy);
     cfg.pronounce_keep = normalizeKeep((cfg as any).pronounce_keep);
     cfg.pronounce_cn = normalizeKeep((cfg as any).pronounce_cn);
     g = cfg.gsv;
@@ -2935,6 +2939,42 @@ export async function apply(ctx: Context) {
     const tones = hv.filter((x) => String(x?.tone || "").trim()).map((x) => `${x.name}@${x.tone}`);
     voiceHint = `不带情绪：${bases.join("、")}${tones.length ? "；带情绪：" + tones.join("、") : ""}`;
   } catch {}
+  // 语音标记清洗 + 语音规则判断（从子插件 sub/hub 迁进来）。safe：只读不写，纯函数。
+  ctx.tools.register({
+    name: "voice_clean",
+    description:
+      "整理准备发出去的回复文本，并按嗓子的语音规则判断这一条该不该发语音："
+      + "去掉 [[voice:...]]/<voice:...> 这类会被当成假标记的写法、去掉括号里的动作/神态描写、去掉结尾引导对方接话的反问钩子；"
+      + "语音规则默认关着（想说就说），勾上后才按长度上限 / 每 N 条发 1 条 / 概率开关 / 中文翻唱是否占用嗓子出结论。"
+      + "返回里的「清洗后的正文」就是要发给用户看的文字。",
+    schema: {
+      type: "object",
+      properties: {
+        text: { type: "string", description: "要清洗的回复全文" },
+        count: { type: "integer", description: "可选：这是本次会话的第几条回复，默认 1" },
+        roll: { type: "number", description: "可选：概率掷点 0–100，不填则随机" },
+      },
+      required: ["text"],
+    },
+    danger: "safe",
+    run: async (args: any) => {
+      const cleaned = cleanReply(String(args?.text ?? ""));
+      const cfg = await reload();
+      const countIn = Math.trunc(Number(args?.count ?? 1));
+      const count = Number.isFinite(countIn) && countIn >= 1 ? countIn : 1;
+      const rollIn = Number(args?.roll);
+      const roll = Number.isFinite(rollIn) ? Math.max(0, Math.min(99.999, rollIn)) : Math.random() * 100;
+      const verdict = evaluatePolicy(cfg.voice_policy, cleaned.text, count, { roll });
+      return [
+        "清洗后的正文：",
+        cleaned.text || "（空）",
+        "",
+        `去掉：语音标记 ${cleaned.removed.markers} 处 · 括号描写 ${cleaned.removed.stage} 处 · 结尾钩子 ${cleaned.removed.hooks} 句`,
+        `语音规则（${describePolicy(cfg.voice_policy)}）：${verdict.sendVoice ? "这次可以发语音" : "这次只发文字"} —— ${verdict.reason}（第 ${count} 条，掷点 ${roll.toFixed(1)}）`,
+      ].join("\n");
+    },
+  });
+
   ctx.tools.register({
     name: "speak",
     description:
@@ -3569,6 +3609,38 @@ export async function apply(ctx: Context) {
       return replyJson(res, 200, { ok: true, added, tone });
     } catch (error: any) {
       return replyJson(res, 500, { ok: false, error: String(error?.message ?? error) });
+    }
+  });
+
+  // 语音规则 + 清洗（2026-12-22 从子插件 sub/hub 迁进来）。只是「问一句」，不拦发送。
+  ctx.web.api("/plugins/voice-gsv/api/clean", async (req: any, res: any) => {
+    try {
+      const body: any = await readBody(req);
+      const raw = String(body?.text ?? "");
+      const cleaned = cleanReply(raw);
+      const cfg = await reload();
+      const countIn = Math.trunc(Number(body?.count ?? 1));
+      const count = Number.isFinite(countIn) && countIn >= 1 ? countIn : 1;
+      const rollIn = Number(body?.roll);
+      const roll = body?.roll !== undefined && body?.roll !== null && body?.roll !== "" && Number.isFinite(rollIn)
+        ? Math.max(0, Math.min(99.999, rollIn))
+        : Math.random() * 100;
+      const verdict = evaluatePolicy(cfg.voice_policy, cleaned.text, count, { roll });
+      return replyJson(res, 200, {
+        ok: true,
+        data: {
+          raw,
+          text: cleaned.text,
+          removed: cleaned.removed,
+          verdict: { send_voice: verdict.sendVoice, reason: verdict.reason },
+          roll,
+          count,
+          policy_text: describePolicy(cfg.voice_policy),
+          busy_other: busyByOther(),
+        },
+      });
+    } catch (error: any) {
+      return replyJson(res, 500, { ok: false, error: `清洗失败：${error?.message ?? String(error)}` });
     }
   });
 

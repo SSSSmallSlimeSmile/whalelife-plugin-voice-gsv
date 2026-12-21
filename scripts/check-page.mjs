@@ -49,7 +49,12 @@ function sampleFor(id) {
 const row = Object.fromEntries(ids.map((id) => [id, sampleFor(id)]));
 const { top, gsv } = sanitize(row);
 const known = new Set([...Object.keys(top), ...Object.keys(gsv)]);
-const unrecognized = [...new Set(sent.map((m) => m[1]))].filter((k) => !known.has(k));
+// vp_* 六个控件收进 top.voice_policy（嵌套一组），单独算认了。
+const isVp = (k) => k.startsWith("vp_") && top.voice_policy && typeof top.voice_policy === "object";
+const unrecognized = [...new Set(sent.map((m) => m[1]))].filter((k) => !known.has(k) && !isVp(k));
+if (Object.keys(row).some((id) => id.startsWith("vp_")) && !(top.voice_policy && Object.keys(top.voice_policy).length === 6)) {
+  fail.push("vp_* 控件没被 sanitize 收进 voice_policy（要 6 个字段）");
+}
 if (unrecognized.length) fail.push("提交了但 sanitize 不认的字段：" + unrecognized.join("、"));
 // 关键几项必须真带上（有值就算收下）
 for (const key of ["speed", "max_chars", "out_keep_days", "out_max_files"]) {

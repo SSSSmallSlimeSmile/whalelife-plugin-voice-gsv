@@ -61,10 +61,10 @@ try:
 except Exception:
     pass
 
-SITE = os.environ.get("WHALELIFE_ASR_SITE") or r"C:\Users\2\.astrbot\data\site-packages"
-WHISPER_ROOT = os.environ.get("WHALELIFE_WHISPER_ROOT") or r"D:\AI\whisper-models"
+SITE = os.environ.get("WHALELIFE_ASR_SITE") or ""
+WHISPER_ROOT = os.environ.get("WHALELIFE_WHISPER_ROOT") or ""
 MODEL_GLOB = os.path.join(WHISPER_ROOT, "models--mobiuslabsgmbh--faster-whisper-large-v3-turbo", "snapshots", "*")
-SEEDVC_ROOT = os.environ.get("WHALELIFE_SING_ROOT") or r"D:\AI\whalelife-v0.1.20\plugins\voice\data\seed-vc"
+SEEDVC_ROOT = os.environ.get("WHALELIFE_SING_ROOT") or (os.path.join(os.path.expanduser("~"), "seed-vc") if os.path.isdir(os.path.join(os.path.expanduser("~"), "seed-vc")) else "")
 SEEDVC_PY = os.environ.get("WHALELIFE_SING_PYTHON") or os.path.join(SEEDVC_ROOT, ".venv", "Scripts", "python.exe")
 
 # 纯音乐/噪声上 Whisper 最容易冒出来的套话（整段丢弃）
@@ -83,8 +83,7 @@ TOKEN_RE = re.compile(r"[A-Za-z]+|[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]")
 
 
 def find_ffmpeg():
-    for c in (os.environ.get("WHALELIFE_FFMPEG"), "ffmpeg",
-              r"C:\Users\2\AppData\Local\Programs\Python\Python314\Scripts\ffmpeg.exe"):
+    for c in (os.environ.get("WHALELIFE_FFMPEG"), "ffmpeg"):
         if c and (c == "ffmpeg" or os.path.isfile(c)):
             return c
     return "ffmpeg"
@@ -151,7 +150,7 @@ def main():
     args = ap.parse_args()
 
     t0 = time.time()
-    if SITE not in sys.path:
+    if SITE and os.path.isdir(SITE) and SITE not in sys.path:
         sys.path.insert(0, SITE)
     os.environ.setdefault("HF_HUB_OFFLINE", "1")
     from faster_whisper import WhisperModel

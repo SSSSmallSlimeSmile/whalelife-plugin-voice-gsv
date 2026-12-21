@@ -20,8 +20,8 @@ try:
 except Exception:
     pass
 
-SITE = os.environ.get("WHALELIFE_ASR_SITE") or r"C:\Users\2\.astrbot\data\site-packages"
-WHISPER_ROOT = os.environ.get("WHALELIFE_WHISPER_ROOT") or r"D:\AI\whisper-models"
+SITE = os.environ.get("WHALELIFE_ASR_SITE") or ""
+WHISPER_ROOT = os.environ.get("WHALELIFE_WHISPER_ROOT") or ""
 MODEL_GLOB = os.path.join(WHISPER_ROOT, "models--mobiuslabsgmbh--faster-whisper-large-v3-turbo", "snapshots", "*")
 
 
@@ -30,8 +30,7 @@ def log(stage, msg):
 
 
 def find_ffmpeg():
-    cands = [os.environ.get("WHALELIFE_FFMPEG"), "ffmpeg",
-             r"C:\Users\2\AppData\Local\Programs\Python\Python314\Scripts\ffmpeg.exe"]
+    cands = [os.environ.get("WHALELIFE_FFMPEG"), "ffmpeg"]
     for c in cands:
         if not c:
             continue
@@ -64,7 +63,7 @@ def main():
     ap.add_argument("--model-dir", default=None)
     args = ap.parse_args()
 
-    if SITE not in sys.path:
+    if SITE and os.path.isdir(SITE) and SITE not in sys.path:
         sys.path.insert(0, SITE)
     os.environ.setdefault("HF_HUB_OFFLINE", "1")
     from faster_whisper import WhisperModel

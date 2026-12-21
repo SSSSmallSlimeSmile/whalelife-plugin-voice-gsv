@@ -53,7 +53,7 @@ try:
 except Exception:
     pass
 
-SEEDVC_ROOT = os.environ.get('WHALELIFE_SING_ROOT') or r'D:\AI\whalelife-v0.1.20\plugins\voice\data\seed-vc'
+SEEDVC_ROOT = os.environ.get('WHALELIFE_SING_ROOT') or (os.path.join(os.path.expanduser('~'), 'seed-vc') if os.path.isdir(os.path.join(os.path.expanduser('~'), 'seed-vc')) else '')
 SEEDVC_PY = os.environ.get('WHALELIFE_SING_PYTHON') or os.path.join(SEEDVC_ROOT, '.venv', 'Scripts', 'python.exe')
 SEEDVC_RUNNER = os.path.join(SEEDVC_ROOT, 'run_seedvc.py')
 REFS_DIR = os.path.join(SEEDVC_ROOT, 'refs')
@@ -161,6 +161,8 @@ def find_accompaniment(src_path):
 
 
 def main():
+    if not SEEDVC_ROOT or not os.path.isdir(SEEDVC_ROOT):
+        raise SystemExit('没找到 Seed-VC 目录：在「翻唱」的设置里填 seed_vc_root，或设环境变量 WHALELIFE_SING_ROOT')
     ap = argparse.ArgumentParser()
     ap.add_argument('--input', required=True)
     ap.add_argument('--ref', required=True)

@@ -87,14 +87,14 @@ audio{width:100%;margin-top:8px}
     </div>
     <div class="hub-head-right">
       <div class="hub-theme" role="group" aria-label="配色风格">
-        <button type="button" class="hub-theme-btn" data-theme="fresh" title="薄荷青，清新一点">清新</button>
         <button type="button" class="hub-theme-btn" data-theme="soft" title="嗓子同款紫调，柔和一点">柔和</button>
+        <button type="button" class="hub-theme-btn" data-theme="fresh" title="薄荷青，清新一点">清新</button>
       </div>
       <button class="btn" id="btn-refresh" type="button">刷新状态</button>
     </div>
   </div>
   <div class="panel-body">
-  <p class="hub-lead">嗓子（voice-gsv）的子插件 <code>voice-gsv/hub</code>：设置面板与 CPU / GPU 运行设备切换 · 翻唱（曲库没有时先搜 B 站、再搜 GD 音乐台下载）· 语音标记清洗与语音规则</p>
+  <p class="hub-lead">嗓子（voice-gsv）的子插件 <code>voice-gsv/hub</code>：设置面板与 CPU / GPU 运行设备切换 · 翻唱（曲库没有时先搜 B 站、再搜 GD 音乐台下载）</p>
 
   <div id="notice" class="notice" hidden></div>
   <!--__HUB_MESSAGE__-->
@@ -105,54 +105,14 @@ audio{width:100%;margin-top:8px}
     <!-- ───────────── 左列 ───────────── -->
     <div class="col">
       <section class="card">
-        <h2>参考音与音色 <small>写回嗓子（voice-gsv）配置</small></h2>
-        <label class="field">
-          <span>参考音频 <em>必须在嗓子允许的 refs 目录里</em></span>
-          <div class="row">
-            <input id="f-ref_audio" list="refs-list" spellcheck="false" placeholder="D:\AI\GSV\refs\…wav" style="flex:1;min-width:200px">
-            <button class="btn" id="btn-ref-play" type="button">试听参考音</button>
-          </div>
-          <datalist id="refs-list"></datalist>
-          <small class="hint" id="ref-count"></small>
-        </label>
-        <audio id="ref-player" controls preload="none" hidden></audio>
-        <label class="field">
-          <span>参考文本 <em>必须和参考音频念的字一致</em></span>
-          <textarea id="f-prompt_text" rows="3" spellcheck="false" placeholder="参考音频里说的那句话"></textarea>
-        </label>
-        <div class="row2">
-          <label class="field">
-            <span>参考语种 <em>prompt_lang</em></span>
-            <select id="f-prompt_lang">
-              <option value="zh">zh 中文</option>
-              <option value="ja">ja 日语</option>
-              <option value="en">en 英语</option>
-              <option value="ko">ko 韩语</option>
-              <option value="yue">yue 粤语</option>
-            </select>
-          </label>
-          <label class="field">
-            <span>输出语种 <em>text_lang</em></span>
-            <select id="f-text_lang">
-              <option value="zh">zh 中文</option>
-              <option value="en">en 英语</option>
-              <option value="ja">ja 日语</option>
-              <option value="ko">ko 韩语</option>
-              <option value="yue">yue 粤语</option>
-            </select>
-          </label>
-        </div>
+        <h2>当前嗓子设置 <small>只读 · 在嗓子插件里改</small></h2>
+        <p class="hint">参考音、参考文本、语种、语速、采样步数、句间停顿都归嗓子（voice-gsv），这里只读展示；要改请到 <a href="/plugins/voice-gsv/" target="_blank" rel="noopener">嗓子</a> 的「念出来」页。</p>
         <div class="chips" id="voices"></div>
-        <div class="slider">
-          <div class="slider-head"><label for="f-speed">语速 <span>speed</span></label><b id="v-speed">1.10×</b></div>
-          <input id="f-speed" type="range" min="0.5" max="2.5" step="0.05">
-          <div class="scale"><span>0.5 慢</span><span>1.0</span><span>2.5 快</span></div>
+        <p class="hint" id="panel-read"></p>
+        <div class="row">
+          <button class="btn" id="btn-ref-play" type="button">试听参考音</button>
         </div>
-        <div class="slider">
-          <div class="slider-head"><label for="f-sample_steps">采样步数 <span>sample_steps</span></label><b id="v-sample_steps">16</b></div>
-          <input id="f-sample_steps" type="range" min="4" max="32" step="1">
-          <div class="scale"><span>4</span><span>8</span><span>16</span><span>32</span></div>
-        </div>
+        <audio id="ref-player" controls preload="none" hidden></audio>
       </section>
 
       <section class="card">
@@ -163,7 +123,6 @@ audio{width:100%;margin-top:8px}
           <label class="field"><span>top_p</span><input id="f-top_p" type="number" min="0" max="1" step="0.01"></label>
           <label class="field"><span>cfg_rate</span><input id="f-cfg_rate" type="number" min="0" max="2" step="0.05"></label>
           <label class="field"><span>重复惩罚 <em>repetition_penalty</em></span><input id="f-repetition_penalty" type="number" min="0.5" max="3" step="0.05"></label>
-          <label class="field"><span>句间停顿 <em>fragment_interval</em></span><input id="f-fragment_interval" type="number" min="0" max="2" step="0.05"></label>
           <label class="field"><span>种子 <em>seed（-1 随机）</em></span><input id="f-seed" type="number" min="-1" max="2147483647" step="1"></label>
           <label class="field"><span>分段方式 <em>text_split_method</em></span>
             <select id="f-text_split_method">
@@ -180,7 +139,7 @@ audio{width:100%;margin-top:8px}
           <button class="btn primary big" id="btn-save" type="button">保存并生效</button>
           <button class="btn ghost" id="btn-reset" type="button">放弃改动</button>
         </div>
-        <p class="hint" id="save-info">保存会把参考音/参考文本/语速/采样步数写回嗓子配置（写前自动备份）并同步引擎默认参考音；合成参数存本子插件。</p>
+        <p class="hint" id="save-info">合成参数只存本子插件；参考音、语速、采样步数、句间停顿在嗓子里改。</p>
       </section>
     </div>
 
@@ -207,43 +166,6 @@ audio{width:100%;margin-top:8px}
           <span class="hint" id="test-info"></span>
         </div>
         <audio id="player" controls preload="none" hidden></audio>
-      </section>
-
-      <section class="card">
-        <h2>语音规则 <small>回复要不要发语音</small></h2>
-        <label class="check"><input type="checkbox" id="p-enabled"><span>启用语音规则（关掉 = 每条回复都照常发语音）</span></label>
-        <label class="check"><input type="checkbox" id="p-length_guard"><span>语音长度开关：文字太长就不发语音，只发文字</span></label>
-        <div class="row2">
-          <label class="field"><span>最长字数 <em>超过就不合成语音</em></span><input id="p-max_chars" type="number" min="10" max="2000" step="1"></label>
-          <label class="field"><span>每 N 条发 1 条语音 <em>1 = 每条都发</em></span><input id="p-every_n" type="number" min="1" max="50" step="1"></label>
-        </div>
-        <label class="check"><input type="checkbox" id="p-prob_enabled"><span>概率开关：按概率随机说语音（关掉 = 不看概率）</span></label>
-        <div class="row2">
-          <label class="field"><span>说话概率 <em>0–100，百分比（30 = 约三成回复带语音）</em></span><input id="p-prob_percent" type="number" min="0" max="100" step="1"></label>
-        </div>
-        <p class="hint" id="policy-desc"></p>
-        <div class="row">
-          <button class="btn primary" id="btn-save-policy" type="button">保存语音规则</button>
-          <span class="hint" id="policy-info"></span>
-        </div>
-      </section>
-
-      <section class="card">
-        <h2>语音标记清洗 <small>去假标记 · 括号描写 · 结尾反问钩子</small></h2>
-        <label class="field">
-          <span>要清洗的回复文本</span>
-          <textarea id="c-text" rows="4" spellcheck="false">（轻轻笑了笑）你回来啦？[[voice:D:/media/demo.wav]] 快坐下歇会儿吧。要不要先听首歌呀？</textarea>
-        </label>
-        <div class="row2">
-          <label class="field"><span>这是第几条回复 <em>每 N 条发 1 条时用</em></span><input id="c-count" type="number" min="1" step="1" value="1"></label>
-          <label class="field"><span>概率掷点 <em>0–100，留空随机</em></span><input id="c-roll" type="text" placeholder="留空随机"></label>
-        </div>
-        <div class="row">
-          <button class="btn primary" id="btn-clean" type="button">清洗并判断</button>
-          <span class="hint" id="c-counts"></span>
-        </div>
-        <div id="c-verdict" class="verdict" hidden></div>
-        <pre class="out" id="c-out" hidden></pre>
       </section>
 
       <section class="card">
@@ -366,72 +288,40 @@ audio{width:100%;margin-top:8px}
         + (e.url ? " · 引擎地址 " + e.url : "");
     }
     fillPanel();
-    fillPolicy();
     fillCover();
   }
 
   function fillPanel() {
     if (panelDirty) return;
     var p = S.panel || {}, q = S.params || {};
-    setVal("f-ref_audio", p.ref_audio || "");
-    setVal("f-prompt_text", p.prompt_text || "");
-    setVal("f-prompt_lang", p.prompt_lang || "zh");
-    setVal("f-text_lang", p.text_lang || "zh");
-    setVal("f-speed", p.speed != null ? p.speed : 1.1);
-    setVal("f-sample_steps", p.sample_steps != null ? p.sample_steps : 16);
     setVal("f-temperature", q.temperature);
     setVal("f-top_k", q.top_k);
     setVal("f-top_p", q.top_p);
     setVal("f-cfg_rate", q.cfg_rate);
     setVal("f-repetition_penalty", q.repetition_penalty);
-    setVal("f-fragment_interval", q.fragment_interval);
     setVal("f-seed", q.seed);
     setVal("f-text_split_method", q.text_split_method || "cut5");
-    setText("v-speed", Number($("f-speed").value || 1.1).toFixed(2) + "×");
-    setText("v-sample_steps", $("f-sample_steps").value);
 
-    var list = $("refs-list");
-    list.innerHTML = "";
-    (S.refs || []).forEach(function (r) {
-      var o = document.createElement("option");
-      o.value = r.path;
-      o.label = r.name + " · " + fmtBytes(r.size);
-      list.appendChild(o);
-    });
-    setText("ref-count", "可用参考音 " + (S.refs || []).length + " 个（目录：" + (S.refs_dir || "") + "）");
+    var lines = [];
+    if (p.voice_name) lines.push("当前音色：" + p.voice_name);
+    if (p.ref_audio) lines.push("参考音：" + p.ref_audio);
+    if (p.prompt_text) lines.push("参考文本：" + p.prompt_text);
+    lines.push("参考语种 " + (p.prompt_lang || "zh") + " · 输出语种 " + (p.text_lang || "zh")
+      + " · 语速 " + Number(p.speed || 1).toFixed(2) + "× · 采样步数 " + (p.sample_steps == null ? "-" : p.sample_steps)
+      + " · 句间停顿 " + (p.fragment_interval == null ? "引擎默认" : Number(p.fragment_interval).toFixed(2) + " 秒"));
+    $("panel-read").innerHTML = lines.map(function (x) { return esc(x); }).join("<br>");
 
     var box = $("voices");
     box.innerHTML = "";
     var voices = S.voices || [];
     if (!voices.length) box.innerHTML = '<span class="hint">嗓子配置里还没有音色（voices）</span>';
     voices.forEach(function (v) {
-      var b = document.createElement("button");
-      b.type = "button";
+      var b = document.createElement("span");
       b.className = "chip" + (v.active ? " active" : "");
       b.textContent = v.name + (v.tone ? "·" + v.tone : "") + (v.active ? "（当前）" : "");
       b.title = v.ref_audio || "";
-      b.addEventListener("click", function () {
-        $("f-ref_audio").value = v.ref_audio || "";
-        $("f-prompt_text").value = v.prompt_text || "";
-        $("f-prompt_lang").value = v.prompt_lang || "zh";
-        panelDirty = true;
-        notice("已填入音色「" + v.name + "」的参考音与参考文本；点「保存并生效」后写回嗓子。", "info");
-      });
       box.appendChild(b);
     });
-    var pc = S.parent_config || {};
-    setText("save-info", (pc.exists ? "嗓子配置：" : "找不到嗓子配置：") + (pc.path || "") + (pc.error ? "（" + pc.error + "）" : ""));
-  }
-
-  function fillPolicy() {
-    var p = S.policy || {};
-    setVal("p-enabled", p.enabled);
-    setVal("p-length_guard", p.length_guard);
-    setVal("p-max_chars", p.max_chars);
-    setVal("p-every_n", p.every_n);
-    setVal("p-prob_enabled", p.prob_enabled);
-    setVal("p-prob_percent", p.prob_percent);
-    setText("policy-desc", (S.policy_text || "") + (S.busy_other ? " · 当前占用：" + S.busy_other : ""));
   }
 
   function fillCover() {
@@ -515,21 +405,12 @@ audio{width:100%;margin-top:8px}
     btn.disabled = true;
     try {
       var body = {
-        panel: {
-          ref_audio: $("f-ref_audio").value.trim(),
-          prompt_text: $("f-prompt_text").value,
-          prompt_lang: $("f-prompt_lang").value,
-          text_lang: $("f-text_lang").value,
-          speed: Number($("f-speed").value),
-          sample_steps: Number($("f-sample_steps").value)
-        },
         params: {
           temperature: Number($("f-temperature").value),
           top_k: Number($("f-top_k").value),
           top_p: Number($("f-top_p").value),
           cfg_rate: Number($("f-cfg_rate").value),
           repetition_penalty: Number($("f-repetition_penalty").value),
-          fragment_interval: Number($("f-fragment_interval").value),
           seed: Number($("f-seed").value),
           text_split_method: $("f-text_split_method").value
         }
@@ -537,9 +418,7 @@ audio{width:100%;margin-top:8px}
       var j = await post("/api/save", body);
       var d = j.data || {};
       panelDirty = false;
-      var ref = d.refer || {};
-      notice("已保存并生效。" + (d.parent && d.parent.backup ? "旧配置已备份：" + d.parent.backup + "。" : "")
-        + (ref.ok ? "引擎默认参考音已同步。" : "引擎默认参考音未同步：" + (ref.message || "引擎不在线")), ref.ok ? "ok" : "warn");
+      notice("已保存并生效（只写本子插件的合成参数）。", "ok");
       if (d.state) { S = d.state; render(); }
     } catch (e) {
       notice("保存失败：" + e.message, "err");
@@ -601,68 +480,9 @@ audio{width:100%;margin-top:8px}
     }
   }
 
-  async function savePolicy() {
-    var btn = $("btn-save-policy");
-    btn.disabled = true;
-    try {
-      var j = await post("/api/policy", {
-        policy: {
-          enabled: $("p-enabled").checked,
-          length_guard: $("p-length_guard").checked,
-          max_chars: Number($("p-max_chars").value),
-          every_n: Number($("p-every_n").value),
-          prob_enabled: $("p-prob_enabled").checked,
-          prob_percent: Number($("p-prob_percent").value)
-        }
-      });
-      if (S) {
-        S.policy = j.data.policy;
-        S.policy_text = j.data.policy_text;
-        S.busy_other = j.data.busy_other || S.busy_other;
-        fillPolicy();
-      }
-      notice("语音规则已保存：" + j.data.policy_text, "ok");
-    } catch (e) {
-      notice("保存语音规则失败：" + e.message, "err");
-    } finally {
-      btn.disabled = false;
-    }
-  }
-
-  async function doClean() {
-    var body = { text: $("c-text").value, count: Number($("c-count").value) || 1 };
-    var rollRaw = $("c-roll").value.trim();
-    if (rollRaw !== "") {
-      var rollNum = Number(rollRaw);
-      if (!isFinite(rollNum)) { notice("概率掷点要填 0–100 的数字，或留空随机。", "warn"); return; }
-      body.roll = rollNum;
-    }
-    var btn = $("btn-clean");
-    btn.disabled = true;
-    try {
-      var j = await post("/api/clean", body);
-      var d = j.data || {};
-      var out = $("c-out");
-      out.hidden = false;
-      out.textContent = d.text || "（清洗后为空）";
-      var v = d.verdict || {};
-      var box = $("c-verdict");
-      box.hidden = false;
-      box.className = "verdict " + (v.send_voice ? "ok" : "warn");
-      box.textContent = (v.send_voice ? "✔ 这次可以发语音" : "✘ 这次只发文字") + " —— " + (v.reason || "")
-        + "（第 " + body.count + " 条，掷点 " + (d.roll == null ? "-" : Number(d.roll).toFixed(1)) + "）";
-      var r = d.removed || {};
-      setText("c-counts", "去掉：语音标记 " + (r.markers || 0) + " 处 · 括号描写 " + (r.stage || 0) + " 处 · 结尾钩子 " + (r.hooks || 0) + " 句");
-    } catch (e) {
-      notice("清洗失败：" + e.message, "err");
-    } finally {
-      btn.disabled = false;
-    }
-  }
-
   async function playRef() {
-    var p = $("f-ref_audio").value.trim();
-    if (!p) { notice("先填参考音频路径。", "warn"); return; }
+    var p = String((S && S.panel && S.panel.ref_audio) || "").trim();
+    if (!p) { notice("嗓子里还没配参考音频。", "warn"); return; }
     var pl = $("ref-player");
     pl.hidden = false;
     pl.src = API + "/api/ref-audio?path=" + encodeURIComponent(p) + "&_=" + Date.now();
@@ -750,16 +570,11 @@ audio{width:100%;margin-top:8px}
   }
 
   // ── 绑定 ──────────────────────────────────────────────
-  var PANEL_INPUTS = ["f-ref_audio", "f-prompt_text", "f-prompt_lang", "f-text_lang", "f-speed", "f-sample_steps",
-    "f-temperature", "f-top_k", "f-top_p", "f-cfg_rate", "f-repetition_penalty", "f-fragment_interval", "f-seed", "f-text_split_method"];
+  var PANEL_INPUTS = ["f-temperature", "f-top_k", "f-top_p", "f-cfg_rate", "f-repetition_penalty", "f-seed", "f-text_split_method"];
   PANEL_INPUTS.forEach(function (id) {
     var el = $(id);
     if (!el) return;
-    var onEdit = function () {
-      panelDirty = true;
-      if (id === "f-speed") setText("v-speed", Number(el.value || 1.1).toFixed(2) + "×");
-      if (id === "f-sample_steps") setText("v-sample_steps", el.value);
-    };
+    var onEdit = function () { panelDirty = true; };
     el.addEventListener("input", onEdit);
     el.addEventListener("change", onEdit);
   });
@@ -784,8 +599,6 @@ audio{width:100%;margin-top:8px}
   $("btn-dev-cpu").addEventListener("click", function () { switchDev("cpu"); });
   $("btn-dev-gpu").addEventListener("click", function () { switchDev("gpu"); });
   $("btn-test").addEventListener("click", doTest);
-  $("btn-save-policy").addEventListener("click", savePolicy);
-  $("btn-clean").addEventListener("click", doClean);
   $("btn-ref-play").addEventListener("click", playRef);
   $("ref-player").addEventListener("error", function () { notice("这个参考音放不了：可能不在嗓子允许的 refs 目录里，或不是有效的 wav。", "warn"); });
   $("cv-mode").addEventListener("change", applyMode);

@@ -17,22 +17,12 @@ export const DEVICE_STATE_FILE = join(OWN_DATA, "device_state.json");
 export const BUSY_FILE = join(OWN_DATA, "gsv_busy.json");
 export const IS_WIN = process.platform === "win32";
 
-export type VoicePolicy = {
-  enabled: boolean;
-  length_guard: boolean;
-  max_chars: number;
-  every_n: number;
-  prob_enabled: boolean;
-  prob_percent: number;
-};
-
 export type PanelParams = {
   temperature: number;
   top_k: number;
   top_p: number;
   cfg_rate: number;
   repetition_penalty: number;
-  fragment_interval: number;
   seed: number;
   text_split_method: string;
 };
@@ -65,18 +55,8 @@ export type CoverConfig = {
 export type OwnConfig = {
   gsv_device: string;
   gsv_threads: number;
-  voice_policy: VoicePolicy;
   panel_params: PanelParams;
   cover: CoverConfig;
-};
-
-export const POLICY_DEFAULTS: VoicePolicy = {
-  enabled: true,
-  length_guard: true,
-  max_chars: 80,
-  every_n: 1,
-  prob_enabled: false,
-  prob_percent: 50,
 };
 
 export const PANEL_DEFAULTS: PanelParams = {
@@ -85,7 +65,6 @@ export const PANEL_DEFAULTS: PanelParams = {
   top_p: 0.8,
   cfg_rate: 0.6,
   repetition_penalty: 1.1,
-  fragment_interval: 0.3,
   seed: -1,
   text_split_method: "cut5",
 };
@@ -97,7 +76,7 @@ export const COVER_DEFAULTS: CoverConfig = {
   seed_vc_root: "",
   refs_dir: "",
   song_dirs: "",
-  download_dir: "D:/mp3/新增",
+  download_dir: "",
   out_dir: "",
   vocal_offset_db: -2.0,
   zh_vocal_offset_db: -2.0,
@@ -118,7 +97,6 @@ export const COVER_DEFAULTS: CoverConfig = {
 export const DEFAULTS: OwnConfig = {
   gsv_device: "cpu",
   gsv_threads: 16,
-  voice_policy: { ...POLICY_DEFAULTS },
   panel_params: { ...PANEL_DEFAULTS },
   cover: { ...COVER_DEFAULTS },
 };
@@ -137,18 +115,6 @@ export function normBool(value: any, fallback: boolean): boolean {
   return fallback;
 }
 
-export function normalizePolicy(raw: any, base: VoicePolicy = POLICY_DEFAULTS): VoicePolicy {
-  const r = raw && typeof raw === "object" ? raw : {};
-  return {
-    enabled: normBool(r.enabled, base.enabled),
-    length_guard: normBool(r.length_guard, base.length_guard),
-    max_chars: num(r.max_chars, 10, 2000, base.max_chars, true),
-    every_n: num(r.every_n, 1, 50, base.every_n, true),
-    prob_enabled: normBool(r.prob_enabled, base.prob_enabled),
-    prob_percent: num(r.prob_percent, 0, 100, base.prob_percent, true),
-  };
-}
-
 export function normalizePanelParams(raw: any, base: PanelParams = PANEL_DEFAULTS): PanelParams {
   const r = raw && typeof raw === "object" ? raw : {};
   const split = typeof r.text_split_method === "string" && /^cut[0-5]$/.test(r.text_split_method)
@@ -159,7 +125,6 @@ export function normalizePanelParams(raw: any, base: PanelParams = PANEL_DEFAULT
     top_p: num(r.top_p, 0, 1, base.top_p),
     cfg_rate: num(r.cfg_rate, 0, 2, base.cfg_rate),
     repetition_penalty: num(r.repetition_penalty, 0.5, 3.0, base.repetition_penalty),
-    fragment_interval: num(r.fragment_interval, 0, 2.0, base.fragment_interval),
     seed: num(r.seed, -1, 2147483647, base.seed, true),
     text_split_method: split,
   };
@@ -212,7 +177,6 @@ export function normalizeOwn(raw: any): OwnConfig {
   return {
     gsv_device: device,
     gsv_threads: num(r.gsv_threads, 1, 64, DEFAULTS.gsv_threads, true),
-    voice_policy: normalizePolicy(r.voice_policy, DEFAULTS.voice_policy),
     panel_params: normalizePanelParams(r.panel_params, DEFAULTS.panel_params),
     cover: normalizeCover(r.cover, DEFAULTS.cover),
   };

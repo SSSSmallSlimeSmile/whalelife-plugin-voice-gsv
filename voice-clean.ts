@@ -1,12 +1,63 @@
 /*! 语音标记清洗与语音规则：从 AstrBot 的 voice_clean 插件移植（规则原样保留）。
  *
- * AstrBot 是在发送前钩子里直接改回复文本；WhaleLife 插件接口没有发送前改写回复的钩子，
- * 所以这里把规则做成可调用的函数：面板「语音清洗测试」、HTTP 接口 /api/clean、
- * 以及给模型用的工具 voice_clean_text 都走同一套规则。
+ * 2026-12-22 从子插件 sub/hub 迁进嗓子本体：嗓子是「想说就说」的引擎，清洗嗓子自己的
+ * [[voice:...]] 标记、判断这条要不要发语音，都该跟着嗓子走。
+ * 跟 AstrBot 一样，它只是可调用的函数（面板 + HTTP /api/clean + 工具 voice_clean），
+ * 不是发送前的闸门：WhaleLife 没有发送前改写回复的钩子，没人调它就不拦。
  */
 import { readFileSync } from "node:fs";
-import { BUSY_FILE } from "./config.ts";
-import type { VoicePolicy } from "./config.ts";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const HERE = dirname(fileURLToPath(import.meta.url));
+/** 中文翻唱占用嗓子的标记文件（sub/hub 的 cover_zh.py 写）。 */
+export const BUSY_FILE = join(HERE, "sub", "hub", "data", "gsv_busy.json");
+
+export type VoicePolicy = {
+  enabled: boolean;
+  length_guard: boolean;
+  max_chars: number;
+  every_n: number;
+  prob_enabled: boolean;
+  prob_percent: number;
+};
+
+/** 默认关：不拦，每条回复照常发语音。想用再在「语音规则」页勾上。 */
+export const POLICY_DEFAULTS: VoicePolicy = {
+  enabled: false,
+  length_guard: true,
+  max_chars: 80,
+  every_n: 1,
+  prob_enabled: false,
+  prob_percent: 50,
+};
+
+function pnum(value: any, lo: number, hi: number, fallback: number, integer = false): number {
+  const n = typeof value === "number" ? value : typeof value === "string" && value.trim() !== "" ? Number(value) : NaN;
+  if (!Number.isFinite(n)) return fallback;
+  const clamped = Math.max(lo, Math.min(hi, n));
+  return integer ? Math.round(clamped) : clamped;
+}
+
+function pbool(value: any, fallback: boolean): boolean {
+  if (typeof value === "boolean") return value;
+  if (typeof value === "string") return ["1", "true", "yes", "on", "是"].includes(value.trim().toLowerCase());
+  if (typeof value === "number") return value !== 0;
+  return fallback;
+}
+
+/** 配置里存坏了也兜回默认，不让规则模块停摆。 */
+export function normalizeVoicePolicy(raw: any, base: VoicePolicy = POLICY_DEFAULTS): VoicePolicy {
+  const r = raw && typeof raw === "object" ? raw : {};
+  return {
+    enabled: pbool(r.enabled, base.enabled),
+    length_guard: pbool(r.length_guard, base.length_guard),
+    max_chars: pnum(r.max_chars, 10, 2000, base.max_chars, true),
+    every_n: pnum(r.every_n, 1, 50, base.every_n, true),
+    prob_enabled: pbool(r.prob_enabled, base.prob_enabled),
+    prob_percent: pnum(r.prob_percent, 0, 100, base.prob_percent, true),
+  };
+}
 
 export type CleanResult = {
   text: string;

@@ -20,7 +20,7 @@ import sys
 import time
 
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-_asr_site = os.environ.get("WHALELIFE_ASR_SITE") or r"C:\Users\2\.astrbot\data\site-packages"
+_asr_site = os.environ.get("WHALELIFE_ASR_SITE") or ""
 if os.path.isdir(_asr_site) and _asr_site not in sys.path:
     sys.path.insert(0, _asr_site)
 import numpy as np
@@ -28,11 +28,9 @@ from scipy.signal import resample_poly
 
 CJK = re.compile(r"[^\u4e00-\u9fff]")
 GAP_S = 0.45
-_WHISPER_ROOT = os.environ.get("WHALELIFE_WHISPER_ROOT") or r"D:\AI\whisper-models"
+_WHISPER_ROOT = os.environ.get("WHALELIFE_WHISPER_ROOT") or os.path.join(os.path.expanduser("~"), ".cache", "huggingface", "hub")
 WHISPER_PATTERNS = [
     os.path.join(_WHISPER_ROOT, "models--mobiuslabsgmbh--faster-whisper-large-v3-turbo", "snapshots", "*", "model.bin"),
-    r"D:/AI/whisper-models/models--mobiuslabsgmbh--faster-whisper-large-v3-turbo/snapshots/*/model.bin",
-    os.path.expanduser("~/.cache/huggingface/hub/models--mobiuslabsgmbh--faster-whisper-large-v3-turbo/snapshots/*/model.bin"),
 ]
 
 

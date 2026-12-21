@@ -68,12 +68,12 @@ except Exception:
     pass
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-SEEDVC_ROOT = os.environ.get("WHALELIFE_SING_ROOT") or r"D:\AI\whalelife-v0.1.20\plugins\voice\data\seed-vc"
+SEEDVC_ROOT = os.environ.get("WHALELIFE_SING_ROOT") or (os.path.join(os.path.expanduser("~"), "seed-vc") if os.path.isdir(os.path.join(os.path.expanduser("~"), "seed-vc")) else "")
 SEEDVC_PY = os.environ.get("WHALELIFE_SING_PYTHON") or os.path.join(SEEDVC_ROOT, ".venv", "Scripts", "python.exe")
 FFMPEG = os.environ.get("WHALELIFE_FFMPEG") or "ffmpeg"
 OLLAMA = (os.environ.get("WHALELIFE_SING_OLLAMA") or "http://127.0.0.1:11434").rstrip("/")
 GSV_URL = (os.environ.get("WHALELIFE_GSV_URL") or "http://127.0.0.1:9880").rstrip("/")
-ASTRBOT_PY = os.environ.get("WHALELIFE_ASTRBOT_PY") or r"D:\AI\AstrBot\backend\python\python.exe"
+ASTRBOT_PY = os.environ.get("WHALELIFE_ASTRBOT_PY") or "python"
 ASR_SCRIPT = os.path.join(HERE, "zh_asr.py")
 CACHE_ROOT = os.environ.get("WHALELIFE_ZH_CACHE") or os.path.join(HERE, "zh_cache")
 TTS_CACHE = os.path.join(CACHE_ROOT, "tts")
@@ -90,7 +90,7 @@ HOP_S = FP / 1000.0
 SYLL_MIN_DUR = 0.10   # 单字音节 TTS 的合理时长范围（秒）：太短是没出声，太长是串出了参考文本
 SYLL_MAX_DUR = 1.25
 # 与 AstrBot 的 voice_clean 插件约定：此文件存在且未过期时，机器人不主动发语音，把嗓子让给翻唱
-GSV_BUSY_FILE = os.environ.get("WHALELIFE_GSV_BUSY_FILE") or r"C:\Users\2\.astrbot\data\gsv_busy.json"
+GSV_BUSY_FILE = os.environ.get("WHALELIFE_GSV_BUSY_FILE") or ""
 GSV_BUSY_TTL = 180.0
 GSV_TTS_TIMEOUT = 150.0
 
@@ -98,12 +98,12 @@ GSV_TTS_TIMEOUT = 150.0
 VOICES = {
     "futiya": {
         "name": "芙提雅",
-        "ref": "D:/AI/GSV/refs/tune2/ref_v2_nat8.wav",
+        "ref": "",
         "prompt": "分析员，你在盯着哪里看呢？让我猜猜，一定是被芙提雅老师的身材迷住了吧？",
     },
     "anke": {
         "name": "安可",
-        "ref": "D:/AI/GSV/refs/tune2/an ke.wav",
+        "ref": "",
         "prompt": "每次来奥丁，巴格斯先生都会为我准备可可牛奶。总感觉他还把我当成几年前那个坐在吧椅上腿都够不着地的小毛头。",
     },
 }
@@ -118,13 +118,19 @@ _env_voices = os.environ.get("WHALELIFE_VOICE_REFS_JSON")
 if _env_voices:
     try:
         for _vk, _vv in json.loads(_env_voices).items():
-            if _vk in VOICES and isinstance(_vv, dict):
-                if _vv.get("ref"):
-                    VOICES[_vk]["ref"] = str(_vv["ref"]).replace("\\", "/")
-                if _vv.get("prompt"):
-                    VOICES[_vk]["prompt"] = str(_vv["prompt"])
-                if _vv.get("name"):
-                    VOICES[_vk]["name"] = str(_vv["name"])
+            if not isinstance(_vv, dict) or not _vv.get("ref"):
+                continue
+            _k = str(_vk).strip().lower()
+            if _k not in VOICES:
+                VOICES[_k] = {"name": str(_vv.get("name") or _k), "ref": "", "prompt": ""}
+            VOICES[_k]["ref"] = str(_vv["ref"]).replace("\\", "/")
+            if _vv.get("prompt"):
+                VOICES[_k]["prompt"] = str(_vv["prompt"])
+            if _vv.get("name"):
+                VOICES[_k]["name"] = str(_vv["name"])
+            VOICE_ALIASES[_k] = _k
+            if _vv.get("name"):
+                VOICE_ALIASES[str(_vv["name"]).lower()] = _k
     except Exception:
         pass
 LANG_NAMES = {"ja": "日语", "zh": "中文", "en": "英语", "ko": "韩语", "yue": "粤语", "ru": "俄语", "fr": "法语", "de": "德语"}
@@ -2093,8 +2099,11 @@ def main():
     os.makedirs(os.path.dirname(out), exist_ok=True)
     work = os.path.abspath(args.work_dir) if args.work_dir else os.path.splitext(out)[0] + "_work"
     os.makedirs(work, exist_ok=True)
-    voice_id = VOICE_ALIASES.get(str(args.voice).lower(), "futiya")
+    _want = str(args.voice).strip().lower()
+    voice_id = VOICE_ALIASES.get(_want, _want if _want in VOICES else ("futiya" if "futiya" in VOICES else next(iter(VOICES), "")))
     vinfo = VOICES[voice_id]
+    if not vinfo.get("ref") or not os.path.isfile(vinfo["ref"]):
+        raise SystemExit("找不到音色「%s」的参考音：%s（在嗓子配置里加这条音色，或在「翻唱」设置里配置 refs_dir）" % (voice_id, vinfo.get("ref") or "（空）"))
     pitch = max(-12, min(12, int(args.pitch)))
     offset_db = max(-12.0, min(0.0, float(args.vocal_offset_db)))
     steps = max(4, min(32, int(args.steps)))
