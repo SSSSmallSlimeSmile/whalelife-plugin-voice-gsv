@@ -1,5 +1,11 @@
 # 变更日志
 
+## 0.8.1
+
+- 删掉中文翻唱整套（GSV 按词唱中文、对齐旋律那一路听感像念白，做不好；以后另开「虚拟歌姬」插件）：脚本 `cover_zh.py` / `zh_align.py` / `zh_asr.py`、`llm-bridge.ts`、`assets/pinyin_map.json`，工具 `cover_song_chinese`，设置页的模式 / 歌词 / 改词模型那几块，配置里的 `zh_*` / `llm_*` / `ollama` 字段，`data/zh_cache`
+- 普通翻唱可选「情绪」音色：`cover_song` 的 `voice` 现在认嗓子里的音色（`furina@慵懒`、`sandrone@生气`，只写情绪名唯一命中时也认），也照旧认 refs 目录的 wav 文件名；翻唱页音色下拉分「嗓子里的音色（含情绪）」「refs 目录的 wav」两组；`cover_voices` 列出两类
+- 翻唱子插件 0.3.0 → 0.3.1
+
 ## 0.8.0
 
 - 内置子插件「翻唱」（原名「鲸鲸语音 · 中枢」）（`sub/hub`，完整 ID `voice-gsv/hub`，v0.3.0），来自老关的 `voice-gsv-0.8.0` 包（基于 0.7.17）：由 AstrBot 三合一插件 `astrbot_plugin_voice_hub` 移植；`plugin.yaml` 加 `sub: [hub]`；设置页在「翻唱」（`/plugins/voice-gsv/hub/settings`）

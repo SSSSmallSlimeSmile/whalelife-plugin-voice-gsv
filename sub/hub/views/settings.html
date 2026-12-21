@@ -173,41 +173,17 @@ audio{width:100%;margin-top:8px}
         <div id="cover-info"><p class="hint">读取中…</p></div>
         <div class="row2">
           <label class="field"><span>歌名 <em>可只写一部分；曲库没有会自动上网找</em></span><input id="cv-song" type="text" placeholder="例如：牵丝戏 / 宙船"></label>
-          <label class="field"><span>模式</span>
-            <select id="cv-mode">
-              <option value="cover">普通翻唱（换音色）</option>
-              <option value="zh">中文翻唱（按原曲唱中文）</option>
-            </select>
+          <label class="field"><span>音色 <em>嗓子里的音色（含情绪）或 refs 目录的 wav；留空 = 默认音色</em></span>
+            <select id="cv-voice"><option value="">默认音色</option></select>
           </label>
         </div>
         <div class="row2">
-          <label class="field"><span>音色</span>
-            <select id="cv-voice"><option value="">默认音色</option></select>
-          </label>
           <label class="field"><span>变调半音 <em>男歌女唱 +3~+5，女歌男唱 -3~-5</em></span><input id="cv-pitch" type="number" min="-12" max="12" step="1" value="0"></label>
+          <label class="field"><span>扩散步数 <em>默认 30，越大越细但越慢（10–60）</em></span><input id="cv-steps" type="number" min="10" max="60" step="1" value="30"></label>
         </div>
         <div class="row2">
           <label class="field"><span>片段起点（秒） <em>只唱一段试听时用；留空 = 从头</em></span><input id="cv-start" type="number" min="0" max="36000" step="1" placeholder="0"></label>
           <label class="field"><span>片段时长（秒） <em>先试听片段再唱整首；留空或 0 = 整首（最多 600）</em></span><input id="cv-preview" type="number" min="0" max="600" step="1" placeholder="整首"></label>
-        </div>
-        <div id="cv-cover-only">
-          <label class="field"><span>扩散步数 <em>默认 30，越大越细但越慢（10–60）</em></span><input id="cv-steps" type="number" min="10" max="60" step="1" value="30"></label>
-        </div>
-        <div id="cv-zh-only">
-          <label class="field"><span>指定中文歌词 <em>可选，每句用 | 或换行分隔</em></span><textarea id="cv-lyrics" rows="2" spellcheck="false" placeholder="留空则由插件识别原词并译成中文"></textarea></label>
-          <label class="check"><input type="checkbox" id="cv-polish" checked><span>允许对中文歌词轻度润色</span></label>
-          <div class="row2">
-            <label class="field"><span>改词模型 <em>中文翻唱填词用 WhaleLife 宿主模型服务里的对话模型</em></span>
-              <select id="cv-llm-mode">
-                <option value="follow">跟随对话模型</option>
-                <option value="manual">手动选择</option>
-              </select>
-            </label>
-            <label class="field" id="cv-llm-model-wrap"><span>手动选择 <em>选一个宿主里的对话模型；留空 = 第一个可用的</em></span>
-              <select id="cv-llm-model"><option value="">第一个可用的</option></select>
-            </label>
-          </div>
-          <p class="hint" id="cv-llm-follow-hint"></p>
         </div>
         <label class="check"><input type="checkbox" id="cv-remix"><span>只重混音 <em>复用上次唱好的干声和伴奏，不重新分离/换声/合成；改了混音参数（人声相对伴奏的响度）后想快速重出成品时勾</em></span></label>
         <div class="row">
@@ -220,7 +196,7 @@ audio{width:100%;margin-top:8px}
         <p class="hint" id="cv-status">还没有翻唱任务</p>
         <audio id="cv-player" controls preload="none" hidden></audio>
         <pre class="out" id="cv-out" hidden></pre>
-        <p class="hint">普通翻唱整首约 3~5 分钟，中文翻唱约 4~10 分钟；一次只能唱一首。B 站下载用 yt-dlp（只有带 <code>yt_dlp</code> 的 Python 能用），GD 音乐台走 <code>music-api.gdstudio.xyz</code> 兜底；纯音乐/伴奏/无人声版本会被过滤掉。</p>
+        <p class="hint">普通翻唱整首约 3~5 分钟（先填片段时长试听，约几十秒出结果）；一次只能唱一首。B 站下载用 yt-dlp（只有带 <code>yt_dlp</code> 的 Python 能用），GD 音乐台走 <code>music-api.gdstudio.xyz</code> 兜底；纯音乐/伴奏/无人声版本会被过滤掉。</p>
       </section>
     </div>
   </div>
@@ -306,7 +282,6 @@ audio{width:100%;margin-top:8px}
     }
     fillPanel();
     fillCover();
-    fillLlm();
   }
 
   function fillPanel() {
@@ -348,7 +323,7 @@ audio{width:100%;margin-top:8px}
       $("cover-info").innerHTML = '<p class="hint warn-text">翻唱状态读取失败：' + esc(c.error) + '</p>';
       return;
     }
-    var scriptsOk = c.coverScriptOk && c.zhScriptOk && c.lyricScriptOk;
+    var scriptsOk = c.coverScriptOk && c.lyricScriptOk;
     var badges = [
       '<span class="badge ' + (c.pythonOk ? "ok" : "err") + '">翻唱 Python ' + (c.pythonOk ? "OK" : "缺失") + '</span>',
       '<span class="badge ' + (c.asrPythonOk ? "ok" : "err") + '">识别 Python ' + (c.asrPythonOk ? "OK" : "缺失") + '</span>',
@@ -365,69 +340,17 @@ audio{width:100%;margin-top:8px}
     var sel = $("cv-voice");
     var cur = sel.value;
     var names = c.voices || [];
-    sel.innerHTML = '<option value="">默认音色</option>' + names.map(function (n) {
-      return '<option value="' + esc(n) + '">' + esc(n) + '</option>';
-    }).join("");
-    if (cur && names.indexOf(cur) >= 0) sel.value = cur;
-    applyMode();
+    var souls = c.soulVoices || [];
+    var refs = names.filter(function (n) { return souls.indexOf(n.replace(/\.wav$/i, "")) < 0; });
+    sel.innerHTML = '<option value="">默认音色</option>'
+      + (souls.length ? '<optgroup label="嗓子里的音色（含情绪）" id="cv-voice-soul">' + souls.map(function (n) {
+        return '<option value="' + esc(n) + '">' + esc(n) + '</option>';
+      }).join("") + '</optgroup>' : '')
+      + (refs.length ? '<optgroup label="refs 目录的 wav" id="cv-voice-refs">' + refs.map(function (n) {
+        return '<option value="' + esc(n) + '">' + esc(n) + '</option>';
+      }).join("") + '</optgroup>' : '');
+    if (cur && (names.indexOf(cur) >= 0 || souls.indexOf(cur) >= 0)) sel.value = cur;
     renderJob();
-  }
-
-  function fillLlm() {
-    var el = S && S.llm;
-    if (!el) return;
-    var modeSel = $("cv-llm-mode");
-    modeSel.value = String(el.mode || "follow") === "manual" ? "manual" : "follow";
-    var mod = $("cv-llm-model");
-    var models = el.models || [];
-    var want = String(el.model || "");
-    var opts = ['<option value="">第一个可用的</option>'];
-    var seen = false;
-    models.forEach(function (m) {
-      var id = String(m.id || "");
-      if (!id) return;
-      if (id === want) seen = true;
-      opts.push('<option value="' + esc(id) + '">' + esc(m.name && m.name !== id ? m.name + "（" + id + "）" : id) + '</option>');
-    });
-    if (want && !seen) opts.push('<option value="' + esc(want) + '">' + esc(want) + '（不在可用列表里）</option>');
-    mod.innerHTML = opts.join("");
-    mod.value = want;
-    applyLlmMode();
-  }
-
-  function applyLlmMode() {
-    var mode = $("cv-llm-mode").value === "manual" ? "manual" : "follow";
-    $("cv-llm-model-wrap").style.display = mode === "manual" ? "" : "none";
-    var hint = $("cv-llm-follow-hint");
-    if (!hint) return;
-    hint.style.display = mode === "follow" ? "" : "none";
-    if (mode !== "follow") return;
-    var f = (S && S.llm && S.llm.follow) || null;
-    if (f && f.model) {
-      var who = f.persona_name ? f.persona_name + "（" + f.persona + "）" : (f.persona || "");
-      var tail = f.fallback ? "；当前人格没单独绑可用模型，用第一个可用的" : "";
-      setText("cv-llm-follow-hint", "当前跟随对话模型：" + (who ? who + " → " : "") + (f.model_name && f.model_name !== f.model ? f.model_name + "（" + f.model + "）" : f.model) + tail);
-    } else {
-      setText("cv-llm-follow-hint", "没有可用的对话模型：" + ((f && f.reason) || "宿主模型服务里没配 chat 模型"));
-    }
-  }
-
-  async function saveLlm() {
-    var body = { mode: $("cv-llm-mode").value, model: $("cv-llm-model").value };
-    try {
-      var j = await post("/api/llm", body);
-      if (j.data && j.data.state) { S = j.data.state; render(); }
-      else { await refresh(true); }
-      notice("改词模型已保存。", "ok");
-    } catch (e) {
-      notice("改词模型保存失败：" + e.message, "err");
-    }
-  }
-
-  function applyMode() {
-    var zh = $("cv-mode").value === "zh";
-    $("cv-zh-only").style.display = zh ? "" : "none";
-    $("cv-cover-only").style.display = zh ? "none" : "";
   }
 
   function renderJob() {
@@ -449,7 +372,7 @@ audio{width:100%;margin-top:8px}
       if (j.stageText) tail += " · " + j.stageText + (j.percent ? " " + j.percent + "%" : "");
       if (j.log && j.log.length) tail += " · " + j.log[j.log.length - 1];
     }
-    setText("cv-status", stateText + " · " + (j.mode === "zh" ? "中文翻唱" : "翻唱") + "《" + j.song + "》· 已用 " + secs + " 秒" + tail);
+    setText("cv-status", stateText + " · 翻唱《" + j.song + "》· 已用 " + secs + " 秒" + tail);
     if (j.status === "running") startPoll();
     if (j.status !== "running") {
       var out = $("cv-out");
@@ -606,17 +529,10 @@ audio{width:100%;margin-top:8px}
   async function startSing() {
     var song = $("cv-song").value.trim();
     if (!song) { notice("先填歌名。", "warn"); return; }
-    var mode = $("cv-mode").value;
-    var body = { song: song, mode: mode, voice: $("cv-voice").value, pitch: Number($("cv-pitch").value) || 0 };
+    var body = { song: song, voice: $("cv-voice").value, pitch: Number($("cv-pitch").value) || 0, steps: Number($("cv-steps").value) || 30 };
     if ($("cv-remix").checked) body.remix_only = true;
     var _pv = Number($("cv-preview").value) || 0;
     if (_pv > 0) { body.preview_seconds = _pv; body.start_seconds = Number($("cv-start").value) || 0; }
-    if (mode === "zh") {
-      body.lyrics = $("cv-lyrics").value;
-      body.polish = $("cv-polish").checked;
-    } else {
-      body.steps = Number($("cv-steps").value) || 30;
-    }
     var btn = $("btn-cv-sing");
     btn.disabled = true;
     try {
@@ -681,9 +597,6 @@ audio{width:100%;margin-top:8px}
   $("btn-test").addEventListener("click", doTest);
   $("btn-ref-play").addEventListener("click", playRef);
   $("ref-player").addEventListener("error", function () { notice("这个参考音放不了：可能不在嗓子允许的 refs 目录里，或不是有效的 wav。", "warn"); });
-  $("cv-mode").addEventListener("change", applyMode);
-  $("cv-llm-mode").addEventListener("change", saveLlm);
-  $("cv-llm-model").addEventListener("change", saveLlm);
   $("btn-cv-sing").addEventListener("click", startSing);
   $("btn-cv-cancel").addEventListener("click", cancelCover);
   $("btn-cv-download").addEventListener("click", function () {
@@ -707,7 +620,7 @@ audio{width:100%;margin-top:8px}
   // 每 15 秒静默刷新一次引擎/设备状态（不动正在编辑的输入框）
   setInterval(function () {
     if (document.hidden || switching) return;
-    if ($("cv-mode") && S && S.job && S.job.status === "running") return;
+    if (S && S.job && S.job.status === "running") return;
     refresh(true);
   }, 15000);
 })();

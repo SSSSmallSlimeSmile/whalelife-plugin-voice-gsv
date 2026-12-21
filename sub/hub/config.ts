@@ -37,23 +37,14 @@ export type CoverConfig = {
   download_dir: string;
   out_dir: string;
   vocal_offset_db: number;
-  zh_vocal_offset_db: number;
   wait_ms: number;
-  zh_wait_ms: number;
   auto_download: boolean;
   cover_script: string;
-  zh_cover_script: string;
   lyric_check_script: string;
   whisper_root: string;
   asr_site: string;
   ffmpeg: string;
   tmp_dir: string;
-  ollama: string;
-  zh_steps: number;
-  /** 改词模型怎么选：follow = 跟随当前对话人格的模型，manual = 用 llm_model 指定的 */
-  llm_mode: "follow" | "manual";
-  /** manual 时选哪个对话模型（空 = 第一个可用的）；可填宿主模型 id/name */
-  llm_model: string;
 };
 
 export type OwnConfig = {
@@ -83,21 +74,14 @@ export const COVER_DEFAULTS: CoverConfig = {
   download_dir: "",
   out_dir: "",
   vocal_offset_db: -2.0,
-  zh_vocal_offset_db: -2.0,
   wait_ms: 900000,
-  zh_wait_ms: 2400000,
   auto_download: true,
   cover_script: "",
-  zh_cover_script: "",
   lyric_check_script: "",
   whisper_root: "",
   asr_site: "",
   ffmpeg: "",
   tmp_dir: "",
-  ollama: "http://127.0.0.1:11434",
-  zh_steps: 8,
-  llm_mode: "follow",
-  llm_model: "",
 };
 
 export const DEFAULTS: OwnConfig = {
@@ -152,21 +136,14 @@ export function normalizeCover(raw: any, base: CoverConfig = COVER_DEFAULTS): Co
     download_dir: str(r.download_dir, base.download_dir),
     out_dir: str(r.out_dir, base.out_dir),
     vocal_offset_db: num(r.vocal_offset_db, -12, 0, base.vocal_offset_db),
-    zh_vocal_offset_db: num(r.zh_vocal_offset_db, -12, 0, base.zh_vocal_offset_db),
     wait_ms: num(r.wait_ms, 60000, 3600000, base.wait_ms, true),
-    zh_wait_ms: num(r.zh_wait_ms, 180000, 7200000, base.zh_wait_ms, true),
     auto_download: normBool(r.auto_download, base.auto_download),
     cover_script: str(r.cover_script, base.cover_script),
-    zh_cover_script: str(r.zh_cover_script, base.zh_cover_script),
     lyric_check_script: str(r.lyric_check_script, base.lyric_check_script),
     whisper_root: str(r.whisper_root, base.whisper_root),
     asr_site: str(r.asr_site, base.asr_site),
     ffmpeg: str(r.ffmpeg, base.ffmpeg),
     tmp_dir: str(r.tmp_dir, base.tmp_dir),
-    ollama: str(r.ollama, base.ollama) || base.ollama,
-    zh_steps: num(r.zh_steps, 4, 32, base.zh_steps, true),
-    llm_mode: r.llm_mode === "manual" ? "manual" : r.llm_mode === "follow" ? "follow" : base.llm_mode,
-    llm_model: str(r.llm_model, base.llm_model),
   };
 }
 

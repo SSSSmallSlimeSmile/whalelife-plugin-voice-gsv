@@ -10,7 +10,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
-/** 中文翻唱占用嗓子的标记文件（sub/hub 的 cover_zh.py 写）。 */
+/** 翻唱等其他任务占用嗓子的标记文件（gsv_busy.json）。 */
 export const BUSY_FILE = join(HERE, "sub", "hub", "data", "gsv_busy.json");
 
 export type VoicePolicy = {
@@ -193,7 +193,7 @@ export function cleanReply(text: string): CleanResult {
   };
 }
 
-/** 嗓子被中文翻唱等其他任务占着时返回原因（读 cover_zh.py 写的 gsv_busy.json）。 */
+/** 嗓子被翻唱等其他任务占着时返回原因（读 gsv_busy.json）。 */
 export function busyByOther(nowMs = Date.now()): string {
   let info: any;
   try {
@@ -204,7 +204,7 @@ export function busyByOther(nowMs = Date.now()): string {
   const until = Number(info?.until || 0);
   const left = until - nowMs / 1000;
   if (!(left > 0)) return "";
-  const owner = info?.owner === "song_cover" ? "中文翻唱" : String(info?.owner || "其他任务");
+  const owner = info?.owner === "song_cover" ? "翻唱" : String(info?.owner || "其他任务");
   return `${owner}正在占用嗓子（剩约 ${Math.trunc(left)} 秒）`;
 }
 

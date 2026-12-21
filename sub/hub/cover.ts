@@ -1,5 +1,5 @@
 /*! 翻唱模块：曲库扫描、上网找歌/下载（B 站优先，GD 音乐台兜底）、歌词检测、
- * 普通翻唱（Seed-VC 换音色）与中文翻唱（Whisper 识词 → LLM 译词 → GSV 逐字唱 → 混回伴奏）。
+ * 普通翻唱（Seed-VC 换音色）：分离人声/伴奏 → 换音色 → 混回伴奏。
  *
  * 逻辑从 AstrBot 的 song_cover 插件移植；实际干活的是随包附带的 Python 脚本（scripts/）。
  * 曲库里没有歌、或者只有纯音乐/伴奏时，自动联网找带人声歌词的版本（B 站 → GD 音乐台）。
@@ -20,11 +20,6 @@ const GD_API = "https://music-api.gdstudio.xyz/api.php";
 const GD_SOURCES = ["netease", "tencent", "kuwo", "kugou", "migu"];
 const BILI_SEARCH = "https://api.bilibili.com/x/web-interface/search/type";
 
-const VOICE_ALIASES: Record<string, string> = {
-  安可: "anke", anke: "anke",
-  芙提雅: "futiya_22s", 芙提娅: "futiya_22s", 弗提亚: "futiya_22s", futiya: "futiya_22s",
-  futiya22: "futiya_22s", futiya_22s: "futiya_22s", futiya8: "futiya", 音色: "yinse_15s", yinse: "yinse_15s",
-};
 const VOICE_LABELS: Record<string, string> = {
   "anke.wav": "安可", "futiya_22s.wav": "芙提雅（22秒版，默认）", "futiya.wav": "芙提雅（8秒版）", "yinse_15s.wav": "音色（早期）",
 };
@@ -156,20 +151,13 @@ export type ResolvedCover = {
   downloadDir: string;
   outDir: string;
   coverScript: string;
-  zhScript: string;
   lyricScript: string;
   waitMs: number;
-  zhWaitMs: number;
   vocalOffsetDb: number;
-  zhVocalOffsetDb: number;
   autoDownload: boolean;
   ffmpeg: string;
   tmpDir: string;
-  pinyinMap: string;
   gsvUrl: string;
-  ollama: string;
-  llmModel: string;
-  zhSteps: number;
   whisperRoot: string;
   asrSite: string;
 };
@@ -221,7 +209,7 @@ export function resolveCover(own: OwnConfig, parentCfg: any): ResolvedCover {
   const seedVcRoot = c.seed_vc_root || process.env.WHALELIFE_SING_ROOT || join(WL_ROOT, "plugins", "voice", "data", "seed-vc");
   const python = c.python_path || process.env.WHALELIFE_SING_PYTHON
     || join(seedVcRoot, ".venv", IS_WIN ? "Scripts/python.exe" : "bin/python");
-  // 识别（Whisper 歌词检测 / 中文翻唱识词 / LLM 译词）优先用带 faster_whisper 的 AstrBot Python；脚本会自己把 AstrBot site-packages 加进 sys.path。
+  // 歌词检测（Whisper）优先用带 faster_whisper 的 AstrBot Python；脚本会自己把 AstrBot site-packages 加进 sys.path。
   const asrPython = c.asr_python || process.env.WHALELIFE_ASTRBOT_PY
     || (existsSync(ASTRBOT_PY) ? ASTRBOT_PY : "")
     || firstExisting([python])
@@ -241,50 +229,77 @@ export function resolveCover(own: OwnConfig, parentCfg: any): ResolvedCover {
     downloadDir: c.download_dir || process.env.WHALELIFE_DOWNLOAD_DIR || (songDirs[0] ? join(songDirs[0], "新增") : join(OWN_DATA, "cover", "download")),
     outDir: c.out_dir || join(OWN_DATA, "cover", "out"),
     coverScript: c.cover_script || join(HERE, "scripts", "cover.py"),
-    zhScript: c.zh_cover_script || join(HERE, "scripts", "cover_zh.py"),
     lyricScript: c.lyric_check_script || join(HERE, "scripts", "lyric_check.py"),
     waitMs: c.wait_ms,
-    zhWaitMs: c.zh_wait_ms,
     vocalOffsetDb: c.vocal_offset_db,
-    zhVocalOffsetDb: c.zh_vocal_offset_db,
     autoDownload: c.auto_download !== false,
     ffmpeg: c.ffmpeg || process.env.WHALELIFE_FFMPEG || "ffmpeg",
     tmpDir: c.tmp_dir || join(OWN_DATA, "tmp"),
-    pinyinMap: join(HERE, "assets", "pinyin_map.json"),
     gsvUrl: endpoint.base,
-    ollama: c.ollama || "http://127.0.0.1:11434",
-    llmModel: c.llm_model,
-    zhSteps: c.zh_steps,
     whisperRoot: c.whisper_root || process.env.WHALELIFE_WHISPER_ROOT || firstExisting([join(process.env.USERPROFILE || process.env.HOME || "", ".cache", "huggingface", "hub")]),
     asrSite: c.asr_site || "",
   };
 }
 
-/** 把嗓子配置里的基础音色（不含情绪）整理成中文翻唱脚本能用的音色表，键是小写音色名（furina、sandrone …）。 */
-export function voiceRefsForChinese(parentCfg: any): Record<string, { name?: string; ref: string; prompt: string }> {
-  const out: Record<string, { name?: string; ref: string; prompt: string }> = {};
+/** 嗓子配置里的音色（基础 + 情绪），key = furina / furina@慵懒；ref 是嗓子那条的参考音路径。 */
+export function voicesFromParent(parentCfg: any): { key: string; ref: string; prompt: string }[] {
+  const out: { key: string; ref: string; prompt: string }[] = [];
+  const seen = new Set<string>();
   const voices: any[] = Array.isArray(parentCfg?.voices) ? parentCfg.voices : [];
-  const add = (key: string, name: string, ref: string, prompt: string) => {
-    const k = key.trim().toLowerCase();
-    if (!k || !ref) return;
-    if (!out[k]) out[k] = { name, ref: ref.replace(/\\/g, "/"), prompt };
-  };
   for (const v of voices) {
     if (!v || typeof v !== "object") continue;
-    if (String(v.tone || "").trim()) continue; // 带情绪的参考音不拿来唱整首
     const nm = String(v.name || "").trim();
-    if (!nm) continue;
-    add(nm, nm, String(v.ref_audio || ""), String(v.prompt_text || ""));
+    const ref = String(v.ref_audio || "").trim().replace(/\\/g, "/");
+    if (!nm || !ref) continue;
+    const tone = String(v.tone || "").trim();
+    const key = tone ? `${nm}@${tone}` : nm;
+    const low = key.toLowerCase();
+    if (seen.has(low)) continue;
+    seen.add(low);
+    out.push({ key, ref, prompt: String(v.prompt_text || "") });
   }
-  if (!Object.keys(out).length && parentCfg?.ref_audio) {
+  if (!out.length && parentCfg?.ref_audio) {
     const nm = String(parentCfg?.voice_name || "default").replace(/@.*$/, "") || "default";
-    add(nm, nm, String(parentCfg.ref_audio), String(parentCfg.prompt_text || ""));
+    out.push({ key: nm, ref: String(parentCfg.ref_audio).replace(/\\/g, "/"), prompt: String(parentCfg.prompt_text || "") });
   }
   return out;
 }
 
-export function childEnv(s: ResolvedCover, parentCfg: any, extra: Record<string, string> = {}): NodeJS.ProcessEnv {
-  const refs = voiceRefsForChinese(parentCfg);
+export type CoverVoice = { label: string; ref: string };
+
+/** 普通翻唱挑音色：嗓子里的音色（含情绪，furina@慵懒；只写情绪名唯一命中时也认）优先，其次 refs 目录里的 wav 文件名。 */
+export function findCoverVoice(s: ResolvedCover, refNames: string[], parentCfg: any, query: any): CoverVoice | null {
+  const q = String(query ?? "").trim().replace(/^[《"'“]+|[》"'”]+$/g, "").toLowerCase();
+  const souls = voicesFromParent(parentCfg);
+  const wavs = refNames;
+  if (!q) {
+    const base = souls.find((v) => !v.key.includes("@"));
+    if (base) return { label: base.key, ref: base.ref };
+    const def = wavs.find((n) => /^futiya/i.test(n)) || wavs[0];
+    return def ? { label: def, ref: join(s.refsDir, def) } : null;
+  }
+  const exact = souls.find((v) => v.key.toLowerCase() === q);
+  if (exact) return { label: exact.key, ref: exact.ref };
+  const toneHits = souls.filter((v) => v.key.includes("@") && v.key.split("@")[1].toLowerCase() === q);
+  if (toneHits.length === 1) return { label: toneHits[0].key, ref: toneHits[0].ref };
+  if (q.includes("@")) {
+    const soft = souls.find((v) => v.key.toLowerCase().startsWith(q))
+      || souls.find((v) => {
+        const [a, b] = v.key.toLowerCase().split("@");
+        const [qa, qb] = q.split("@");
+        return a === qa && !!b && !!qb && b.includes(qb);
+      });
+    if (soft) return { label: soft.key, ref: soft.ref };
+  }
+  const file = wavs.find((n) => n.toLowerCase() === q + ".wav") || wavs.find((n) => n.toLowerCase() === q)
+    || wavs.find((n) => n.toLowerCase().includes(q));
+  if (file) return { label: file, ref: join(s.refsDir, file) };
+  const loose = souls.find((v) => !v.key.includes("@") && v.key.toLowerCase().includes(q));
+  if (loose) return { label: loose.key, ref: loose.ref };
+  return null;
+}
+
+export function childEnv(s: ResolvedCover, _parentCfg: any, extra: Record<string, string> = {}): NodeJS.ProcessEnv {
   return {
     ...process.env,
     PYTHONIOENCODING: "utf-8",
@@ -299,21 +314,16 @@ export function childEnv(s: ResolvedCover, parentCfg: any, extra: Record<string,
     WHALELIFE_FFMPEG: s.ffmpeg,
     WHALELIFE_GSV_URL: s.gsvUrl,
     WHALELIFE_GSV_BUSY_FILE: BUSY_FILE,
-    WHALELIFE_ZH_CACHE: join(OWN_DATA, "zh_cache"),
     WHALELIFE_COVER_CACHE: join(OWN_DATA, "cover", "cache"),
-    WHALELIFE_PINYIN_MAP: s.pinyinMap,
     WHALELIFE_WHISPER_ROOT: s.whisperRoot,
     ...(s.asrSite ? { WHALELIFE_ASR_SITE: s.asrSite } : {}),
-    ...(Object.keys(refs).length ? { WHALELIFE_VOICE_REFS_JSON: JSON.stringify(refs) } : {}),
-    WHALELIFE_SING_OLLAMA: s.ollama,
-    ...(s.llmModel ? { WHALELIFE_SING_LLM: s.llmModel } : {}),
     ...extra,
   };
 }
 
 export async function ensureCoverDirs(s: ResolvedCover): Promise<void> {
   ensureOwnData();
-  for (const dir of [s.outDir, s.downloadDir, s.tmpDir, join(OWN_DATA, "zh_cache"), dirname(s.outDir)]) {
+  for (const dir of [s.outDir, s.downloadDir, s.tmpDir, dirname(s.outDir)]) {
     try {
       await mkdir(dir, { recursive: true });
     } catch {
@@ -827,30 +837,6 @@ export async function refNames(s: ResolvedCover): Promise<string[]> {
   }
 }
 
-export function findVoice(s: ResolvedCover, names: string[], query: any): string | null {
-  if (!names.length) return null;
-  const q = String(query ?? "").trim().replace(/^[《"'“]+|[》"'”]+$/g, "");
-  if (!q) {
-    for (const cand of ["futiya_22s.wav", "futiya.wav"]) if (names.includes(cand)) return cand;
-    return names[0];
-  }
-  const ql = q.toLowerCase();
-  const alias = VOICE_ALIASES[ql];
-  if (alias) {
-    const hit = names.find((n) => n.toLowerCase().includes(alias));
-    if (hit) return hit;
-  }
-  const exact = names.find((n) => n.toLowerCase() === ql + ".wav");
-  if (exact) return exact;
-  const part = names.find((n) => n.toLowerCase().includes(ql));
-  if (part) return part;
-  return null;
-}
-
-export function zhVoiceId(name: string | null): string {
-  return (name ? basename(name, extname(name)) : "").toLowerCase() || "furina";
-}
-
 // ── 工具结果文案 ────────────────────────────────────────
 
 function labelVoice(name: string): string {
@@ -861,14 +847,6 @@ function labelVoice(name: string): string {
 // ── 翻唱服务 ────────────────────────────────────────────
 
 export type CoverHooks = {
-  /** 让嗓子引擎确保在运行（含闲置/崩溃后拉起），返回是否成功。 */
-  ensureEngine?: () => Promise<{ ok: boolean; reason?: string } | boolean>;
-  /** 嗓子 /health 是否就绪。 */
-  engineHealthy?: () => Promise<boolean>;
-  /** 改词模型桥（宿主对话模型）的地址；替代 Ollama 地址。 */
-  llmBridgeUrl?: () => Promise<string>;
-  /** 这一趟中文翻唱用哪个改词模型（跟随对话模型 / 手动选择，由 index.ts 解析）。 */
-  llmModelFor?: (own: OwnConfig) => Promise<string> | string;
   log?: (message: string, extra?: unknown) => void;
 };
 
@@ -902,20 +880,6 @@ export class CoverService {
       parent = {};
     }
     const s = resolveCover(own, parent);
-    if (this.hooks.llmBridgeUrl) {
-      try {
-        s.ollama = await this.hooks.llmBridgeUrl();
-      } catch (error: any) {
-        this.log(`[voice-hub] 改词模型桥不可用，中文改词会失败：${String(error?.message ?? error)}`);
-      }
-    }
-    if (this.hooks.llmModelFor) {
-      try {
-        s.llmModel = String((await this.hooks.llmModelFor(own)) ?? "").trim();
-      } catch (error: any) {
-        this.log(`[voice-hub] 改词模型解析失败：${String(error?.message ?? error)}`);
-      }
-    }
     return { own, parent, s };
   }
 
@@ -934,6 +898,7 @@ export class CoverService {
       songDirs: s.songDirs,
       refsDir: s.refsDir,
       voices: names,
+      soulVoices: voicesFromParent(parent).map((v) => v.key),
       downloadDir: s.downloadDir,
       outDir: s.outDir,
       python: s.python,
@@ -942,12 +907,10 @@ export class CoverService {
       asrPythonOk: existsSync(s.asrPython),
       ytdlpPython: s.ytdlpPython,
       coverScriptOk: existsSync(s.coverScript),
-      zhScriptOk: existsSync(s.zhScript),
       lyricScriptOk: existsSync(s.lyricScript),
       autoDownload: s.autoDownload,
       gsvUrl: s.gsvUrl,
       device: normalizeDeviceValue(own.gsv_device) || "cpu",
-      llmModel: s.llmModel,
     };
   }
 
@@ -965,18 +928,30 @@ export class CoverService {
   }
 
   async voicesText(): Promise<string> {
-    const { s } = await this.context();
+    const { s, parent } = await this.context();
     const names = await refNames(s);
-    if (!names.length) return `音色目录里没有 WAV：${s.refsDir}`;
-    const lines = names.map((n) => `- ${n}：${VOICE_LABELS[n] ?? n}`);
-    return "可用音色（cover_song 的 voice 填文件名或中文名都行）：\n" + lines.join("\n");
+    const souls = voicesFromParent(parent);
+    const parts: string[] = [];
+    if (souls.length) {
+      const base = souls.filter((v) => !v.key.includes("@"));
+      const emo = souls.filter((v) => v.key.includes("@"));
+      const lines: string[] = [];
+      if (base.length) lines.push("基础音色：" + base.map((v) => v.key).join("、"));
+      if (emo.length) lines.push("带情绪的音色（音色@情绪，普通翻唱 cover_song 的 voice 直接填这个）：\n" + emo.map((v) => "- " + v.key).join("\n"));
+      parts.push("嗓子里的音色：\n" + lines.join("\n"));
+    }
+    if (names.length) {
+      parts.push("refs 目录的 wav（cover_song 的 voice 填文件名）：\n" + names.map((n) => `- ${n}：${VOICE_LABELS[n] ?? n}`).join("\n"));
+    }
+    if (!parts.length) return `没有可用的音色：嗓子配置里没有 voices，refs 目录里也没有 WAV（${s.refsDir}）`;
+    return parts.join("\n\n");
   }
 
   async download(args: any): Promise<string> {
     const { s, parent } = await this.context();
     const q = String(args?.song ?? "").trim();
     if (!q) return "要下载哪首歌？请把歌名说清楚。";
-    if (this.busy) return `正在${this.busy === "zh" ? "中文翻唱" : this.busy === "cover" ? "翻唱" : "下载"}上一首，等它结束再来（一次只能处理一首）。`;
+    if (this.busy) return `正在${this.busy === "cover" ? "翻唱" : "下载"}上一首，等它结束再来（一次只能处理一首）。`;
     this.busy = "download";
     try {
       await ensureCoverDirs(s);
@@ -1063,30 +1038,6 @@ export class CoverService {
     return final;
   }
 
-  /** 翻唱期间盯着嗓子引擎：脚本为了排障会 taskkill 引擎，这里负责叫父插件把它拉回来。 */
-  private startEngineCaretaker(): () => void {
-    let stopped = false;
-    let checking = false;
-    const tick = async () => {
-      if (stopped || checking) return;
-      checking = true;
-      try {
-        const healthy = this.hooks.engineHealthy ? await this.hooks.engineHealthy() : true;
-        if (!healthy && !stopped) await this.hooks.ensureEngine?.();
-      } catch {
-        /* 下一轮再试 */
-      } finally {
-        checking = false;
-      }
-    };
-    const timer = setInterval(tick, 5000);
-    timer.unref?.();
-    return () => {
-      stopped = true;
-      clearInterval(timer);
-    };
-  }
-
   async coverSong(args: any, signal?: AbortSignal): Promise<string> {
     const songQ = String(args?.song ?? "").trim();
     if (!songQ) return "要唱哪首歌？请告诉歌名（可以先调 cover_list_songs 看看曲库里有什么）。";
@@ -1100,21 +1051,24 @@ export class CoverService {
       const { song, err } = await this.resolveCoverSong(s, parent, songQ);
       if (!song) return err;
       const names = await refNames(s);
-      const refName = findVoice(s, names, args?.voice);
-      if (!refName) return `没有叫「${args?.voice}」的音色。可用：${names.join("、")}`;
+      const voice = findCoverVoice(s, names, parent, args?.voice);
+      if (!voice) {
+        const avail = [...voicesFromParent(parent).map((v) => v.key), ...names];
+        return `没有叫「${args?.voice}」的音色。可用：${avail.join("、")}`;
+      }
       const pitch = clampInt(args?.pitch, -12, 12, 0);
       const steps = clampInt(args?.steps, 10, 60, 30);
       const { start: clipStart, preview: clipSec } = clipParams(args);
       const remixOnly = Boolean(args?.remix_only);
-      const voiceStem = basename(refName, extname(refName));
+      const voiceStem = voice.label.replace(/[\\/:*?"<>|]+/g, "_");
       const safeSong = song.stem.replace(/[^\w\u4e00-\u9fff.-]+/g, "_").slice(0, 60);
       const outPath = join(s.outDir, `${safeSong}_${voiceStem}${clipSec ? "_片段" : ""}${remixOnly ? "_重混" : ""}.wav`);
-      this.log(`[voice-hub] 开始翻唱 ${song.path} -> ${outPath} (${refName})`);
+      this.log(`[voice-hub] 开始翻唱 ${song.path} -> ${outPath} (${voice.label})`);
       const started = Date.now();
       const run = await runProcess(s.python, [
         "-u", s.coverScript,
         "--input", song.path,
-        "--ref", join(s.refsDir, refName),
+        "--ref", voice.ref,
         "--out", outPath,
         "--steps", String(steps),
         "--pitch", String(pitch),
@@ -1152,129 +1106,11 @@ export class CoverService {
     }
   }
 
-  async coverChinese(args: any, signal?: AbortSignal): Promise<string> {
-    const songQ = String(args?.song ?? "").trim();
-    if (!songQ) return "要中文翻唱哪首歌？请告诉歌名（可以先调 cover_list_songs 看看曲库里有什么）。";
-    if (this.busy) return "正在唱上一首，等它唱完再来（一次只能翻唱一首）。";
-    this.cancelRequested = false;
-    this.busy = "zh";
-    let stopCaretaker: (() => void) | null = null;
-    try {
-      const { s, parent } = await this.context();
-      if (!existsSync(s.zhScript)) return `找不到中文翻唱脚本：${s.zhScript}`;
-      await ensureCoverDirs(s);
-      const { song, err } = await this.resolveCoverSong(s, parent, songQ);
-      if (!song) return err;
-      const names = await refNames(s);
-      const voiceId = zhVoiceId(findVoice(s, names, args?.voice));
-      const voiceLabel = voiceId;
-      const pitch = clampInt(args?.pitch, -12, 12, 0);
-      const polish = args?.polish === undefined || args?.polish === null ? true : Boolean(args.polish);
-      const lyricsArg = String(args?.lyrics ?? "").trim();
-      const { start: clipStart, preview: clipSec } = clipParams(args);
-      const remixOnly = Boolean(args?.remix_only);
-      const safeSong = song.stem.replace(/[^\w\u4e00-\u9fff.-]+/g, "_").slice(0, 60);
-      const outPath = join(s.outDir, `${safeSong}_中文翻唱_${voiceId}${clipSec ? "_片段" : ""}${remixOnly ? "_重混" : ""}.wav`);
-      const draftOnly = Boolean(args?.preview_lyrics);
-      const draftPath = join(s.outDir, "drafts", `${safeSong}_${voiceId}${clipSec ? `_${clipStart}_${clipSec}` : ""}_draft.json`);
-
-      // 中文翻唱要逐句调嗓子 /tts：先确保引擎在跑，翻唱过程中由 caretaker 负责被脚本结束后拉回来。
-      try {
-        if (this.hooks.engineHealthy && !(await this.hooks.engineHealthy())) await this.hooks.ensureEngine?.();
-      } catch {
-        /* 引擎没起来时脚本会报具体错误 */
-      }
-      stopCaretaker = this.startEngineCaretaker();
-
-      const cmd = [
-        "-u", s.zhScript,
-        "--input", song.path,
-        "--out", outPath,
-        "--voice", voiceId,
-        "--pitch", String(pitch),
-        "--steps", String(s.zhSteps),
-        "--vocal-offset-db", String(s.zhVocalOffsetDb),
-        "--title", song.stem,
-      ];
-      cmd.push("--lyrics-draft", draftPath);
-      if (draftOnly) cmd.push("--draft-only");
-      if (lyricsArg) cmd.push("--text", lyricsArg);
-      else if (!polish) cmd.push("--no-polish");
-      if (clipSec || clipStart) cmd.push("--start", String(clipStart), "--duration", String(clipSec));
-      if (remixOnly) cmd.push("--remix-only");
-      this.log(`[voice-hub] 开始中文翻唱 ${song.path} -> ${outPath} (${voiceLabel}, polish=${polish})`);
-      const started = Date.now();
-      const run = await runProcess(s.python, cmd, {
-        env: childEnv(s, parent),
-        timeoutMs: s.zhWaitMs,
-        signal,
-        onLine: (line) => this.log(`[cover-zh] ${line}`),
-      });
-      const elapsed = (Date.now() - started) / 1000;
-      if (this.cancelRequested) return `中文翻唱《${song.stem}》已取消，没有成品。`;
-      if (run.timedOut) return `中文翻唱《${song.stem}》超时（超过 ${Math.floor(s.zhWaitMs / 1000)} 秒），已中止。`;
-      if (run.code !== 0) {
-        const tail = run.output.trim().split(/\r?\n/).slice(-6).join("\n");
-        return `中文翻唱《${song.stem}》失败（退出码 ${run.code}）：${tail.slice(-500)}`;
-      }
-      if (draftOnly) {
-        let draft: any = null;
-        try {
-          if (existsSync(draftPath)) draft = JSON.parse(await readFile(draftPath, "utf8"));
-        } catch {
-          draft = null;
-        }
-        if (!draft || !Array.isArray(draft.units) || !draft.units.length) {
-          return `歌词草稿没写出来（${draftPath}）；尾巴：${run.output.trim().split(/\r?\n/).slice(-4).join("\n").slice(-300)}`;
-        }
-        const lines = draft.units.map((u: any, k: number) => `${k + 1}. ${u.zh || "（空）"}　←　${u.orig || ""}`).join("\n");
-        this.log(`[voice-hub] 中文翻唱歌词草稿《${song.stem}》${draft.units.length} 句，用时 ${elapsed.toFixed(0)}s`);
-        return `中文翻唱《${song.stem}》的歌词草稿出来了（${draft.units.length} 句，${elapsed.toFixed(0)} 秒，还没开始唱）：\n` +
-          lines +
-          `\n\n左边是要唱的中文、右边是原唱听出来的词。先给用户看这份词：` +
-          `有听错/想改的地方就让用户说怎么改，或直接让用户确认。` +
-          `确认后调 cover_song_chinese（song 照旧，可带 voice / pitch / preview_seconds / start_seconds）：` +
-          `要改词就带上 lyrics（改好的每句用 | 分隔，按上面的顺序），不用改就不带 lyrics。这块草稿会被直接复用，不会再识别一遍。`;
-      }
-      const m = /^OUTPUT:\s*(.+\.wav)\s*$/m.exec(run.output);
-      const final = m ? m[1].trim() : outPath;
-      if (!existsSync(final) || (await stat(final)).size < 1024) return `中文翻唱跑完了但没有产出有效音频：${final}`;
-      const noAcc = run.output.includes("NO_ACCOMPANIMENT");
-      let lyricsTxt = "";
-      const lm = /^LYRICS_FILE:\s*(.+?)\s*$/m.exec(run.output);
-      if (lm) {
-        try {
-          const lf = lm[1].trim();
-          if (existsSync(lf)) lyricsTxt = (await readFile(lf, "utf8")).trim();
-        } catch {
-          lyricsTxt = "";
-        }
-      }
-      const sendPath = await this.compressForSend(s, parent, final);
-      const sizeMb = (await stat(final)).size / 1048576;
-      this.log(`[voice-hub] 中文翻唱完成 ${final} (${sizeMb.toFixed(1)}MB, ${elapsed.toFixed(0)}s)`);
-      let reply = `中文翻唱《${song.stem}》${clipSec ? "试听片段" : ""}已完成（成品 ${sizeMb.toFixed(1)} MB，用时 ${elapsed.toFixed(0)} 秒）${clipSec ? `（片段：${clipStart} 秒起，取 ${clipSec} 秒）` : ""}。`
-        + (clipSec ? "这是试听片段，用户满意后可以去掉 preview_seconds 再唱整首。\n" : "")
-        + "把下面这一行原样放进回复里，页面上会出现播放器：\n"
-        + `[[voice:${sendPath}]]\n`;
-      if (noAcc) reply += "（注意：这首歌是清唱素材，本身没有伴奏，成品只有人声；可以换一首带伴奏的歌，或把同名伴奏文件放在歌曲旁边再唱。）\n";
-      if (lyricsTxt) {
-        if (lyricsTxt.length > 1600) lyricsTxt = lyricsTxt.slice(0, 1600).trimEnd() + "\n……";
-        reply += "中文歌词：\n" + lyricsTxt + "\n";
-      }
-      reply += "回复用户时不要播报歌名、音色、用时（不要说「唱完了，××，××的嗓子」），贴完播放器标记（和歌词）后说一两句自然的话即可；事后不要重复调用。";
-      return reply;
-    } finally {
-      stopCaretaker?.();
-      this.busy = "";
-    }
-  }
-
   killCurrent(): void {
     this.cancelRequested = true;
     const c = this.child;
     if (c) killTree(c);
-    // coverSong / coverChinese / 下载都走 runProcess，真正的子进程记在 liveChildren 里；一次只跑一个任务，全收掉即可。
+    // coverSong / 下载都走 runProcess，真正的子进程记在 liveChildren 里；一次只跑一个任务，全收掉即可。
     killAllCoverChildren();
     this.child = null;
     this.jobSignal = null;

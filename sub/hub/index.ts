@@ -5,7 +5,7 @@
  *      写回嗓子（父插件）的 data/config.json（写前备份）并同步引擎默认参考音 /change_refer。
  *   2. 运行设备切换：CPU / GPU（Vulkan）→ 改写嗓子配置里 gsv.args 的 --device / --threads → 停旧引擎 →
  *      叫父插件拉起新引擎 → 等 /health ready → /change_refer。
- *   3. 翻唱（cover.ts）：cover_list_songs / cover_voices / cover_song / cover_song_chinese / song_download。
+ *   3. 翻唱（cover.ts）：cover_list_songs / cover_voices / cover_song / song_download。
  *      曲库没有这首歌（或只有纯音乐/伴奏）时：先搜哔哩哔哩（yt-dlp 提取音频）→ 再搜 GD 音乐台下载，
  *      统一存到下载目录、过滤纯音乐/伴奏/无人声（标题关键词 + Whisper 歌词检测），确认有人声后直接翻唱。
  *   4. 语音标记清洗与语音规则 2026-12-22 起迁回嗓子本体（voice-gsv 的 voice-clean.ts、/plugins/voice-gsv/api/clean、工具 voice_clean），
@@ -26,15 +26,14 @@ import type { OwnConfig } from "./config.ts";
 import { CoverService, resolveCover } from "./cover.ts";
 import { deviceInfo, engineSnapshot, getLastSwitch, isReady, spawnEngineDirect, switchDevice } from "./device.ts";
 import { renderSettingsHtml } from "./ui.ts";
-import { hostChatModels, startLlmBridge } from "./llm-bridge.ts";
 
 const BASE = "/plugins/voice-gsv/hub";
-const VERSION = "0.3.0";
+const VERSION = "0.3.1";
 const LANGS = new Set(["auto", "zh", "en", "ja", "ko", "yue"]);
 
 type Job = {
   id: string;
-  mode: "cover" | "zh";
+  mode: "cover";
   song: string;
   startedAt: number;
   finishedAt: number;
@@ -178,13 +177,8 @@ export function apply(ctx: Context): void {
   const STAGE_TEXT: Record<string, string> = {
     cache: "命中缓存", vram: "腾显存", prep: "准备音频", separate: "分离人声与伴奏",
     convert: "换音色", mix: "混音", done: "完成", error: "出错",
-    lyrics: "处理歌词", asr: "识别原唱歌词", adapt: "改写中文歌词", draft: "歌词草稿",
-    tts: "合成人声", syll: "逐字合成音节", sing: "逐字对齐与拼接", notes: "备注",
   };
-  const STAGE_PCT: Record<string, Record<string, number>> = {
-    cover: { prep: 5, separate: 18, convert: 45, mix: 82, done: 100 },
-    zh: { prep: 5, separate: 16, lyrics: 20, asr: 24, adapt: 30, draft: 100, tts: 36, syll: 50, sing: 72, mix: 88, done: 100 },
-  };
+  const STAGE_PCT: Record<string, number> = { prep: 5, separate: 18, convert: 45, mix: 82, done: 100 };
   const detectStage = (line: string): string => {
     let hit = "";
     for (const m of line.matchAll(/\[([a-z_]+)\]\s+/g)) if (STAGE_TEXT[m[1]]) hit = m[1];
@@ -215,7 +209,7 @@ export function apply(ctx: Context): void {
         const st = String(saved.status || "");
         job = {
           id: saved.id,
-          mode: saved.mode === "zh" ? "zh" : "cover",
+          mode: "cover",
           song: String(saved.song || ""),
           startedAt: Number(saved.startedAt) || 0,
           finishedAt: Number(saved.finishedAt) || 0,
@@ -241,10 +235,10 @@ export function apply(ctx: Context): void {
     job = null;
   }
 
-  const makeJob = (mode: "cover" | "zh", song: string): Job => {
+  const makeJob = (song: string): Job => {
     const current: Job = {
       id: Date.now().toString(36),
-      mode,
+      mode: "cover",
       song,
       startedAt: Date.now(),
       finishedAt: 0,
@@ -273,8 +267,6 @@ export function apply(ctx: Context): void {
       current.percent = 100;
     } else if (/已取消/.test(out)) {
       current.status = "cancelled";
-    } else if (/歌词草稿出来了/.test(out)) {
-      current.status = "done";
     } else {
       current.status = "error";
     }
@@ -283,18 +275,14 @@ export function apply(ctx: Context): void {
     saveJobNow();
   };
 
-  /** 工具路径（cover_song / cover_song_chinese）也记一条任务，这样页面能看进度、能点中止。 */
-  const runToolJob = async (mode: "cover" | "zh", args: any, signal?: AbortSignal): Promise<string> => {
+  /** 工具路径（cover_song）也记一条任务，这样页面能看进度、能点中止。 */
+  const runToolJob = async (args: any, signal?: AbortSignal): Promise<string> => {
     if (cover.busy || (job && job.status === "running")) return "正在唱上一首，等它唱完再来（一次只能翻唱一首）。";
     const song = String(args?.song ?? "").trim();
-    if (!song) {
-      return mode === "zh"
-        ? "要中文翻唱哪首歌？请告诉歌名（可以先调 cover_list_songs 看看曲库里有什么）。"
-        : "要唱哪首歌？请告诉歌名（可以先调 cover_list_songs 看看曲库里有什么）。";
-    }
-    const current = makeJob(mode, song);
+    if (!song) return "要唱哪首歌？请告诉歌名（可以先调 cover_list_songs 看看曲库里有什么）。";
+    const current = makeJob(song);
     try {
-      const out = mode === "zh" ? await cover.coverChinese(args, signal) : await cover.coverSong(args, signal);
+      const out = await cover.coverSong(args, signal);
       finishJob(current, out);
       return out;
     } catch (error: any) {
@@ -312,75 +300,20 @@ export function apply(ctx: Context): void {
     if (st) {
       job.stage = st;
       job.stageText = STAGE_TEXT[st];
-      const pct = STAGE_PCT[job.mode]?.[st] ?? 0;
+      const pct = STAGE_PCT[st] ?? 0;
       if (pct > job.percent) job.percent = pct;
     }
     job.updatedAt = Date.now();
     saveJobSoon();
   };
 
-  // 改词模型桥：中文翻唱填词走 WhaleLife 宿主的对话模型（说 Ollama 那套接口）
-  const llmBridge = startLlmBridge(ctx as any, (message: string) => ctx.logger?.info?.(message));
-
-  // 当前对话模型：Web 控制台当前人格绑定的对话模型（persona.model 是宿主模型配置 id）。
-  type FollowChatModel = { persona: string; persona_name: string; model: string; model_name: string; ok: boolean; fallback: boolean; reason: string };
-  const followChatModel = async (): Promise<FollowChatModel> => {
-    const empty: FollowChatModel = { persona: "", persona_name: "", model: "", model_name: "", ok: false, fallback: false, reason: "" };
-    let pid = "";
-    try {
-      const fn = (ctx as any)?.sessions?.currentPersona;
-      if (typeof fn === "function") pid = String((await fn.call((ctx as any).sessions)) || "");
-    } catch (error: any) {
-      return { ...empty, reason: `读不到当前人格：${msgOf(error)}` };
-    }
-    let personas: any[] = [];
-    try { personas = (ctx as any)?.personas?.list?.() || []; } catch { personas = []; }
-    const persona = personas.find((p: any) => p && String(p.id) === pid) || null;
-    const models = hostChatModels(ctx as any);
-    const first = models[0] || null;
-    const bound = String(persona?.model || "").trim();
-    const head = { persona: pid, persona_name: String(persona?.name || pid || "") };
-    // 最准的是当前会话实际在用的模型：ctx.sessions.context(current, persona).model.id
-    try {
-      const cur = (ctx as any)?.sessions?.current;
-      const view = (ctx as any)?.sessions?.context;
-      if (typeof cur === "function" && typeof view === "function") {
-        const sid = String((await cur.call((ctx as any).sessions)) || "");
-        const info: any = await view.call((ctx as any).sessions, sid, pid);
-        const actual = String(info?.model?.id || "").trim();
-        if (actual) {
-          const hit = models.find((m) => m.id === actual);
-          return { ...head, model: actual, model_name: hit ? hit.name : String(info?.model?.name || actual), ok: true, fallback: false, reason: "" };
-        }
-      }
-    } catch { /* 读不到会话模型就往下退 */ }
-    if (bound) {
-      const hit = models.find((m) => m.id === bound);
-      if (hit) return { ...head, model: hit.id, model_name: hit.name, ok: true, fallback: false, reason: "" };
-    }
-    if (first) {
-      return { ...head, model: first.id, model_name: first.name, ok: true, fallback: true,
-        reason: bound ? `当前人格绑的模型（${bound}）不在可用的对话模型里，用第一个可用的` : "没读到当前会话的模型，用第一个可用的" };
-    }
-    return { ...head, model: "", model_name: "", ok: false, fallback: false, reason: "宿主模型服务里没有可用的对话模型" };
-  };
-
-  const effectiveLlmModel = async (own: OwnConfig): Promise<string> => {
-    if (own.cover.llm_mode === "manual") return own.cover.llm_model;
-    const f = await followChatModel();
-    return f.ok ? f.model : "";
-  };
-
   const cover = new CoverService(ctx as any, {
-    ensureEngine,
-    engineHealthy,
-    llmBridgeUrl: () => llmBridge.url(),
-    llmModelFor: (own: OwnConfig) => effectiveLlmModel(own),
     log: (message: string) => {
       ctx.logger?.info?.(message);
       pushJobLog(message);
     },
   });
+
 
   const publicJob = () => {
     if (!job) return null;
@@ -498,13 +431,6 @@ export function apply(ctx: Context): void {
       cover: { ...(coverInfo || {}), error: coverError || (coverInfo ? "" : "翻唱状态不可用") },
       job: publicJob(),
       switching,
-      llm: {
-        mode: own.cover.llm_mode,
-        model: own.cover.llm_model,
-        models: hostChatModels(ctx),
-        follow: await followChatModel(),
-        effective: await effectiveLlmModel(own),
-      },
       parent_config: { exists: Boolean(parent), path: PARENT_CONFIG_FILE, error: parentError },
       paths: { own_data: OWN_DATA, parent_config: PARENT_CONFIG_FILE, scripts: join(HERE, "scripts"), views: join(HERE, "views") },
       defaults: { panel: PANEL_DEFAULTS, cover: COVER_DEFAULTS },
@@ -545,21 +471,6 @@ export function apply(ctx: Context): void {
       own.panel_params = normalizePanelParams({ ...own.panel_params, ...paramsIn }, own.panel_params);
       await writeOwn(ctx, own);
       ctx.logger?.info?.(`[voice-hub] 合成参数保存：${Object.keys(paramsIn).join(",") || "-"}`);
-      return replyJson(res, 200, { ok: true, data: { state: await buildState() } });
-    } catch (error: any) {
-      return replyJson(res, Number(error?.status) || 400, { ok: false, error: msgOf(error) });
-    }
-  });
-
-  // 保存中文翻唱改词模型：走 WhaleLife 宿主模型服务里的对话模型，这里只记选哪个。
-  ctx.web.api(`${BASE}/api/llm`, async (req: any, res: any) => {
-    try {
-      const body = await readJsonBody(req);
-      const own: OwnConfig = await readOwn(ctx);
-      if (body?.mode !== undefined) own.cover.llm_mode = String(body.mode ?? "").trim() === "manual" ? "manual" : "follow";
-      if (body?.model !== undefined) own.cover.llm_model = String(body.model ?? "").trim().slice(0, 200);
-      await writeOwn(ctx, own);
-      ctx.logger?.info?.(`[voice-hub] 改词模型保存：${own.cover.llm_mode === "manual" ? "手动 " + (own.cover.llm_model || "（第一个可用的）") : "跟随对话模型"}`);
       return replyJson(res, 200, { ok: true, data: { state: await buildState() } });
     } catch (error: any) {
       return replyJson(res, Number(error?.status) || 400, { ok: false, error: msgOf(error) });
@@ -749,18 +660,11 @@ export function apply(ctx: Context): void {
       if (!song) throw bad("要唱哪首歌？请填歌名");
       if (job && job.status === "running") throw bad("上一首还在翻唱，等它结束再来", 409);
       if (switching) throw bad("正在切换设备，稍后再翻唱", 409);
-      const mode: "cover" | "zh" = String(body?.mode || "cover") === "zh" ? "zh" : "cover";
-      const args: any = { song, voice: body?.voice, pitch: body?.pitch, start_seconds: body?.start_seconds, preview_seconds: body?.preview_seconds, remix_only: body?.remix_only };
-      if (mode === "zh") {
-        args.polish = body?.polish;
-        args.lyrics = body?.lyrics;
-      } else {
-        args.steps = body?.steps;
-      }
-      const current = makeJob(mode, song);
+      const args: any = { song, voice: body?.voice, pitch: body?.pitch, steps: body?.steps, start_seconds: body?.start_seconds, preview_seconds: body?.preview_seconds, remix_only: body?.remix_only };
+      const current = makeJob(song);
       void (async () => {
         try {
-          const out = mode === "zh" ? await cover.coverChinese(args) : await cover.coverSong(args);
+          const out = await cover.coverSong(args);
           finishJob(current, out);
         } catch (error: any) {
           finishJob(current, `错误：${msgOf(error)}`);
@@ -829,7 +733,7 @@ export function apply(ctx: Context): void {
 
   ctx.tools.register({
     name: "cover_voices",
-    description: "列出「翻唱」可用的音色（读 refs_dir 里的 WAV，如 furina、sandrone；不传 name 时默认第一个）。",
+    description: "列出「翻唱」可用的音色：嗓子里的音色（基础音色 furina、sandrone 和情绪音色 furina@慵懒 这种）以及 refs 目录里的 WAV。",
     schema: { type: "object", properties: {} },
     danger: "safe",
     run: safe(async () => cover.voicesText()),
@@ -846,7 +750,7 @@ export function apply(ctx: Context): void {
       type: "object",
       properties: {
         song: { type: "string", description: "歌名或文件名（可以只写一部分，比如「牵丝戏」「宙船」）" },
-        voice: { type: "string", description: "音色名（见 cover_voices 的列表，如 furina、sandrone）" },
+        voice: { type: "string", description: "音色名（见 cover_voices 的列表）：嗓子里的基础音色 furina、sandrone，或带情绪的音色 furina@慵懒、sandrone@生气（也能只写情绪名，唯一时自动配上）；也可以填 refs 目录里的 wav 文件名" },
         pitch: { type: "integer", description: "变调半音数，默认 0；男歌女唱可以试 +3~+5，女歌男唱 -3~-5" },
         steps: { type: "integer", description: "扩散步数，默认 30；越大越细但越慢（10~60）" },
         preview_seconds: { type: "integer", description: "只唱一段试听：取多少秒（上限 600）；省略或 0 = 整首。先试听片段满意再唱整首" },
@@ -856,36 +760,7 @@ export function apply(ctx: Context): void {
       required: ["song"],
     },
     danger: "ask",
-    run: safe((args: any, session: any) => runToolJob("cover", args, session?.signal)),
-  });
-
-  ctx.tools.register({
-    name: "cover_song_chinese",
-    description:
-      "中文翻唱一首歌：识别原唱歌词后改用中文来唱——外语/日语/英语歌会按原意译成好唱的中文歌词（可轻度润色），中文歌可对原词做轻度润色；"
-      + "保留原曲伴奏和旋律，用嗓子音色唱中文，返回成品的 [[voice:路径]] 标记和中文歌词；把标记原样写进回复，页面上就会出现播放器。"
-      + "用户说「中文翻唱」「用中文唱」「翻成中文版」「中文版」时用这个工具（普通换音色翻唱用 cover_song）。"
-      + "整首歌较慢（约 4~10 分钟），一次只能唱一首，调用后耐心等结果、不要重复调用。"
-      + "可传 preview_lyrics=true 只出歌词草稿（不唱）：草稿会存下来，用户确认后照常再调一次（改词就带 lyrics）就直接用它合成。"
-      + "曲库里没有这首歌、或只有纯音乐/伴奏/没人声歌词的版本时，会自动先去哔哩哔哩搜索下载、再去 GD 音乐台搜索下载带人声歌词的版本（存到下载目录）然后直接翻唱；"
-      + "若结果说没有可唱的版本，就告诉用户只找到纯音乐/伴奏、唱不了，请用户换一首有歌词的歌。",
-    schema: {
-      type: "object",
-      properties: {
-        song: { type: "string", description: "歌名或文件名（可以只写一部分，比如「牵丝戏」「地上之星」）" },
-        voice: { type: "string", description: "音色名（见 cover_voices 的列表，如 furina、sandrone）" },
-        pitch: { type: "integer", description: "整体升降调半音数，默认 0" },
-        polish: { type: "boolean", description: "是否允许稍微润色中文歌词，默认 true；用户说「不要改词/忠实原意」时传 false" },
-        lyrics: { type: "string", description: "可选：用户自己指定的中文歌词，每句用 | 或换行分隔，按顺序对应原曲各句" },
-        preview_seconds: { type: "integer", description: "只唱一段试听：取多少秒（上限 600）；省略或 0 = 整首。先试听片段满意再唱整首" },
-        start_seconds: { type: "integer", description: "试听片段的起点（秒），默认 0 = 从头" },
-        remix_only: { type: "boolean", description: "只重混音：复用上次唱好的干声和伴奏，不重新分离/换声/合成，只按当前的混音参数重出成品（改了人声相对伴奏的响度后想快速重混时用）；上一次必须先完整唱过一次" },
-        preview_lyrics: { type: "boolean", description: "只出歌词草稿、先不合成：把识别/改写后的中文歌词（带原词对照）返回给你看，用户改完或确认后再调一次 cover_song_chinese（改过就带 lyrics，用 | 分隔）。第一次唱某首歌、或用户在意歌词准不准时先传 true" },
-      },
-      required: ["song"],
-    },
-    danger: "ask",
-    run: safe((args: any, session: any) => runToolJob("zh", args, session?.signal)),
+    run: safe((args: any, session: any) => runToolJob(args, session?.signal)),
   });
 
   ctx.tools.register({
@@ -893,7 +768,7 @@ export function apply(ctx: Context): void {
     description:
       "用户点的歌不在本地曲库里时调用：上网搜索并把歌曲下载到子插件配置的下载目录。"
       + "优先搜哔哩哔哩（B 站视频，用 yt-dlp 提取音频），找不到再去 GD 音乐台（网易云/QQ/酷我/酷狗/咪咕，320k mp3），统一存成 mp3。"
-      + "下载成功后返回保存路径；之后可用返回的歌名调 cover_song / cover_song_chinese 翻唱。"
+      + "下载成功后返回保存路径；之后可用返回的歌名调 cover_song 翻唱。"
       + "会过滤纯音乐、伴奏、无人声的版本（先看标题，再检测是否真有人声歌词），只下带歌词的版本；耗时 10~90 秒，一次下载一首，调用后等结果不要重复调。",
     schema: {
       type: "object",
@@ -910,11 +785,6 @@ export function apply(ctx: Context): void {
   // ── 生命周期 ──────────────────────────────────────────────
   ctx.on("whalelife/shutdown", () => {
     try {
-      llmBridge.close();
-    } catch {
-      /* ignore */
-    }
-    try {
       cover.killCurrent();
     } catch {
       /* ignore */
@@ -922,11 +792,6 @@ export function apply(ctx: Context): void {
   });
   try {
     ctx.signal?.addEventListener("abort", () => {
-      try {
-        llmBridge.close();
-      } catch {
-        /* ignore */
-      }
       try {
         cover.killCurrent();
       } catch {
