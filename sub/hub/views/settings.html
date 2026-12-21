@@ -42,11 +42,14 @@ body,body *{transition:background-color .32s ease,color .32s ease,border-color .
 .field{display:flex;flex-direction:column;gap:6px;margin-bottom:12px;min-width:0}
 .field>span{font-size:14px;font-weight:600;color:var(--ink)}
 .field>span em{font-style:normal;font-weight:400;font-size:12.5px;color:var(--muted);margin-left:6px}
+.row2>.field>span{display:flex;flex-direction:column;gap:2px}
+.row2>.field>span em{margin-left:0;line-height:1.45}
 input[type=text],input[type=number],textarea,select{width:100%;min-width:0;padding:9px 12px;border-radius:8px;border:1px solid var(--line);background:var(--paper);color:var(--ink);font:inherit;font-size:13.5px}
 textarea{resize:vertical;line-height:1.6}
 input:focus,textarea:focus,select:focus{outline:none;border-color:var(--accent);box-shadow:0 0 0 3px color-mix(in srgb,var(--accent) 16%,transparent)}
 .row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
-.row2{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+.row2{display:grid;grid-template-columns:1fr 1fr;gap:12px;align-items:end}
+.row2>.field{margin-bottom:12px}
 .row3{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px 12px}
 @media (max-width:560px){.row3,.row2{grid-template-columns:1fr 1fr}}
 .btn.big{padding:10px 18px;font-size:13.5px}
@@ -186,6 +189,23 @@ audio{width:100%;margin-top:8px}
           <label class="field"><span>片段时长（秒） <em>先试听片段再唱整首；留空或 0 = 整首（最多 600）</em></span><input id="cv-preview" type="number" min="0" max="600" step="1" placeholder="整首"></label>
         </div>
         <label class="check"><input type="checkbox" id="cv-remix"><span>只重混音 <em>复用上次唱好的干声和伴奏，不重新分离/换声/合成；改了混音参数（人声相对伴奏的响度）后想快速重出成品时勾</em></span></label>
+        <label class="field"><span>批量歌名 <em>每行一首；填了这里就按这些歌排队唱（忽略上面的歌名，共用这页的音色/变调/片段设置）</em></span><textarea id="cv-batch" rows="2" spellcheck="false" placeholder="例如：&#10;牵丝戏&#10;宙船"></textarea></label>
+        <div class="row2">
+          <label class="field"><span>人声相对伴奏（dB） <em>默认 -2；越接近 0 人声越大（-12~0）</em></span><input id="cv-vocal-offset" type="number" min="-12" max="0" step="0.5"></label>
+          <label class="field"><span>成品响度归一（LUFS） <em>0 = 不归一；常用 -14</em></span><input id="cv-normalize" type="number" min="-30" max="0" step="0.5"></label>
+        </div>
+        <div class="row2">
+          <label class="field"><span>换声前去混响 <em>0 = 关（0~1）；人声发糊、尾巴长时试 0.3~0.5</em></span><input id="cv-dereverb" type="number" min="0" max="1" step="0.05"></label>
+          <div class="field"><span>换声开关 <em>f0：跟随原唱音高；自动调音：音高中位数对齐原唱；自动对齐：换声后对照原唱修正时间偏移</em></span>
+            <label class="check"><input type="checkbox" id="cv-f0"><span>跟随原唱音高（f0）</span></label>
+            <label class="check"><input type="checkbox" id="cv-autof0"><span>自动微调音高</span></label>
+            <label class="check"><input type="checkbox" id="cv-autoalign"><span>自动对齐时间偏移</span></label>
+          </div>
+        </div>
+        <div class="row">
+          <button class="btn" id="btn-cv-savecfg" type="button">保存翻唱参数</button>
+          <span class="hint" id="cv-cfg-info"></span>
+        </div>
         <div class="row">
           <button class="btn primary" id="btn-cv-sing" type="button">开始翻唱</button>
           <button class="btn" id="btn-cv-download" type="button">只下载歌曲</button>
@@ -317,6 +337,8 @@ audio{width:100%;margin-top:8px}
     });
   }
 
+  var coverCfgDirty = false;
+
   function fillCover() {
     var c = S.cover || {};
     if (c.error) {
@@ -350,6 +372,17 @@ audio{width:100%;margin-top:8px}
         return '<option value="' + esc(n) + '">' + esc(n) + '</option>';
       }).join("") + '</optgroup>' : '');
     if (cur && (names.indexOf(cur) >= 0 || souls.indexOf(cur) >= 0)) sel.value = cur;
+    if (!coverCfgDirty) {
+      var cp = c.coverParams || {};
+      var setv = function (id, v) { var el = $(id); if (el && v != null) el.value = v; };
+      setv("cv-vocal-offset", cp.vocalOffsetDb);
+      setv("cv-normalize", cp.normalizeLufs);
+      setv("cv-dereverb", cp.dereverb);
+      var setc = function (id, v) { var el = $(id); if (el) el.checked = !!v; };
+      setc("cv-f0", cp.f0Condition);
+      setc("cv-autof0", cp.autoF0Adjust);
+      setc("cv-autoalign", cp.autoAlign);
+    }
     renderJob();
   }
 
@@ -372,6 +405,7 @@ audio{width:100%;margin-top:8px}
       if (j.stageText) tail += " · " + j.stageText + (j.percent ? " " + j.percent + "%" : "");
       if (j.log && j.log.length) tail += " · " + j.log[j.log.length - 1];
     }
+    if (S.queue && S.queue.length) tail += " · 排队 " + S.queue.length + " 首：" + S.queue.slice(0, 5).join("、") + (S.queue.length > 5 ? "…" : "");
     setText("cv-status", stateText + " · 翻唱《" + j.song + "》· 已用 " + secs + " 秒" + tail);
     if (j.status === "running") startPoll();
     if (j.status !== "running") {
@@ -518,18 +552,21 @@ audio{width:100%;margin-top:8px}
         var j = await post("/api/cover/job");
         if (S) {
           S.job = j.data.job || null;
+          S.queue = j.data.queue || [];
           if (j.data.cover) S.cover = j.data.cover;
           fillCover();
         }
-        if (!S || !S.job || S.job.status !== "running") stopPoll();
+        if ((!S || !S.job || S.job.status !== "running") && !(S && S.queue && S.queue.length)) stopPoll();
       } catch (e) { /* 下一轮再试 */ }
     }, 3000);
   }
 
   async function startSing() {
     var song = $("cv-song").value.trim();
-    if (!song) { notice("先填歌名。", "warn"); return; }
-    var body = { song: song, voice: $("cv-voice").value, pitch: Number($("cv-pitch").value) || 0, steps: Number($("cv-steps").value) || 30 };
+    var batch = ($("cv-batch").value || "").split(/\r?\n/).map(function (x) { return x.trim(); }).filter(Boolean);
+    if (!song && !batch.length) { notice("先填歌名。", "warn"); return; }
+    var body = { voice: $("cv-voice").value, pitch: Number($("cv-pitch").value) || 0, steps: Number($("cv-steps").value) || 30 };
+    if (batch.length) body.songs = batch; else body.song = song;
     if ($("cv-remix").checked) body.remix_only = true;
     var _pv = Number($("cv-preview").value) || 0;
     if (_pv > 0) { body.preview_seconds = _pv; body.start_seconds = Number($("cv-start").value) || 0; }
@@ -539,6 +576,7 @@ audio{width:100%;margin-top:8px}
       var j = await post("/api/cover/sing", body);
       if (S) {
         S.job = j.data.job;
+        S.queue = j.data.queue || [];
         var pl = $("cv-player");
         pl.hidden = true;
         pl.removeAttribute("src");
@@ -554,10 +592,35 @@ audio{width:100%;margin-top:8px}
     }
   }
 
+  async function saveCoverCfg() {
+    var btn = $("btn-cv-savecfg");
+    btn.disabled = true;
+    try {
+      var body = { cover: {
+        vocal_offset_db: Number($("cv-vocal-offset").value),
+        normalize_lufs: Number($("cv-normalize").value) || 0,
+        dereverb: Number($("cv-dereverb").value) || 0,
+        f0_condition: $("cv-f0").checked,
+        auto_f0_adjust: $("cv-autof0").checked,
+        auto_align: $("cv-autoalign").checked
+      } };
+      var j = await post("/api/cover/config", body);
+      coverCfgDirty = false;
+      setText("cv-cfg-info", "已保存");
+      notice("翻唱参数已保存。", "ok");
+      if (j.data && j.data.state) { S = j.data.state; render(); }
+    } catch (e) {
+      notice("保存翻唱参数失败：" + e.message, "err");
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
   async function cancelCover() {
     try {
       var j = await post("/api/cover/cancel", {});
       if (S && j.data.job) S.job = j.data.job;
+      if (S && j.data.queue) S.queue = j.data.queue;
       notice(j.data.note || "已请求中止当前任务。", "info");
       renderJob();
     } catch (e) {
@@ -598,6 +661,14 @@ audio{width:100%;margin-top:8px}
   $("btn-ref-play").addEventListener("click", playRef);
   $("ref-player").addEventListener("error", function () { notice("这个参考音放不了：可能不在嗓子允许的 refs 目录里，或不是有效的 wav。", "warn"); });
   $("btn-cv-sing").addEventListener("click", startSing);
+  if ($("btn-cv-savecfg")) $("btn-cv-savecfg").addEventListener("click", saveCoverCfg);
+  ["cv-vocal-offset", "cv-normalize", "cv-dereverb", "cv-f0", "cv-autof0", "cv-autoalign"].forEach(function (id) {
+    var el = $(id);
+    if (!el) return;
+    var onEdit = function () { coverCfgDirty = true; };
+    el.addEventListener("input", onEdit);
+    el.addEventListener("change", onEdit);
+  });
   $("btn-cv-cancel").addEventListener("click", cancelCover);
   $("btn-cv-download").addEventListener("click", function () {
     var song = $("cv-song").value.trim();

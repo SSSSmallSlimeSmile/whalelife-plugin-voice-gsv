@@ -1,5 +1,17 @@
 # 变更日志
 
+## 0.8.2
+
+- 翻唱参数露出（翻唱页「翻唱参数」那一排，配「保存翻唱参数」按钮，存进子插件 `cover` 配置）：
+  - 人声相对伴奏 dB（`vocal_offset_db`，原先只能在配置文件里改）
+  - 成品响度归一 LUFS（`normalize_lufs`，0 = 关，常用 -14；ffmpeg loudnorm 单遍）
+  - 换声前去混响（`dereverb` 0~1，人声 STFT 上做迟滞混响谱减；0 = 关）
+  - 换声开关：`f0_condition`（跟随原唱音高，默认开）、`auto_f0_adjust`（自动微调音高，默认关）
+- 换声后自动对齐时间偏移（`auto_align`）：幅度包络互相关估换声人声相对原唱的偏移（±400ms 内），混音时 adelay / atrim 修正；日志打「对齐：… 偏移 %+d ms」。干声缓存加存原唱人声 `voc.wav`，重混也能对齐
+- 批量队列：翻唱页加「批量歌名」（每行一首），一次提交按顺序一首一首唱；`/api/cover/sing` 认 `songs` 数组；`/api/cover/job` 带 `queue`；「中止当前任务」会清空排队
+- 新接口 `POST /api/cover/config` 保存上面这些翻唱参数
+- 翻唱子插件 0.3.1 → 0.3.2
+
 ## 0.8.1
 
 - 删掉中文翻唱整套（GSV 按词唱中文、对齐旋律那一路听感像念白，做不好；以后另开「虚拟歌姬」插件）：脚本 `cover_zh.py` / `zh_align.py` / `zh_asr.py`、`llm-bridge.ts`、`assets/pinyin_map.json`，工具 `cover_song_chinese`，设置页的模式 / 歌词 / 改词模型那几块，配置里的 `zh_*` / `llm_*` / `ollama` 字段，`data/zh_cache`

@@ -37,6 +37,11 @@ export type CoverConfig = {
   download_dir: string;
   out_dir: string;
   vocal_offset_db: number;
+  normalize_lufs: number;      // 成品响度归一到多少 LUFS（0 = 不归一，常用 -14）
+  auto_align: boolean;         // 换声后对照原唱自动做时间偏移微调
+  f0_condition: boolean;       // 跟随原唱音高（默认开）
+  auto_f0_adjust: boolean;     // 自动微调音高（默认关）
+  dereverb: number;            // 换声前去混响强度 0~1（0 = 关）
   wait_ms: number;
   auto_download: boolean;
   cover_script: string;
@@ -74,6 +79,11 @@ export const COVER_DEFAULTS: CoverConfig = {
   download_dir: "",
   out_dir: "",
   vocal_offset_db: -2.0,
+  normalize_lufs: 0,
+  auto_align: false,
+  f0_condition: true,
+  auto_f0_adjust: false,
+  dereverb: 0,
   wait_ms: 900000,
   auto_download: true,
   cover_script: "",
@@ -136,6 +146,11 @@ export function normalizeCover(raw: any, base: CoverConfig = COVER_DEFAULTS): Co
     download_dir: str(r.download_dir, base.download_dir),
     out_dir: str(r.out_dir, base.out_dir),
     vocal_offset_db: num(r.vocal_offset_db, -12, 0, base.vocal_offset_db),
+    normalize_lufs: num(r.normalize_lufs, -30, 0, base.normalize_lufs),
+    auto_align: normBool(r.auto_align, base.auto_align),
+    f0_condition: normBool(r.f0_condition, base.f0_condition),
+    auto_f0_adjust: normBool(r.auto_f0_adjust, base.auto_f0_adjust),
+    dereverb: num(r.dereverb, 0, 1, base.dereverb),
     wait_ms: num(r.wait_ms, 60000, 3600000, base.wait_ms, true),
     auto_download: normBool(r.auto_download, base.auto_download),
     cover_script: str(r.cover_script, base.cover_script),

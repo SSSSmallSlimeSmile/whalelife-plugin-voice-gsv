@@ -183,6 +183,76 @@ def find_accompaniment(src_path):
     return None
 
 
+def str2bool(v):
+    if isinstance(v, bool):
+        return v
+    return str(v).strip().lower() in ('1', 'true', 'yes', 'y', 'on')
+
+
+def dereverb(src, dst, strength=0.5):
+    """轻量去混响：STFT 幅度谱上做迟滞混响谱减（Lebart 法），strength 0~1。失败就原样返回 src。"""
+    try:
+        import numpy as np
+        import librosa
+        import soundfile as sf
+        x, sr = sf.read(src, always_2d=True)
+        outs = []
+        a = float(np.exp(-512.0 / (0.35 * sr)))  # 约 0.35 秒的迟滞混响衰减
+        for c in range(x.shape[1]):
+            S = librosa.stft(x[:, c].astype('float32'), n_fft=2048, hop_length=512)
+            mag = np.abs(S)
+            rev = np.zeros_like(mag)
+            for t in range(1, mag.shape[1]):
+                rev[:, t] = np.maximum(a * rev[:, t - 1], (1.0 - a) * mag[:, t - 1])
+            gain = np.maximum(1.0 - float(strength) * rev / (mag + 1e-8), 0.15)
+            outs.append(librosa.istft(S * gain, hop_length=512, length=len(x[:, c])))
+        sf.write(dst, np.stack(outs, axis=1).astype('float32'), sr, subtype='PCM_16')
+        return dst
+    except Exception as e:
+        log('prep', '去混响失败，跳过：%s' % e)
+        return src
+
+
+def estimate_lag_ms(orig_path, conv_path, max_ms=400):
+    """换声后的人声相对原唱人声有没有时间偏移（毫秒，正 = 换声的比原唱晚）。幅度包络互相关，10ms 一帧。"""
+    try:
+        import numpy as np
+        import soundfile as sf
+        a, sr = sf.read(orig_path, always_2d=True)
+        b, sr2 = sf.read(conv_path, always_2d=True)
+        if sr != sr2:
+            return 0
+        a = a.mean(axis=1)
+        b = b.mean(axis=1)
+        hop = max(1, int(sr * 0.01))
+
+        def env(x):
+            n = len(x) // hop
+            if n < 10:
+                return np.zeros(0)
+            return np.sqrt(np.mean(x[:n * hop].reshape(n, hop) ** 2, axis=1))
+        ea = env(a)
+        eb = env(b)
+        n = min(len(ea), len(eb))
+        if n < 20:
+            return 0
+        ea = ea[:n] - ea[:n].mean()
+        eb = eb[:n] - eb[:n].mean()
+        maxlag = min(int(max_ms / 10), n // 4)
+        best_lag, best = 0, -1e30
+        for lag in range(-maxlag, maxlag + 1):
+            if lag >= 0:
+                x, y = ea[:n - lag], eb[lag:]
+            else:
+                x, y = ea[-lag:], eb[:n + lag]
+            c = float(np.dot(x, y))
+            if c > best:
+                best, best_lag = c, lag
+        return int(best_lag * 10)
+    except Exception:
+        return 0
+
+
 def main():
     if not SEEDVC_ROOT or not os.path.isdir(SEEDVC_ROOT):
         raise SystemExit('没找到 Seed-VC 目录：在「翻唱」的设置里填 seed_vc_root，或设环境变量 WHALELIFE_SING_ROOT')
@@ -202,6 +272,11 @@ def main():
     ap.add_argument('--sep-model', default='htdemucs')
     ap.add_argument('--no-free', action='store_true')
     ap.add_argument('--remix-only', action='store_true', help='只重混音：不分离、不换声，用上次缓存的干声和伴奏重新混（只改混音参数时用）')
+    ap.add_argument('--f0-condition', type=str2bool, default=True, help='跟随原唱音高（默认开；关掉 = 不按原曲音高走）')
+    ap.add_argument('--auto-f0-adjust', type=str2bool, default=False, help='自动微调音高：把换声后的音高中位数对齐到原唱（默认关）')
+    ap.add_argument('--dereverb', type=float, default=0.0, help='换声前去混响强度 0~1（默认 0 = 不去）')
+    ap.add_argument('--normalize-lufs', type=float, default=0.0, help='成品响度归一到这么多 LUFS（如 -14；0 = 不归一）')
+    ap.add_argument('--auto-align', action='store_true', help='换声后对照原唱人声自动做时间偏移微调')
     args = ap.parse_args()
 
     t0 = time.time()
@@ -219,10 +294,13 @@ def main():
     # 干声缓存：同一首歌 + 同一参考音 + 同样的换声参数 → 复用上次换好的干声和伴奏，跳过分离与换声（改混音参数直接重混）
     ckey = reuse_key(kind='cover', inp=file_sig(inp), ref=file_sig(ref),
                      start=round(args.start, 3), dur=round(args.duration, 3),
-                     steps=args.steps, cfg=args.cfg_rate, pitch=args.pitch, sep=args.sep_model)
+                     steps=args.steps, cfg=args.cfg_rate, pitch=args.pitch, sep=args.sep_model,
+                     f0=bool(args.f0_condition), af0=bool(args.auto_f0_adjust),
+                     dr=round(float(args.dereverb), 3))
     cdir = os.path.join(COVER_CACHE, 'dub', ckey)
     c_vc = os.path.join(cdir, 'vc.wav')
     c_acc = os.path.join(cdir, 'acc.wav')
+    c_voc = os.path.join(cdir, 'voc.wav')
     cached = os.path.isfile(c_vc) and os.path.isfile(c_acc)
     if args.remix_only and not cached:
         raise SystemExit('没有可复用的干声缓存（同一首歌、音色、移调、步数、片段要先完整唱过一次）；先去掉 remix_only 跑一次')
@@ -235,6 +313,7 @@ def main():
         log('cache', '命中干声缓存：复用上次换好的干声和伴奏（跳过转码、分离、换声）')
         vc_wav = c_vc
         acc = c_acc
+        voc = c_voc if os.path.isfile(c_voc) else None
         dur = duration_of(c_acc)
         try:
             no_acc = bool(json.load(open(os.path.join(cdir, 'meta.json'), encoding='utf-8')).get('no_acc'))
@@ -275,6 +354,10 @@ def main():
             raise RuntimeError('demucs 没有产出 vocals.wav / no_vocals.wav')
         log('separate', '分离完成，用时 %.1f 秒' % (time.time() - t1))
 
+        if args.dereverb and float(args.dereverb) > 0:
+            log('convert', '换声前去混响（强度 %.2f）…' % float(args.dereverb))
+            voc = dereverb(voc, os.path.join(work, 'voc_dereverb.wav'), float(args.dereverb))
+
         acc_db = mean_volume_db(acc)
         if acc_db is not None and acc_db < -50.0:
             alt = find_accompaniment(inp)
@@ -299,7 +382,8 @@ def main():
                             '--diffusion-steps', str(args.steps),
                             '--length-adjust', '1.0',
                             '--inference-cfg-rate', str(args.cfg_rate),
-                            '--f0-condition', 'True', '--auto-f0-adjust', 'False',
+                            '--f0-condition', 'True' if args.f0_condition else 'False',
+                            '--auto-f0-adjust', 'True' if args.auto_f0_adjust else 'False',
                             '--semi-tone-shift', str(args.pitch), '--fp16', 'True'],
                            cwd=SEEDVC_ROOT, timeout=3600, env=env)
         if code != 0:
@@ -319,6 +403,9 @@ def main():
             os.replace(c_vc + '.tmp', c_vc)
             shutil.copyfile(acc, c_acc + '.tmp')
             os.replace(c_acc + '.tmp', c_acc)
+            if voc and os.path.isfile(voc):
+                shutil.copyfile(voc, c_voc + '.tmp')
+                os.replace(c_voc + '.tmp', c_voc)
             json.dump({'no_acc': bool(no_acc), 'dur': dur, 'steps': args.steps, 'cfg': args.cfg_rate,
                        'pitch': args.pitch, 'start': args.start, 'duration': args.duration},
                       open(os.path.join(cdir, 'meta.json'), 'w', encoding='utf-8'), ensure_ascii=False)
@@ -329,6 +416,17 @@ def main():
     # 4. 混回伴奏（以伴奏响度为准，人声落在 acc + vocal_offset_db：默认 -2 LU，人声靠前不被伴奏埋）
     log('mix', '把新的人声混回伴奏…')
     t3 = time.time()
+    # 时间对齐：换声后的人声相对原唱有没有偏移（正数 = 换声的晚了，要往前裁）
+    align_ms = 0
+    if args.auto_align and voc and os.path.isfile(voc):
+        lag = estimate_lag_ms(voc, vc_wav)
+        align_ms = -lag if abs(lag) <= 400 else 0
+        log('mix', '对齐：换声后相对原唱偏移 %+d ms → 偏移量 %+d ms' % (lag, align_ms))
+    shift = ''
+    if align_ms > 0:
+        shift = 'adelay=%d:all=1,' % align_ms
+    elif align_ms < 0:
+        shift = 'atrim=start=%.3f,asetpts=PTS-STARTPTS,' % (-align_ms / 1000.0)
     # 用带门限的积分响度（LUFS）对齐：人声落在 acc + offset_db
     voc_db = loudness_lufs(voc) if voc else None
     vc_db = loudness_lufs(vc_wav)
@@ -352,7 +450,7 @@ def main():
     code, mo, me = run([FFMPEG, '-y', '-hide_banner', '-loglevel', 'error',
                         '-i', vc_wav, '-i', acc,
                         '-filter_complex',
-                        '[0:a]aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo,'
+                        '[0:a]' + shift + 'aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo,'
                         'volume=%.2fdB[v];' % gain_db +
                         '[1:a]aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo[a];'
                         '[v][a]amix=inputs=2:duration=longest:normalize=0[mix];'
@@ -360,6 +458,21 @@ def main():
                         '-map', '[out]', '-ar', '44100', '-ac', '2', '-c:a', 'pcm_s16le', out], timeout=1800)
     if code != 0:
         raise RuntimeError('ffmpeg 混音失败：' + (me or mo)[-400:])
+    if args.normalize_lufs and float(args.normalize_lufs) < 0:
+        tgt = float(args.normalize_lufs)
+        norm_tmp = out + '.norm.wav'
+        code, no, ne = run([FFMPEG, '-y', '-hide_banner', '-loglevel', 'error', '-i', out,
+                            '-af', 'loudnorm=I=%.1f:TP=-1.5:LRA=11' % tgt,
+                            '-ar', '44100', '-ac', '2', '-c:a', 'pcm_s16le', norm_tmp], timeout=600)
+        if code == 0 and os.path.isfile(norm_tmp) and os.path.getsize(norm_tmp) > 1024:
+            os.replace(norm_tmp, out)
+            log('mix', '响度归一：目标 %.1f LUFS，归一后 %.1f LUFS' % (tgt, loudness_lufs(out) or 0.0))
+        else:
+            log('mix', '响度归一失败（不影响成品）：' + (ne or no)[-200:])
+            try:
+                os.remove(norm_tmp)
+            except OSError:
+                pass
     log('mix', '混音完成，用时 %.1f 秒' % (time.time() - t3))
 
     if not args.keep_work:

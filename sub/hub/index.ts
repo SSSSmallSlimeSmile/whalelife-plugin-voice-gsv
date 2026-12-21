@@ -19,7 +19,7 @@ import { readFile } from "node:fs/promises";
 import { join, resolve, sep } from "node:path";
 import {
   COVER_DEFAULTS, HERE, OWN_DATA, PANEL_DEFAULTS, PARENT_CONFIG_FILE,
-  allowDirs, ensureOwnData, gsvEndpoint, normalizeDeviceValue, normalizePanelParams,
+  allowDirs, ensureOwnData, gsvEndpoint, normalizeCover, normalizeDeviceValue, normalizePanelParams,
   readOwn, readParentConfig, saveParentConfig, writeJsonAtomic, writeOwn,
 } from "./config.ts";
 import type { OwnConfig } from "./config.ts";
@@ -28,7 +28,7 @@ import { deviceInfo, engineSnapshot, getLastSwitch, isReady, spawnEngineDirect, 
 import { renderSettingsHtml } from "./ui.ts";
 
 const BASE = "/plugins/voice-gsv/hub";
-const VERSION = "0.3.1";
+const VERSION = "0.3.2";
 const LANGS = new Set(["auto", "zh", "en", "ja", "ko", "yue"]);
 
 type Job = {
@@ -170,6 +170,9 @@ export function apply(ctx: Context): void {
 
   let job: Job | null = null;
   let switching = false;
+  // 批量队列：页面可以一次填多首歌，按顺序一首一首唱（一次只能跑一首）。
+  const coverQueue: { song: string; args: any }[] = [];
+  const publicQueue = () => coverQueue.map((x) => x.song);
 
   // 任务进度 / 取消 / 中断恢复：翻唱任务（页面和工具两条路）都记在 job 里，并落盘到 cover/job.json，
   // 脚本 stdout 的「[阶段] 消息」用来更新当前阶段和百分比；插件重载后捡回来的 running 任务标成 interrupted。
@@ -275,6 +278,27 @@ export function apply(ctx: Context): void {
     saveJobNow();
   };
 
+  let pumping = false;
+  const pumpQueue = () => {
+    if (pumping || !coverQueue.length) return;
+    if (job && job.status === "running") return;
+    if (cover.busy) return;
+    const next = coverQueue.shift()!;
+    pumping = true;
+    const current = makeJob(next.song);
+    void (async () => {
+      try {
+        const out = await cover.coverSong(next.args);
+        finishJob(current, out);
+      } catch (error: any) {
+        finishJob(current, `错误：${msgOf(error)}`);
+      } finally {
+        pumping = false;
+        pumpQueue();
+      }
+    })();
+  };
+
   /** 工具路径（cover_song）也记一条任务，这样页面能看进度、能点中止。 */
   const runToolJob = async (args: any, signal?: AbortSignal): Promise<string> => {
     if (cover.busy || (job && job.status === "running")) return "正在唱上一首，等它唱完再来（一次只能翻唱一首）。";
@@ -284,6 +308,7 @@ export function apply(ctx: Context): void {
     try {
       const out = await cover.coverSong(args, signal);
       finishJob(current, out);
+      pumpQueue();
       return out;
     } catch (error: any) {
       finishJob(current, `错误：${msgOf(error)}`);
@@ -656,23 +681,37 @@ export function apply(ctx: Context): void {
   ctx.web.api(`${BASE}/api/cover/sing`, async (req: any, res: any) => {
     try {
       const body = await readJsonBody(req);
-      const song = String(body?.song ?? "").trim();
-      if (!song) throw bad("要唱哪首歌？请填歌名");
-      if (job && job.status === "running") throw bad("上一首还在翻唱，等它结束再来", 409);
+      const single = String(body?.song ?? "").trim();
+      const rawList: string[] = Array.isArray(body?.songs)
+        ? body.songs.map((x: any) => String(x ?? "").trim()).filter(Boolean)
+        : [];
+      const songs = rawList.length ? rawList : (single ? [single] : []);
+      if (!songs.length) throw bad("要唱哪首歌？请填歌名");
       if (switching) throw bad("正在切换设备，稍后再翻唱", 409);
-      const args: any = { song, voice: body?.voice, pitch: body?.pitch, steps: body?.steps, start_seconds: body?.start_seconds, preview_seconds: body?.preview_seconds, remix_only: body?.remix_only };
-      const current = makeJob(song);
-      void (async () => {
-        try {
-          const out = await cover.coverSong(args);
-          finishJob(current, out);
-        } catch (error: any) {
-          finishJob(current, `错误：${msgOf(error)}`);
-        }
-      })();
-      return replyJson(res, 200, { ok: true, data: { job: publicJob() } });
+      if (songs.length === 1 && job && job.status === "running") throw bad("上一首还在翻唱，等它结束再来", 409);
+      const base: any = { voice: body?.voice, pitch: body?.pitch, steps: body?.steps, start_seconds: body?.start_seconds, preview_seconds: body?.preview_seconds, remix_only: body?.remix_only };
+      for (const song of songs) coverQueue.push({ song, args: { ...base, song } });
+      if (coverQueue.length > 30) coverQueue.length = 30;
+      pumpQueue();
+      return replyJson(res, 200, { ok: true, data: { job: publicJob(), queue: publicQueue() } });
     } catch (error: any) {
       return replyJson(res, Number(error?.status) || 500, { ok: false, error: msgOf(error) });
+    }
+  });
+
+  // 保存翻唱参数（响度、对齐、f0、去混响、人声相对伴奏响度）——只写本子插件的 cover 段。
+  ctx.web.api(`${BASE}/api/cover/config`, async (req: any, res: any) => {
+    try {
+      const body = await readJsonBody(req);
+      const own: OwnConfig = await readOwn(ctx);
+      const patch = body?.cover && typeof body.cover === "object" ? body.cover : body;
+      if (!patch || typeof patch !== "object") throw bad("cover 参数格式不对");
+      own.cover = normalizeCover({ ...own.cover, ...patch }, own.cover);
+      await writeOwn(ctx, own);
+      ctx.logger?.info?.(`[voice-hub] 翻唱参数保存：${Object.keys(patch).join(",")}`);
+      return replyJson(res, 200, { ok: true, data: { state: await buildState() } });
+    } catch (error: any) {
+      return replyJson(res, Number(error?.status) || 400, { ok: false, error: msgOf(error) });
     }
   });
 
@@ -684,7 +723,7 @@ export function apply(ctx: Context): void {
       } catch {
         info = null;
       }
-      return replyJson(res, 200, { ok: true, data: { job: publicJob(), cover: info } });
+      return replyJson(res, 200, { ok: true, data: { job: publicJob(), cover: info, queue: publicQueue() } });
     } catch (error: any) {
       return replyJson(res, 500, { ok: false, error: msgOf(error) });
     }
@@ -693,15 +732,19 @@ export function apply(ctx: Context): void {
   ctx.web.api(`${BASE}/api/cover/cancel`, async (_req: any, res: any) => {
     try {
       let note = "当前没有在跑的翻唱任务";
+      if (coverQueue.length) {
+        coverQueue.length = 0;
+        note = "已清空排队里的歌；当前正在唱的也一并中止";
+      }
       if (cover.busy) {
         if (job && job.status === "running") {
           job.log.push("收到取消请求，正在中止子进程…");
           saveJobSoon();
         }
         cover.killCurrent();
-        note = "已请求中止当前翻唱/下载的子进程，稍等状态更新";
+        if (!/清空/.test(note)) note = "已请求中止当前翻唱/下载的子进程，稍等状态更新";
       }
-      return replyJson(res, 200, { ok: true, data: { job: publicJob(), note } });
+      return replyJson(res, 200, { ok: true, data: { job: publicJob(), note, queue: publicQueue() } });
     } catch (error: any) {
       return replyJson(res, 500, { ok: false, error: msgOf(error) });
     }

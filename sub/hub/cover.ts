@@ -154,6 +154,11 @@ export type ResolvedCover = {
   lyricScript: string;
   waitMs: number;
   vocalOffsetDb: number;
+  normalizeLufs: number;
+  autoAlign: boolean;
+  f0Condition: boolean;
+  autoF0Adjust: boolean;
+  dereverb: number;
   autoDownload: boolean;
   ffmpeg: string;
   tmpDir: string;
@@ -232,6 +237,11 @@ export function resolveCover(own: OwnConfig, parentCfg: any): ResolvedCover {
     lyricScript: c.lyric_check_script || join(HERE, "scripts", "lyric_check.py"),
     waitMs: c.wait_ms,
     vocalOffsetDb: c.vocal_offset_db,
+    normalizeLufs: c.normalize_lufs,
+    autoAlign: c.auto_align,
+    f0Condition: c.f0_condition,
+    autoF0Adjust: c.auto_f0_adjust,
+    dereverb: c.dereverb,
     autoDownload: c.auto_download !== false,
     ffmpeg: c.ffmpeg || process.env.WHALELIFE_FFMPEG || "ffmpeg",
     tmpDir: c.tmp_dir || join(OWN_DATA, "tmp"),
@@ -909,6 +919,14 @@ export class CoverService {
       coverScriptOk: existsSync(s.coverScript),
       lyricScriptOk: existsSync(s.lyricScript),
       autoDownload: s.autoDownload,
+      coverParams: {
+        vocalOffsetDb: s.vocalOffsetDb,
+        normalizeLufs: s.normalizeLufs,
+        autoAlign: s.autoAlign,
+        f0Condition: s.f0Condition,
+        autoF0Adjust: s.autoF0Adjust,
+        dereverb: s.dereverb,
+      },
       gsvUrl: s.gsvUrl,
       device: normalizeDeviceValue(own.gsv_device) || "cpu",
     };
@@ -1073,6 +1091,11 @@ export class CoverService {
         "--steps", String(steps),
         "--pitch", String(pitch),
         "--vocal-offset-db", String(s.vocalOffsetDb),
+        "--f0-condition", s.f0Condition ? "True" : "False",
+        "--auto-f0-adjust", s.autoF0Adjust ? "True" : "False",
+        "--dereverb", String(s.dereverb),
+        "--normalize-lufs", String(s.normalizeLufs),
+        ...(s.autoAlign ? ["--auto-align"] : []),
         ...(clipSec || clipStart ? ["--start", String(clipStart), "--duration", String(clipSec)] : []),
         ...(remixOnly ? ["--remix-only"] : []),
       ], {
