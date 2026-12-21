@@ -502,7 +502,7 @@ export function apply(ctx: Context): void {
     }
   });
 
-  // 合成试听：直接打本地引擎 /tts（参考音/语种/语速/步数取嗓子配置，其余合成参数取本子插件）。
+  // 合成试听：直接打本地引擎 /tts。传 voice 就用那条音色（名或 名@情绪）的参考音/文本/语速/步数；不传就跟随嗓子的当前音色。其余合成参数取本子插件。
   ctx.web.api(`${BASE}/api/test`, async (req: any, res: any) => {
     try {
       const body = await readJsonBody(req);
@@ -511,9 +511,29 @@ export function apply(ctx: Context): void {
       if (cover.busy) throw bad("翻唱正在占用嗓子，等它结束再试听", 409);
       const own = await readOwn(ctx);
       const parent = readParentConfig();
-      const refAudio = String(parent.ref_audio || "").trim();
+      const voiceParam = String(body?.voice ?? "").trim();
+      let refAudio = String(parent.ref_audio || "").trim();
+      let promptText = String(parent.prompt_text || "").trim();
+      let promptLang = pickLang(parent.prompt_lang, "zh");
+      let speed = Number(parent.speed) || 1.1;
+      let steps = Math.round(Number(parent.sample_steps)) || 16;
+      let usedVoice = String(parent.voice_name || "当前音色");
+      if (voiceParam) {
+        const vs = Array.isArray(parent.voices) ? parent.voices : [];
+        const label = (v: any) => `${String(v?.name || "")}${v?.tone ? "@" + String(v.tone) : ""}`;
+        let pick = vs.find((v: any) => v && label(v) === voiceParam);
+        if (!pick) pick = vs.find((v: any) => v && !v.tone && String(v.name || "") === voiceParam);
+        if (!pick) throw bad(`嗓子里没有这个音色：${voiceParam}`);
+        usedVoice = label(pick);
+        refAudio = String(pick.ref_audio || "").trim();
+        promptText = String(pick.prompt_text || "").trim();
+        promptLang = pickLang(pick.prompt_lang, "zh");
+        const vp = pick.params && typeof pick.params === "object" ? pick.params : {};
+        if (Number.isFinite(Number(vp.speed)) && Number(vp.speed) > 0) speed = Number(vp.speed);
+        if (Number.isFinite(Number(vp.sample_steps)) && Number(vp.sample_steps) > 0) steps = Math.round(Number(vp.sample_steps));
+      }
       if (!refAudio) throw bad("嗓子配置里没填参考音频");
-      if (!String(parent.prompt_text || "").trim()) throw bad("嗓子配置里没填参考文本");
+      if (!promptText) throw bad("嗓子配置里没填参考文本");
       const ep = gsvEndpoint(parent);
       const ensured = await ensureEngine();
       if (!ensured.ok) throw bad(`嗓子引擎起不来：${ensured.reason || "未知原因"}`, 503);
@@ -524,12 +544,12 @@ export function apply(ctx: Context): void {
         text_split_method: p.text_split_method,
         media_type: "wav",
         stream: false,
-        speed_factor: Number(parent.speed) || 1.1,
-        sample_steps: Math.round(Number(parent.sample_steps)) || 16,
+        speed_factor: speed,
+        sample_steps: steps,
         seed: p.seed,
         ref_audio_path: refAudio,
-        prompt_text: String(parent.prompt_text || ""),
-        prompt_lang: pickLang(parent.prompt_lang, "zh"),
+        prompt_text: promptText,
+        prompt_lang: promptLang,
         temperature: p.temperature,
         top_k: p.top_k,
         top_p: p.top_p,
@@ -560,7 +580,7 @@ export function apply(ctx: Context): void {
       }
       return replyJson(res, 200, {
         ok: true,
-        data: { audio: "data:audio/wav;base64," + buf.toString("base64"), bytes: buf.length, ms: Date.now() - started },
+        data: { audio: "data:audio/wav;base64," + buf.toString("base64"), bytes: buf.length, ms: Date.now() - started, voice: usedVoice, ref_audio: refAudio },
       });
     } catch (error: any) {
       return replyJson(res, Number(error?.status) || 500, { ok: false, error: `试听失败：${msgOf(error)}` });

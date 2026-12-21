@@ -62,6 +62,8 @@ input:focus,textarea:focus,select:focus{outline:none;border-color:var(--accent);
 .chip{appearance:none;border:1px solid var(--line);background:var(--chip);color:var(--ink);border-radius:999px;padding:4px 12px;font-size:12.5px;cursor:pointer;font-family:inherit}
 .chip:hover{border-color:var(--accent)}
 .chip.active{border-color:var(--accent);color:var(--accent);font-weight:600;background:var(--accent-soft)}
+.chip.picked{border-color:var(--accent);background:var(--accent-soft);box-shadow:0 0 0 2px var(--accent-soft)}
+.chip.picked::after{content:" ✓ 试听";font-size:11px}
 .slider{margin-bottom:12px}
 .slider-head{display:flex;justify-content:space-between;align-items:baseline;font-size:13px;color:var(--muted);margin-bottom:2px}
 .slider-head b{color:var(--ink);font-variant-numeric:tabular-nums}
@@ -111,7 +113,9 @@ audio{width:100%;margin-top:8px}
       <section class="card">
         <h2>当前嗓子设置 <small>只读 · 在嗓子插件里改</small></h2>
         <p class="hub-hint">参考音、参考文本、语种、语速、采样步数、句间停顿都归嗓子（voice-gsv），这里只读展示；要改请到 <a href="/plugins/voice-gsv/" target="_blank" rel="noopener">嗓子</a> 的「念出来」页。</p>
-        <div class="chips" id="voices"></div>
+        <div class="chips" id="voices" title="点一个音色/情绪来试听；再点一下取消"></div>
+        <p class="hub-hint">点上面的气泡选一个音色/情绪来试听（再点一下取消）；没选 = 跟随嗓子当前音色。</p>
+        <p class="hub-hint" id="test-voice-info"></p>
         <p class="hub-hint" id="panel-read"></p>
         <div class="row">
           <button class="btn" id="btn-ref-play" type="button">试听参考音</button>
@@ -161,8 +165,9 @@ audio{width:100%;margin-top:8px}
 
       <section class="card">
         <h2>试听</h2>
+        <p class="hub-hint" id="test-voice-line"></p>
         <label class="field">
-          <span>试听文本 <em>走引擎 /tts，用上面的参考音与合成参数</em></span>
+          <span>试听文本 <em>走引擎 /tts，用选中音色（或嗓子当前音色）的参考音与合成参数</em></span>
           <textarea id="test-text" rows="3" spellcheck="false">你好呀，小家伙。这是嗓子现在的样子，听听顺耳不顺耳？</textarea>
         </label>
         <div class="row">
@@ -307,6 +312,37 @@ audio{width:100%;margin-top:8px}
     fillCover();
   }
 
+  var testVoice = "";
+  try { testVoice = localStorage.getItem("voicehub.testVoice") || ""; } catch (e) { /* 隐私模式就算了 */ }
+  function saveTestVoice() { try { localStorage.setItem("voicehub.testVoice", testVoice || ""); } catch (e) { /* 算了 */ } }
+  function refreshVoicePick() {
+    Array.prototype.forEach.call(document.querySelectorAll("#voices .chip"), function (b) {
+      b.classList.toggle("picked", b.getAttribute("data-voice") === testVoice);
+    });
+    showTestVoiceInfo();
+  }
+  function pickTestVoice(label) {
+    testVoice = (testVoice === label) ? "" : label;
+    saveTestVoice();
+    refreshVoicePick();
+    notice(testVoice ? ("试听音色：" + testVoice + "（再点一下取消）") : "试听改回跟随嗓子当前音色。", "info");
+  }
+
+  function testVoiceLabel(v) { return v.name + (v.tone ? "@" + v.tone : ""); }
+
+  function showTestVoiceInfo() {
+    var box = $("test-voice-info");
+    var line = $("test-voice-line");
+    var cur = (S && S.panel && S.panel.voice_name) || "";
+    if (line) line.textContent = testVoice
+      ? ("试听用选中的音色：" + testVoice + "（在左侧「当前嗓子设置」换或取消）")
+      : ("试听跟随嗓子当前音色" + (cur ? "（" + cur + "）" : "") + "；要单独试某个音色/情绪，点左侧「当前嗓子设置」里的气泡。");
+    if (!box) return;
+    if (!testVoice) { box.textContent = ""; return; }
+    var v = (S.voices || []).filter(function (x) { return testVoiceLabel(x) === testVoice; })[0];
+    box.textContent = v ? ("选中试听：" + testVoice + " · 参考文本：" + (v.prompt_text || "-")) : "";
+  }
+
   function fillPanel() {
     if (panelDirty) return;
     var p = S.panel || {}, q = S.params || {};
@@ -331,13 +367,22 @@ audio{width:100%;margin-top:8px}
     box.innerHTML = "";
     var voices = S.voices || [];
     if (!voices.length) box.innerHTML = '<span class="hub-hint">嗓子配置里还没有音色（voices）</span>';
+    if (testVoice && !voices.some(function (v) { return testVoiceLabel(v) === testVoice; })) {
+      testVoice = "";
+      saveTestVoice();
+    }
     voices.forEach(function (v) {
-      var b = document.createElement("span");
-      b.className = "chip" + (v.active ? " active" : "");
+      var label = testVoiceLabel(v);
+      var b = document.createElement("button");
+      b.type = "button";
+      b.setAttribute("data-voice", label);
+      b.className = "chip" + (v.active ? " active" : "") + (testVoice === label ? " picked" : "");
       b.textContent = v.name + (v.tone ? "·" + v.tone : "") + (v.active ? "（当前）" : "");
-      b.title = v.ref_audio || "";
+      b.title = (v.ref_audio || "") + " · 点一下用它试听";
+      b.addEventListener("click", function () { pickTestVoice(label); });
       box.appendChild(b);
     });
+    showTestVoiceInfo();
   }
 
   var coverCfgDirty = false;
@@ -505,14 +550,14 @@ audio{width:100%;margin-top:8px}
     btn.disabled = true;
     setText("test-info", "合成中…");
     try {
-      var j = await post("/api/test", { text: text });
+      var j = await post("/api/test", { text: text, voice: testVoice });
       var d = j.data || {};
       var pl = $("player");
       pl.src = d.audio;
       pl.hidden = false;
       pl.load();
       try { await pl.play(); } catch (_) {}
-      setText("test-info", "已合成：" + fmtBytes(d.bytes) + "，用时 " + d.ms + " ms");
+      setText("test-info", "已合成（" + (d.voice || "当前音色") + "）：" + fmtBytes(d.bytes) + "，用时 " + d.ms + " ms");
     } catch (e) {
       notice("试听失败：" + e.message, "err");
       setText("test-info", "试听失败");
@@ -522,7 +567,12 @@ audio{width:100%;margin-top:8px}
   }
 
   async function playRef() {
-    var p = String((S && S.panel && S.panel.ref_audio) || "").trim();
+    var p = "";
+    if (testVoice) {
+      var v = (S.voices || []).filter(function (x) { return testVoiceLabel(x) === testVoice; })[0];
+      if (v && v.ref_audio) p = String(v.ref_audio).trim();
+    }
+    if (!p) p = String((S && S.panel && S.panel.ref_audio) || "").trim();
     if (!p) { notice("嗓子里还没配参考音频。", "warn"); return; }
     var pl = $("ref-player");
     pl.hidden = false;
