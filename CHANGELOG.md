@@ -1,5 +1,9 @@
 # 变更日志
 
+## 0.8.12
+
+- 恢复 `plugin.yaml` 的 `console.groupChildren: true`：翻唱子插件在控制台归到「嗓子」下（页面顶部出现「子插件 · 翻唱」切换条，插件管理里不再单独占一张卡，侧栏也不再单独成项）
+
 ## 0.8.11
 
 - 翻唱子插件拆出：嗓子不再内置翻唱（`sub/hub/` 移除，`plugin.yaml` 去掉 `sub: [hub]` 和 `console.groupChildren`）。安装顺序改为「先装嗓子，再装翻唱子插件（完整 ID `voice-gsv/hub`，0.3.10）」
