@@ -329,6 +329,7 @@ body,body *{transition:background-color .32s ease,color .32s ease,border-color .
 .vg-theme-btn{appearance:none;border:0;background:transparent;color:var(--muted);font:inherit;font-size:12.5px;line-height:1.4;padding:5px 11px;border-radius:7px;cursor:pointer;font-family:inherit}
 .vg-theme-btn:hover{color:var(--text)}
 .vg-theme-btn.on{background:var(--vg-accent);color:#fff;font-weight:600}
+main.page{max-width:none;margin:0;padding:0}
 .panel-body .pg-row{display:block;margin:0}
 .panel-body .pg-label{display:block!important;font-size:15px!important;font-weight:700!important;color:inherit;margin:0 0 10px;line-height:1.45}
 .panel-body .pg-row input[type=text],.panel-body .pg-row input[type=password],.panel-body .pg-row input[type=number],.panel-body .pg-row select,.panel-body .pg-row textarea{display:block;width:100%;box-sizing:border-box;padding:10px 13px;font-size:14px;line-height:1.4;border-radius:8px;border:1px solid rgba(127,127,127,.35);background:transparent;color:inherit;font-family:inherit}
