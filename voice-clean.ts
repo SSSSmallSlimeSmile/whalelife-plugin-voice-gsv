@@ -20,6 +20,7 @@ export type VoicePolicy = {
   every_n: number;
   prob_enabled: boolean;
   prob_percent: number;
+  no_english: boolean;          // 回复禁止掺英文（默认关）
 };
 
 /** 默认关：不拦，每条回复照常发语音。想用再在「语音规则」页勾上。 */
@@ -30,6 +31,7 @@ export const POLICY_DEFAULTS: VoicePolicy = {
   every_n: 1,
   prob_enabled: false,
   prob_percent: 50,
+  no_english: false,
 };
 
 function pnum(value: any, lo: number, hi: number, fallback: number, integer = false): number {
@@ -56,6 +58,7 @@ export function normalizeVoicePolicy(raw: any, base: VoicePolicy = POLICY_DEFAUL
     every_n: pnum(r.every_n, 1, 50, base.every_n, true),
     prob_enabled: pbool(r.prob_enabled, base.prob_enabled),
     prob_percent: pnum(r.prob_percent, 0, 100, base.prob_percent, true),
+    no_english: pbool(r.no_english, base.no_english),
   };
 }
 
@@ -242,9 +245,150 @@ export function evaluatePolicy(
 
 /** 面板与工具共用的一句话说明。 */
 export function describePolicy(policy: VoicePolicy): string {
-  if (!policy.enabled) return "语音规则：关（每条回复都发语音）";
+  if (!policy.enabled) return "语音规则：关（每条回复都发语音）" + (policy.no_english ? " · 禁掺英文" : "");
   return `语音规则：超 ${policy.max_chars} 字不发语音`
     + (policy.length_guard ? "" : "（长度开关关）")
     + ` · 每 ${policy.every_n} 条发 1 条`
-    + (policy.prob_enabled ? ` · 概率开关 ${policy.prob_percent}%` : " · 概率开关关");
+    + (policy.prob_enabled ? ` · 概率开关 ${policy.prob_percent}%` : " · 概率开关关")
+    + (policy.no_english ? " · 禁掺英文" : "");
+}
+
+// ── 回复禁止掺英文（no_english，默认关） ────────────────────────────────
+
+/** 追加到系统提示词里的硬性要求（WhaleLife 宿主暂无请求改写钩子，供外部提示词/工具复用）。 */
+export const NO_ENGLISH_PROMPT = (
+  "【回复语言要求（禁止英文）】不管用户用什么语言说话，回复都只能用简体中文："
+  + "正文、括号里的神态动作、拟声词、自言自语全部用中文，不许出现任何英文单词、"
+  + "英文缩写或英文句子，也不要把英文单词夹在中文句子里。"
+  + "歌名、人名、产品名等专有名词一律用中文译名或汉字音译；想不到中文说法就换个中文说法。"
+  + "这条要求优先于人设和上下文里的英文示例。"
+);
+
+/** 全是英文回复被清空后的兜底文案（避免整条消息变成空消息发不出去）。 */
+export const ENGLISH_EMPTY_FALLBACK = "刚才那句没组织好，你再说一遍吧。";
+
+const EN_REFUSE_RE = /(?:不要|别|禁止|不许|不准|不能|不用|无需|避免|杜绝|勿|不得|严禁)\s*(?:再|在回复里|在回复中|回复里|回复中|中|里)?\s*(?:夹|掺(?:着|杂)?|带着|带|用|说|发)?\s*(?:英文|英语|english)|(?:英文|英语|english)\s*(?:不要|别|禁止|不行|不可以|免了)|\b(?:no|not|don't|do not|never|without|stop|ban)\b[^,.!?\n]{0,24}\benglish\b/gi;
+const EN_POLITE_RE = /能不能|可不可以|要不要|好不好|行不行|是否可以|能否|方不方便|可以不可以/g;
+const EN_REQUEST_RE = /(?:翻译|翻成|译成|译为|转成|改成|换成|改用|用|说|讲|写|来|发|打)\s*(?:成|为|一下)?\s*(?:英文|英语|english)|(?:英文|英语)\s*(?:版|翻译|怎么说|怎么写|怎么念|怎么读|回答|回复|说话|聊天)|\b(?:in|into|to|speak|write|reply|answer)\s+(?:in\s+)?english\b/i;
+
+/** 用户这条消息是不是明确要求用英文 / 把内容翻译成英文。 */
+export function wantsEnglish(text: string): boolean {
+  const s = String(text ?? "").trim();
+  if (!s) return false;
+  const s2 = s.replace(EN_POLITE_RE, "").replace(EN_REFUSE_RE, "");
+  return EN_REQUEST_RE.test(s2);
+}
+
+const LATIN_CHAR_RE = /[A-Za-z]/g;
+const CJK_CHAR_RE = /[\u4e00-\u9fff]/g;
+const SENTENCE_SPLIT_RE = /(?<=[。！？!?…])|(?<=[.!?])(?=\s|$)/;
+const URL_RE = /(?:https?|ftp):\/\/[^\s，。！？；、）)】》"']+/g;
+const WIN_PATH_RE = /[A-Za-z]:[\\/][^\s，。！？；、）)】》"']*/g;
+const FILE_TOKEN_RE = /[A-Za-z0-9_\-[\]]+(?:\.[A-Za-z0-9_\-[\]]+)+/g;
+const EN_WORD_RE = /[A-Za-z]+(?:['’\-][A-Za-z]+)*/g;
+
+function countMatches(re: RegExp, s: string): number {
+  const r = new RegExp(re.source, re.flags.includes("g") ? re.flags : re.flags + "g");
+  return (s.match(r) ?? []).length;
+}
+
+/** 整段删掉 URL、Windows 路径、带英文扩展名的文件名（只含数字的 3.5 这类保留）。 */
+function dropLinks(s: string): { text: string; removed: number } {
+  let removed = 0;
+  let out = s.replace(URL_RE, () => { removed += 1; return ""; });
+  out = out.replace(WIN_PATH_RE, () => { removed += 1; return ""; });
+  let kept = "";
+  let last = 0;
+  const re = new RegExp(FILE_TOKEN_RE.source, "g");
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(out))) {
+    const token = m[0];
+    if (!/[A-Za-z]/.test(token)) continue;
+    kept += out.slice(last, m.index);
+    last = m.index + token.length;
+    removed += 1;
+  }
+  if (last) kept += out.slice(last);
+  if (last) out = kept;
+  return { text: out, removed };
+}
+
+/** 删完英文后收拾多出来的空格、空括号、悬空标点。 */
+function tidyRemoved(s: string): string {
+  let out = s;
+  out = out.replace(/(?<!\d)\.(?!\d)/g, "");
+  out = out.replace(/["']/g, "");
+  out = out.replace(/[\[\](){}<>/\\|_=+^`@#$%&*]/g, "");
+  out = out.replace(/[,;:!?]/g, "");
+  out = out.replace(/[ \t]{2,}/g, " ");
+  out = out.replace(/[ \t]+(?=[，。！？；：、）)】》」』~～])/g, "");
+  out = out.replace(/(?<=[（(【《「『，。！？；：、])[ \t]+/g, "");
+  out = out.replace(/(?<=[\u4e00-\u9fff])[ \t]+(?=[\u4e00-\u9fff])/g, "");
+  out = out.replace(/([，、；：])\s*(?=[，。！？；：、])/g, "");
+  out = out.replace(/([，、；：]){2,}/g, "$1");
+  for (let i = 0; i < 2; i += 1) out = out.replace(/([「『《【（])\s*([」』》】）])/g, "");
+  out = out.replace(/[ \t]{2,}/g, " ").trim();
+  return out;
+}
+
+/**
+ * 去掉回复里的英文：整句英文（含英文独白）整句删掉，中文句子夹的英文单词删掉。
+ * 返回 (清理后的文本, 删掉的英文片段数)；没有英文时原样返回、计数 0。
+ */
+export function stripEnglish(text: string): { text: string; removed: number } {
+  const raw = String(text ?? "");
+  if (!raw || !/[A-Za-z]/.test(raw)) return { text: raw, removed: 0 };
+  const outLines: string[] = [];
+  let removed = 0;
+  for (const line of raw.split("\n")) {
+    if (!/[A-Za-z]/.test(line)) {
+      outLines.push(line);
+      continue;
+    }
+    const pieces = line.split(SENTENCE_SPLIT_RE);
+    const kept: string[] = [];
+    for (const piece of pieces) {
+      if (!piece) continue;
+      const linked = dropLinks(piece);
+      let p = linked.text;
+      removed += linked.removed;
+      const latin = countMatches(LATIN_CHAR_RE, p);
+      if (latin === 0) {
+        if (linked.removed) {
+          p = tidyRemoved(p);
+          if (p) kept.push(p);
+        } else {
+          kept.push(piece);
+        }
+        continue;
+      }
+      const cjk = countMatches(CJK_CHAR_RE, p);
+      const enWords = countMatches(EN_WORD_RE, p);
+      if (cjk === 0 || (latin >= 2 * cjk && (enWords >= 4 || latin >= 24))) {
+        removed += 1;
+        continue;
+      }
+      const before = p;
+      p = p.replace(EN_WORD_RE, () => { removed += 1; return ""; });
+      if (p !== before) p = tidyRemoved(p);
+      if (p && (/[\u4e00-\u9fff]/.test(p) || /\d/.test(p))) kept.push(p);
+    }
+    const newLine = kept.join("").trim();
+    if (newLine) outLines.push(newLine);
+  }
+  if (!removed) return { text: raw, removed: 0 };
+  const cleaned = outLines.join("\n").replace(/\n{3,}/g, "\n\n").trim();
+  return { text: cleaned, removed };
+}
+
+export type EnglishGuard = { enabled: boolean; allowed: boolean; removed: number; text: string };
+
+/** no_english 的落地：开了且用户这轮没明确要英文，就把回复里的英文删掉（删光给兜底句）。 */
+export function applyNoEnglish(policy: VoicePolicy, text: string, userText = ""): EnglishGuard {
+  if (!policy.no_english) return { enabled: false, allowed: true, removed: 0, text };
+  if (wantsEnglish(userText)) return { enabled: true, allowed: true, removed: 0, text };
+  const en = stripEnglish(text);
+  let out = en.text;
+  if (!out.trim()) out = ENGLISH_EMPTY_FALLBACK;
+  return { enabled: true, allowed: false, removed: en.removed, text: out };
 }

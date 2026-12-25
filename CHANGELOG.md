@@ -1,5 +1,10 @@
 # 变更日志
 
+## 0.8.14
+
+- 「语音规则」新增「回复禁止掺英文」（`voice_policy.no_english`，默认关）：开着时「清洗并判断」和 `voice_clean` 工具会把正文里夹的英文单词、整句英文删掉（删光补一句中文兜底）；用户这轮明确要英文时保留。只影响清洗，不拦发送
+- `voice_clean` 工具与 `/api/clean` 新增可选 `user_text`（用户这轮原话，用来判断是不是明确要英文）；返回里多 `english: {enabled, allowed, removed}`
+
 ## 0.8.13
 
 - 页面左右贴满：去掉宿主 `main.page` 的 max-width、居中和内边距，和「无头代理」页一样贴到 iframe 两边（翻唱页同步同款）

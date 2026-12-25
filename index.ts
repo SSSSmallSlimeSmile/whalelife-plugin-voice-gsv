@@ -19,7 +19,7 @@ import { probeVoices } from "./voices.ts";
 import { forSpeech, splitForSpeech, fixWavHeader, joinUrl, KEEP_DEFAULT } from "./speech.ts";
 import { checkDeploy, deployStatus, hashLocal, rootFromExe, startInstall, ENGINE_ASSET } from "./deploy.ts";
 import { trainPrecheck, trainStart, trainStop, trainOverview, webuiStart, webuiStop } from "./train.ts";
-import { normalizeVoicePolicy, cleanReply, evaluatePolicy, describePolicy, busyByOther, type VoicePolicy } from "./voice-clean.ts";
+import { normalizeVoicePolicy, cleanReply, evaluatePolicy, describePolicy, busyByOther, applyNoEnglish, type VoicePolicy } from "./voice-clean.ts";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 /** 平台开关：这块代码在 Windows 上靠 powershell/taskkill，别的平台走 /proc + ss。 */
@@ -2953,6 +2953,7 @@ export async function apply(ctx: Context) {
         text: { type: "string", description: "要清洗的回复全文" },
         count: { type: "integer", description: "可选：这是本次会话的第几条回复，默认 1" },
         roll: { type: "number", description: "可选：概率掷点 0–100，不填则随机" },
+        user_text: { type: "string", description: "可选：用户这条消息的原话（开了「回复禁止掺英文」时，用来判断他这轮是不是明确要英文）" },
       },
       required: ["text"],
     },
@@ -2964,12 +2965,14 @@ export async function apply(ctx: Context) {
       const count = Number.isFinite(countIn) && countIn >= 1 ? countIn : 1;
       const rollIn = Number(args?.roll);
       const roll = Number.isFinite(rollIn) ? Math.max(0, Math.min(99.999, rollIn)) : Math.random() * 100;
-      const verdict = evaluatePolicy(cfg.voice_policy, cleaned.text, count, { roll });
+      const gate = applyNoEnglish(cfg.voice_policy, cleaned.text, String(args?.user_text ?? ""));
+      const verdict = evaluatePolicy(cfg.voice_policy, gate.text, count, { roll });
       return [
         "清洗后的正文：",
-        cleaned.text || "（空）",
+        gate.text || "（空）",
         "",
-        `去掉：语音标记 ${cleaned.removed.markers} 处 · 括号描写 ${cleaned.removed.stage} 处 · 结尾钩子 ${cleaned.removed.hooks} 句`,
+        `去掉：语音标记 ${cleaned.removed.markers} 处 · 括号描写 ${cleaned.removed.stage} 处 · 结尾钩子 ${cleaned.removed.hooks} 句`
+          + (gate.enabled ? ` · 英文 ${gate.allowed ? "保留（用户要英文）" : "删掉 " + gate.removed + " 处"}` : ""),
         `语音规则（${describePolicy(cfg.voice_policy)}）：${verdict.sendVoice ? "这次可以发语音" : "这次只发文字"} —— ${verdict.reason}（第 ${count} 条，掷点 ${roll.toFixed(1)}）`,
       ].join("\n");
     },
@@ -3625,13 +3628,15 @@ export async function apply(ctx: Context) {
       const roll = body?.roll !== undefined && body?.roll !== null && body?.roll !== "" && Number.isFinite(rollIn)
         ? Math.max(0, Math.min(99.999, rollIn))
         : Math.random() * 100;
-      const verdict = evaluatePolicy(cfg.voice_policy, cleaned.text, count, { roll });
+      const gate = applyNoEnglish(cfg.voice_policy, cleaned.text, String(body?.user_text ?? ""));
+      const verdict = evaluatePolicy(cfg.voice_policy, gate.text, count, { roll });
       return replyJson(res, 200, {
         ok: true,
         data: {
           raw,
-          text: cleaned.text,
+          text: gate.text,
           removed: cleaned.removed,
+          english: { enabled: gate.enabled, allowed: gate.allowed, removed: gate.removed },
           verdict: { send_voice: verdict.sendVoice, reason: verdict.reason },
           roll,
           count,

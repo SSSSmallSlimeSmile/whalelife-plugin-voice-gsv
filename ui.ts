@@ -154,7 +154,7 @@ export function sanitize(input: any): { top: Record<string, unknown>; gsv: Recor
   // 语音规则（「语音规则」页的 6 个控件；默认关）。页面按 vp_* 平铺提交，直接 POST 也认 voice_policy 对象。
   {
     const vpObj: any = src.voice_policy && typeof src.voice_policy === "object" ? src.voice_policy : null;
-    const vpFlat = ["vp_enabled", "vp_length_guard", "vp_max_chars", "vp_every_n", "vp_prob_enabled", "vp_prob_percent"].some((k) => k in src);
+    const vpFlat = ["vp_enabled", "vp_length_guard", "vp_max_chars", "vp_every_n", "vp_prob_enabled", "vp_prob_percent", "vp_no_english"].some((k) => k in src);
     if (vpObj || vpFlat) {
       const pick = (flatKey: string, objKey: string) => (flatKey in src ? src[flatKey] : vpObj ? vpObj[objKey] : undefined);
       const clampInt = (v: any, lo: number, hi: number, fb: number) => {
@@ -168,6 +168,7 @@ export function sanitize(input: any): { top: Record<string, unknown>; gsv: Recor
         every_n: clampInt(pick("vp_every_n", "every_n"), 1, 50, 1),
         prob_enabled: bool(pick("vp_prob_enabled", "prob_enabled")),
         prob_percent: clampInt(pick("vp_prob_percent", "prob_percent"), 0, 100, 50),
+        no_english: bool(pick("vp_no_english", "no_english")),
       };
     }
   }
@@ -532,6 +533,7 @@ export function renderPage(cfg: any, status: any = {}, ttsList: any[] = [], abou
   const vpEvery = Number.isFinite(Number(vp.every_n)) ? Number(vp.every_n) : 1;
   const vpProbOn = vp.prob_enabled === true;
   const vpProb = Number.isFinite(Number(vp.prob_percent)) ? Number(vp.prob_percent) : 50;
+  const vpNoEng = vp.no_english === true;
   const earOn = status?.earInstalled === true;
   const dis = cloud ? "" : " disabled";
   const voiceList: any[] = Array.isArray((c as any).voices) ? ((c as any).voices as any[]) : [];
@@ -1081,6 +1083,7 @@ export function renderPage(cfg: any, status: any = {}, ttsList: any[] = [], abou
 <div class="pg-card">
 <h3 class="pg-card-h">语音规则 <small>判断一条回复要不要发语音</small></h3>
 <div class="pg-item"><div class="pg-row"><div class="pg-check"><input type="checkbox" id="vp_enabled"${vpOn ? " checked" : ""}><label class="pg-label" for="vp_enabled">启用语音规则</label></div><p class="pg-hint">不勾 = 每条回复照常发语音，下面几个条件都不看；勾上才按「长度上限 / 每 N 条发 1 条 / 概率开关」出结论。「中文翻唱正占用嗓子」那条不管开关，撞上就只发文字。</p></div></div>
+<div class="pg-item"><div class="pg-row"><div class="pg-check"><input type="checkbox" id="vp_no_english"${vpNoEng ? " checked" : ""}><label class="pg-label" for="vp_no_english">回复禁止掺英文 <em>默认关</em></label></div><p class="pg-hint">开了以后，「清洗并判断」和 voice_clean 工具会把正文里夹的英文单词删掉、整句英文整句删掉（删光时补一句中文兜底）；用户这轮明确要英文时保留。只影响清洗，不拦发送。</p></div></div>
 
 <div class="pg-pair">
   <div class="pg-item"><div class="pg-row"><div class="pg-check"><input type="checkbox" id="vp_length_guard"${vpLen ? " checked" : ""}><label class="pg-label" for="vp_length_guard">长度上限</label></div><p class="pg-hint">清洗后的正文超过多少字就只发文字。</p></div></div>
@@ -1423,7 +1426,8 @@ async function runClean() {
       "清洗后的正文：",
       d.text || "（空）",
       "",
-      "去掉：语音标记 " + (rm.markers || 0) + " 处 · 括号描写 " + (rm.stage || 0) + " 处 · 结尾钩子 " + (rm.hooks || 0) + " 句",
+      "去掉：语音标记 " + (rm.markers || 0) + " 处 · 括号描写 " + (rm.stage || 0) + " 处 · 结尾钩子 " + (rm.hooks || 0) + " 句"
+        + (d.english && d.english.enabled ? (" · 英文 " + (d.english.allowed ? "保留（用户要英文）" : "删掉 " + (d.english.removed || 0) + " 处")) : ""),
       "语音规则（" + (d.policy_text || "") + "）：" + (v.send_voice ? "这次可以发语音" : "这次只发文字") + " —— " + (v.reason || ""),
     ].join("\\n");
   } catch (error) {
@@ -1701,6 +1705,7 @@ async function saveAll() {
       vp_every_n: $("vp_every_n").value,
       vp_prob_enabled: $("vp_prob_enabled").checked,
       vp_prob_percent: $("vp_prob_percent").value,
+      vp_no_english: $("vp_no_english").checked,
       sync_default_refer: $("sync_default_refer").checked,
       pipe_sentences: $("pipe_sentences").checked,
       interrupt_reading: $("interrupt_reading").checked,
