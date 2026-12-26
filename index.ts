@@ -21,6 +21,7 @@ import { forSpeech, splitForSpeech, fixWavHeader, joinUrl, KEEP_DEFAULT } from "
 import { checkDeploy, deployStatus, hashLocal, rootFromExe, startInstall, ENGINE_ASSET } from "./deploy.ts";
 import { trainPrecheck, trainStart, trainStop, trainOverview, webuiStart, webuiStop } from "./train.ts";
 import { normalizeVoicePolicy, cleanReply, evaluatePolicy, describePolicy, busyByOther, applyNoEnglish, type VoicePolicy } from "./voice-clean.ts";
+import { SPEAK_GUIDE, SPEAK_GUIDE_KEY } from "./guide.ts";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 /** 平台开关：这块代码在 Windows 上靠 powershell/taskkill，别的平台走 /proc + ss。 */
@@ -28,6 +29,9 @@ const IS_WIN = process.platform === "win32";
 
 /** 宿主「使用配置」里嗓子自己那条 tts 模型的 id；engine 选它 = 走本地引擎。 */
 const SELF_TTS_ID = "voice-gsv";
+
+/** speak 单段合成字数上限：约 50 秒，QQ 单条语音条放得下。超出的长文按句切段，逐段合成并返回多行 [[voice:...]]。 */
+const SPEAK_PART_CHARS = 180;
 
 const DEFAULTS = {
   enabled: true,
@@ -2932,6 +2936,29 @@ export async function apply(ctx: Context) {
   }
 
   // ── 工具 ──────────────────────────────────────────────
+  /** 把语音使用设定写进当前会话背景：换模型/换人格也自动带着这些约定。尽力而为，失败不挡工具。 */
+  const rememberSpeakGuide = (session: any): void => {
+    try {
+      if (!session || session.transientContext === true || session.contextScope) return;
+      const sessionId = typeof session.id === "string" ? session.id.trim() : "";
+      const persona = typeof session.personaId === "string" ? session.personaId.trim() : "";
+      const sessions = (ctx as any).sessions;
+      if (!sessionId || !persona || typeof sessions?.appendContext !== "function") return;
+      void Promise.resolve(
+        sessions.appendContext({ sessionId, persona, key: SPEAK_GUIDE_KEY, parts: [SPEAK_GUIDE], author: "plugin" })
+      ).catch(() => {
+        /* 会话背景写不进去（临时会话等）不影响这次调用 */
+      });
+    } catch {
+      /* ignore */
+    }
+  };
+  /** 工具结果统一附上语音使用设定（结果里已经带过就不重复贴）。 */
+  const withSpeakGuide = (text: string): string => {
+    const body = String(text ?? "");
+    if (!body || body.includes(SPEAK_GUIDE)) return body;
+    return body + "\n\n" + SPEAK_GUIDE;
+  };
   // speak 的 voice 描述里把当前可选的「名字@情绪」列出来，调用方挑情绪时才知道有哪些。
   let voiceHint = "";
   try {
@@ -2945,6 +2972,7 @@ export async function apply(ctx: Context) {
     name: "voice_clean",
     description:
       "整理准备发出去的回复文本，并按嗓子的语音规则判断这一条该不该发语音："
+      + "去掉写成文字的假工具调用（speak(text=\"…\", voice=\"…\")、mouth_say(...)、voice_send_qq(...)）、"
       + "去掉 [[voice:...]]/<voice:...> 这类会被当成假标记的写法、去掉括号里的动作/神态描写、去掉结尾引导对方接话的反问钩子；"
       + "语音规则默认关着（想说就说），勾上后才按长度上限 / 每 N 条发 1 条 / 概率开关 / 翻唱是否占用嗓子出结论。"
       + "返回里的「清洗后的正文」就是要发给用户看的文字。",
@@ -2972,7 +3000,7 @@ export async function apply(ctx: Context) {
         "清洗后的正文：",
         gate.text || "（空）",
         "",
-        `去掉：语音标记 ${cleaned.removed.markers} 处 · 括号描写 ${cleaned.removed.stage} 处 · 结尾钩子 ${cleaned.removed.hooks} 句`
+        `去掉：假工具调用 ${cleaned.removed.calls} 处 · 语音标记 ${cleaned.removed.markers} 处 · 括号描写 ${cleaned.removed.stage} 处 · 结尾钩子 ${cleaned.removed.hooks} 句`
           + (gate.enabled ? ` · 英文 ${gate.allowed ? "保留（用户要英文）" : "删掉 " + gate.removed + " 处"}` : ""),
         `语音规则（${describePolicy(cfg.voice_policy)}）：${verdict.sendVoice ? "这次可以发语音" : "这次只发文字"} —— ${verdict.reason}（第 ${count} 条，掷点 ${roll.toFixed(1)}）`,
       ].join("\n");
@@ -2982,11 +3010,15 @@ export async function apply(ctx: Context) {
   ctx.tools.register({
     name: "speak",
     description:
-      "把一段话合成为语音。play 为 true 时同时在本机音箱播放。返回一个 [[voice:路径]] 标记，把标记原样写进回复，页面上会出现播放器。",
+      "把一段话合成为语音。play 为 true 时同时在本机音箱播放。返回一行或几行 [[voice:路径]] 标记，把标记原样写进回复，页面上会出现播放器。"
+      + "对方说「用语音说 / 用语音读 / 用语音讲 / 用语音念 / 发条语音 / 语音回复」时必须调用本工具，不能只回文字；"
+      + "也不许把调用写成文字（如 speak(text=\"…\", voice=\"…\")）——写成文字不算调用，对方收不到语音。"
+      + "QQ 群聊/私聊里把返回的 [[voice:...]] 原样写进最终回复，插件会把它当语音条发出（QQ 里通常 play 设 false，免得电脑音箱也念一遍）。"
+      + "text 字数不限：要念完整内容就整段传进来，只放要念的台词本身；超过约 180 字会自动分成多段合成，每段返回一行 [[voice:...]]，把这几行全部原样写进回复即可。",
     schema: {
       type: "object",
       properties: {
-        text: { type: "string", description: "要念的话，200 字以内" },
+        text: { type: "string", description: "要念的话，字数不限（长文自动分段合成，每段一行语音标记）" },
         play: { type: "boolean", description: "是否立即播放，默认 true" },
         speed: { type: "number", description: "语速倍率，默认按配置" },
         voice: { type: "string", description: `音色名（设置页里那套参考音的名字）。带情绪时写「名字@情绪」。不填就用当前音色；音色设为 auto / semi / semi_auto / random 时按那档挑（auto=模型挑，semi=只认词表，semi_auto=先词表后模型，random=随机）。当前可选 —— ${voiceHint}` },
@@ -2994,12 +3026,20 @@ export async function apply(ctx: Context) {
       required: ["text"],
     },
     danger: "ask",
-    run: safe(async (args: any) => {
+    run: safe(async (args: any, session: any) => {
       let cfg = await reload();
-      const text = String(args?.text ?? "").trim().slice(0, 200);
+      const text = String(args?.text ?? "").trim();
       if (!text) throw new Error("text 不能为空");
+      rememberSpeakGuide(session);
       const wantPlay = args?.play !== false;
       const warn = staleVoice(cfg);
+      // 字数不限：长文按句切成每段 ~180 字（约 50 秒，QQ 单条语音条也放得下），逐段合成，每段一行 [[voice:...]]。
+      const totalChars = Array.from(text).length;
+      const parts = totalChars > SPEAK_PART_CHARS ? splitForSpeech(text, SPEAK_PART_CHARS) : [text];
+      const clip = (s: string, n = 40) => {
+        const chars = Array.from(s);
+        return chars.length > n ? chars.slice(0, n).join("") + "…" : s;
+      };
       // 播放这条路只有一把钥匙：跟 /say、mouth_say 共用 busy。
       // 不然两边各自起一个播放器，CURRENT_PLAY 只记得住后一个，先响的那句就掐不掉了。
       // 先看锁、再决定造不造情绪：上一段还在念又不许打断时，不该先花几十秒造完才报「还在念」。
@@ -3020,24 +3060,29 @@ export async function apply(ctx: Context) {
       // 超时不干等：这一句先用本色念，后台接着造，造好了下次直接命中
       const pendingNote = ensured.pending ? "\n注意：这条情绪库里没有，正在后台现造；这一句先用本色念。" : "";
       if (!wantPlay) {
-        const file = await speakOne(cfg, text, false, args?.speed, wantVoice);
-        return `已生成：${text.slice(0, 40)}${text.length > 40 ? "…" : ""}\n把下面这行原样放进回复就能在页面里播放：\n[[voice:${file}]]${warn ? "\n注意：" + warn : ""}${pendingNote}`;
+        const files: string[] = [];
+        for (const part of parts) files.push(await speakOne(cfg, part, false, args?.speed, wantVoice));
+        const lines = files.map((file) => `[[voice:${file}]]`).join("\n");
+        const multi = files.length > 1;
+        return withSpeakGuide(`${multi ? `已生成（共 ${totalChars} 字，自动分成 ${files.length} 段，每段一条语音条）：` : "已生成："}${clip(text)}\n把下面${multi ? `这 ${files.length} 行都` : "这行"}原样放进回复就能在页面里播放：\n${lines}${warn ? "\n注意：" + warn : ""}${pendingNote}`);
       }
       // 造情绪的几十秒里可能有新的一句进来：后到的已经接了手（gen 变了）就让位；还在收尾就排队。
       if (mine !== gen) throw new Error(CANCELLED);
       if (busy || queue.length) {
         enqueuePending(text, args?.speed, wantVoice);
-        return `已排队：${text.slice(0, 40)}${text.length > 40 ? "…" : ""}\n上一段还在收尾，轮到这一句且合成成功时会在本机播放。后续请求可能将它顶掉。这次回执没有播放入口标记。${warn ? "\n注意：" + warn : ""}${pendingNote}`;
+        return withSpeakGuide(`已排队：${clip(text)}\n上一段还在收尾，轮到这一句且合成成功时会在本机播放。后续请求可能将它顶掉。这次回执没有播放入口标记。${warn ? "\n注意：" + warn : ""}${pendingNote}`);
       }
-      let file: string;
+      const files: string[] = [];
       busy = true;
       try {
-        file = await speakOne(cfg, text, true, args?.speed, wantVoice);
+        for (const part of parts) files.push(await speakOne(cfg, part, true, args?.speed, wantVoice));
       } finally {
         busy = false;
         if (queue.length) pump();
       }
-      return `已播放：${text.slice(0, 40)}${text.length > 40 ? "…" : ""}\n把下面这行原样放进回复就能在页面里播放：\n[[voice:${file}]]${warn ? "\n注意：" + warn : ""}${pendingNote}`;
+      const lines = files.map((file) => `[[voice:${file}]]`).join("\n");
+      const multi = files.length > 1;
+      return withSpeakGuide(`已播放${multi ? `（共 ${totalChars} 字，分 ${files.length} 段）` : ""}：${clip(text)}\n把下面${multi ? `这 ${files.length} 行都` : "这行"}原样放进回复就能在页面里播放：\n${lines}${warn ? "\n注意：" + warn : ""}${pendingNote}`);
     }),
   });
 

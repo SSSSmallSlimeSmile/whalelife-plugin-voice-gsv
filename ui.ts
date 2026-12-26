@@ -1426,7 +1426,7 @@ async function runClean() {
       "清洗后的正文：",
       d.text || "（空）",
       "",
-      "去掉：语音标记 " + (rm.markers || 0) + " 处 · 括号描写 " + (rm.stage || 0) + " 处 · 结尾钩子 " + (rm.hooks || 0) + " 句"
+      "去掉：假工具调用 " + (rm.calls || 0) + " 处 · 语音标记 " + (rm.markers || 0) + " 处 · 括号描写 " + (rm.stage || 0) + " 处 · 结尾钩子 " + (rm.hooks || 0) + " 句"
         + (d.english && d.english.enabled ? (" · 英文 " + (d.english.allowed ? "保留（用户要英文）" : "删掉 " + (d.english.removed || 0) + " 处")) : ""),
       "语音规则（" + (d.policy_text || "") + "）：" + (v.send_voice ? "这次可以发语音" : "这次只发文字") + " —— " + (v.reason || ""),
     ].join("\\n");

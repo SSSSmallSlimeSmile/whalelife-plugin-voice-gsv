@@ -18,6 +18,7 @@
 - **运行设备切换（CPU / GPU）**：改写嗓子配置 `gsv.args` 里的 `--device` / `--threads`（写前备份）→ 停旧引擎 → 叫嗓子按需拉起新引擎 → 等 `/health` 就绪 → 同步默认参考音。`gpu` 走 Vulkan，显存不够起不来时切回 CPU 即可。
 - **翻唱**：工具 `cover_list_songs` / `cover_voices` / `cover_song` / `song_download`。翻唱＝demucs 分离 + Seed-VC 换音色 + 混回伴奏；音色可以选嗓子里的音色（含情绪音色，如 `furina@慵懒`、`sandrone@生气`；只写情绪名唯一命中时也认）或 refs 目录的 wav 文件名。**曲库里没有这首歌（或只有纯音乐/伴奏/无人声）时**：先去哔哩哔哩搜索并用 yt-dlp 提取音频，再去 GD 音乐台（`music-api.gdstudio.xyz`，网易云/QQ/酷我/酷狗/咪咕）兜底，下载到 `download_dir`，统一存成 mp3，按标题关键词 + Whisper 歌词检测过滤掉纯音乐/伴奏/无人声版本，确认有人声后直接拿去翻唱。成品用 `[[voice:路径]]` 标记交给模型贴进回复，页面上就是播放器。
 - **语音标记清洗**：去假 `[[voice:...]]`/`<voice:...>` 标记、括号里的动作/神态描写、结尾引导对方接话的反问钩子，再按语音规则（总开关 / 长度上限 / 每 N 条发 1 条 / 概率开关 / 嗓子被翻唱占用）判断这次发不发语音。宿主目前没有「发送前改写回复」的钩子，所以这块以函数 + `POST /plugins/voice-gsv/hub/api/clean` + 工具 `voice_clean` 提供（语音规则与清洗已迁回嗓子本体，见上）。
+- **语音使用设定自动载入（0.8.17 / 0.8.18）**：任何模型调用 `speak` 时，工具结果末尾与当前会话背景都会自动带上「语音使用设定」（`guide.ts`）：明确要求语音必须真调工具、只把 `[[voice:...]]` 原样贴进回复、绝不许把调用写成文字（`speak(text="…", voice="…")` 之类）、QQ 里 `play:false`。**0.8.18 起 text 字数不限**：对方让读多长就整段传，不要摘要删减；超过约 180 字自动按句分段合成，每段返回一行 `[[voice:...]]`，把几行全部贴进回复即可。`voice-clean.ts` 另提供三个可复用纯函数：`takeLiteralVoiceCalls`（摘出写成文字的假调用并返回删掉后的正文与其中的 text/voice）、`speechTextForVoice`、`parseVoiceRequest`；`cleanReply` / `voice_clean` / `/api/clean` 也会清掉假调用（`removed.calls`）。渠道插件（QQ 群 / 私聊）可在发送前调用它们：删掉假调用，再拿里面的 `text` 真去合成语音——嗓子自己不改回复。
 
 **翻唱依赖**（都能在 `sub/hub/data/config.json` 的 `cover` 段里改）：
 
@@ -146,7 +147,7 @@ C:\GSV\refs
 
 | 工具 | 危险级 | 说明 |
 |---|---|---|
-| `speak` | ask | 合成一段话（200 字以内），可选本机播放，返回 `[[voice:路径]]` |
+| `speak` | ask | 合成一段话（字数不限；超过约 180 字自动分段合成），可选本机播放，返回一行或几行 `[[voice:路径]]` |
 | `mouth_say` | safe | 念出来：清洗 → 分段 → 逐段合成播放。耳朵插件拿到回复后调它 |
 | `gsv_status` | safe | 服务在不在、端口通不通、PID |
 | `gsv_start` | ask | 拉起引擎。`wait:true` 时等引擎和文本前端都报 ready（各最多 `start_wait_ms`，默认 3 分钟） |
