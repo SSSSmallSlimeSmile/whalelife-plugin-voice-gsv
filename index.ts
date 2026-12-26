@@ -31,7 +31,6 @@ const IS_WIN = process.platform === "win32";
 const SELF_TTS_ID = "voice-gsv";
 
 /** speak 单段合成字数上限：约 50 秒，QQ 单条语音条放得下。超出的长文按句切段，逐段合成并返回多行 [[voice:...]]。 */
-const SPEAK_PART_CHARS = 180;
 
 const DEFAULTS = {
   enabled: true,
@@ -68,6 +67,8 @@ const DEFAULTS = {
   tail_silence_ms: 300,
   /** 段与段之间的静音（秒，0–3，交给引擎的 fragment_interval）；null = 不传，用引擎默认（实测 0.3 秒）。 */
   fragment_interval: null as number | null,
+  /** speak 长文自动分段：每段最多多少字（默认 180，50–600）。超了就按句切多段，每段一行 [[voice:...]]。 */
+  speak_part_chars: 180,
   /** 调音台参数预设：一组调好的采样参数存成一个名字。 */
   tune_presets: [] as { name: string; params: Record<string, unknown> }[],
   sync_default_refer: true,
@@ -962,6 +963,11 @@ export async function apply(ctx: Context) {
     const n = typeof value === "number" ? value : (typeof value === "string" && value.trim() !== "" ? Number(value) : NaN);
     return Number.isFinite(n) && n >= 0 ? Math.min(2000, Math.round(n)) : DEFAULTS.tail_silence_ms;
   }
+  /** speak 每段字数：50–600；坏值回落 180。 */
+  function cleanSpeakPartChars(value: any): number {
+    const n = typeof value === "number" ? value : (typeof value === "string" && value.trim() !== "" ? Number(value) : NaN);
+    return Number.isFinite(n) && n >= 1 ? Math.min(600, Math.max(50, Math.round(n))) : DEFAULTS.speak_part_chars;
+  }
   /** fragment_interval：空/坏值都算「没设」，返回 null 不传给引擎。 */
   function cleanFragmentInterval(value: any): number | null {
     const n = typeof value === "number" ? value : (typeof value === "string" && value.trim() !== "" ? Number(value) : NaN);
@@ -985,6 +991,7 @@ export async function apply(ctx: Context) {
     out.out_max_files = cleanLimit(out.out_max_files, DEFAULTS.out_max_files, 200000);
     out.tail_silence_ms = cleanTailSilence(out.tail_silence_ms);
     out.fragment_interval = cleanFragmentInterval(out.fragment_interval);
+    out.speak_part_chars = cleanSpeakPartChars(out.speak_part_chars);
     return out;
   }
 
@@ -2937,27 +2944,41 @@ export async function apply(ctx: Context) {
 
   // ── 工具 ──────────────────────────────────────────────
   /** 把语音使用设定写进当前会话背景：换模型/换人格也自动带着这些约定。尽力而为，失败不挡工具。 */
-  const rememberSpeakGuide = (session: any): void => {
+  // 已经写过背景的会话（本进程内记住），免得每次 speak 都去排队读一次会话。
+  const speakGuideSaved = new Set<string>();
+  /** 把语音使用设定写进当前会话背景：换模型/换人格也自动带着这些约定。尽力而为，失败不挡工具。
+   *  返回会话背景里是否已有这份约定（有的话工具结果就不再重复贴全文）。 */
+  const rememberSpeakGuide = async (session: any): Promise<boolean> => {
     try {
-      if (!session || session.transientContext === true || session.contextScope) return;
+      if (!session || session.contextScope) return false;
       const sessionId = typeof session.id === "string" ? session.id.trim() : "";
       const persona = typeof session.personaId === "string" ? session.personaId.trim() : "";
+      if (!sessionId || !persona) return false;
+      const memo = sessionId + "|" + persona;
+      if (speakGuideSaved.has(memo)) return true;
       const sessions = (ctx as any).sessions;
-      if (!sessionId || !persona || typeof sessions?.appendContext !== "function") return;
-      void Promise.resolve(
-        sessions.appendContext({ sessionId, persona, key: SPEAK_GUIDE_KEY, parts: [SPEAK_GUIDE], author: "plugin" })
-      ).catch(() => {
-        /* 会话背景写不进去（临时会话等）不影响这次调用 */
-      });
+      if (typeof sessions?.appendContext !== "function") return false;
+      // 写背景走宿主的存储队列，最多等 2 秒：慢或卡住就不等它，照旧在结果里附全文。
+      // 临时轮（transientContext）也照写：写的是插件里固定的约定文案，不是这一轮抓来的外部资料。
+      const receipt = await Promise.race([
+        Promise.resolve(sessions.appendContext({ sessionId, persona, key: SPEAK_GUIDE_KEY, parts: [SPEAK_GUIDE], author: "plugin" })),
+        new Promise<null>((resolve) => setTimeout(() => resolve(null), 2000)),
+      ]).catch(() => null);
+      if (!receipt || !(receipt as any).id) return false;
+      speakGuideSaved.add(memo);
+      return true;
     } catch {
       /* ignore */
     }
+    return false;
   };
-  /** 工具结果统一附上语音使用设定（结果里已经带过就不重复贴）。 */
-  const withSpeakGuide = (text: string): string => {
+  /** 会话背景里已有约定时，工具结果只提一句，不再重复贴全文。 */
+  const SPEAK_GUIDE_BG_NOTE = "语音使用约定已在本会话背景里（voice-gsv），不再重复贴。";
+  /** 工具结果附上语音使用设定：会话背景里已有就只提一句，没有（或写不进去）才附全文。 */
+  const withSpeakGuide = (text: string, guideInBackground = false): string => {
     const body = String(text ?? "");
     if (!body || body.includes(SPEAK_GUIDE)) return body;
-    return body + "\n\n" + SPEAK_GUIDE;
+    return body + "\n\n" + (guideInBackground ? SPEAK_GUIDE_BG_NOTE : SPEAK_GUIDE);
   };
   // speak 的 voice 描述里把当前可选的「名字@情绪」列出来，调用方挑情绪时才知道有哪些。
   let voiceHint = "";
@@ -3014,7 +3035,7 @@ export async function apply(ctx: Context) {
       + "对方说「用语音说 / 用语音读 / 用语音讲 / 用语音念 / 发条语音 / 语音回复」时必须调用本工具，不能只回文字；"
       + "也不许把调用写成文字（如 speak(text=\"…\", voice=\"…\")）——写成文字不算调用，对方收不到语音。"
       + "QQ 群聊/私聊里把返回的 [[voice:...]] 原样写进最终回复，插件会把它当语音条发出（QQ 里通常 play 设 false，免得电脑音箱也念一遍）。"
-      + "text 字数不限：要念完整内容就整段传进来，只放要念的台词本身；超过约 180 字会自动分成多段合成，每段返回一行 [[voice:...]]，把这几行全部原样写进回复即可。",
+      + "text 字数不限：要念完整内容就整段传进来，只放要念的台词本身；超过每段字数上限（默认 180 字，可在「念出来」页改）会自动分成多段合成，每段返回一行 [[voice:...]]，把这几行全部原样写进回复即可。",
     schema: {
       type: "object",
       properties: {
@@ -3030,12 +3051,14 @@ export async function apply(ctx: Context) {
       let cfg = await reload();
       const text = String(args?.text ?? "").trim();
       if (!text) throw new Error("text 不能为空");
-      rememberSpeakGuide(session);
+      const guideInBackground = await rememberSpeakGuide(session);
+      const withGuide = (t: string) => withSpeakGuide(t, guideInBackground);
       const wantPlay = args?.play !== false;
       const warn = staleVoice(cfg);
-      // 字数不限：长文按句切成每段 ~180 字（约 50 秒，QQ 单条语音条也放得下），逐段合成，每段一行 [[voice:...]]。
+      // 字数不限：长文按句切成每段 ~speak_part_chars 字（默认 180，约 50 秒，QQ 单条语音条也放得下），逐段合成，每段一行 [[voice:...]]。
       const totalChars = Array.from(text).length;
-      const parts = totalChars > SPEAK_PART_CHARS ? splitForSpeech(text, SPEAK_PART_CHARS) : [text];
+      const partChars = cleanSpeakPartChars(cfg.speak_part_chars);
+      const parts = totalChars > partChars ? splitForSpeech(text, partChars) : [text];
       const clip = (s: string, n = 40) => {
         const chars = Array.from(s);
         return chars.length > n ? chars.slice(0, n).join("") + "…" : s;
@@ -3064,13 +3087,13 @@ export async function apply(ctx: Context) {
         for (const part of parts) files.push(await speakOne(cfg, part, false, args?.speed, wantVoice));
         const lines = files.map((file) => `[[voice:${file}]]`).join("\n");
         const multi = files.length > 1;
-        return withSpeakGuide(`${multi ? `已生成（共 ${totalChars} 字，自动分成 ${files.length} 段，每段一条语音条）：` : "已生成："}${clip(text)}\n把下面${multi ? `这 ${files.length} 行都` : "这行"}原样放进回复就能在页面里播放：\n${lines}${warn ? "\n注意：" + warn : ""}${pendingNote}`);
+        return withGuide(`${multi ? `已生成（共 ${totalChars} 字，自动分成 ${files.length} 段，每段一条语音条）：` : "已生成："}${clip(text)}\n把下面${multi ? `这 ${files.length} 行都` : "这行"}原样放进回复就能在页面里播放：\n${lines}${warn ? "\n注意：" + warn : ""}${pendingNote}`);
       }
       // 造情绪的几十秒里可能有新的一句进来：后到的已经接了手（gen 变了）就让位；还在收尾就排队。
       if (mine !== gen) throw new Error(CANCELLED);
       if (busy || queue.length) {
         enqueuePending(text, args?.speed, wantVoice);
-        return withSpeakGuide(`已排队：${clip(text)}\n上一段还在收尾，轮到这一句且合成成功时会在本机播放。后续请求可能将它顶掉。这次回执没有播放入口标记。${warn ? "\n注意：" + warn : ""}${pendingNote}`);
+        return withGuide(`已排队：${clip(text)}\n上一段还在收尾，轮到这一句且合成成功时会在本机播放。后续请求可能将它顶掉。这次回执没有播放入口标记。${warn ? "\n注意：" + warn : ""}${pendingNote}`);
       }
       const files: string[] = [];
       busy = true;
@@ -3082,7 +3105,7 @@ export async function apply(ctx: Context) {
       }
       const lines = files.map((file) => `[[voice:${file}]]`).join("\n");
       const multi = files.length > 1;
-      return withSpeakGuide(`已播放${multi ? `（共 ${totalChars} 字，分 ${files.length} 段）` : ""}：${clip(text)}\n把下面${multi ? `这 ${files.length} 行都` : "这行"}原样放进回复就能在页面里播放：\n${lines}${warn ? "\n注意：" + warn : ""}${pendingNote}`);
+      return withGuide(`已播放${multi ? `（共 ${totalChars} 字，分 ${files.length} 段）` : ""}：${clip(text)}\n把下面${multi ? `这 ${files.length} 行都` : "这行"}原样放进回复就能在页面里播放：\n${lines}${warn ? "\n注意：" + warn : ""}${pendingNote}`);
     }),
   });
 
@@ -3782,6 +3805,7 @@ export async function apply(ctx: Context) {
         next.out_max_files = cleanLimit(next.out_max_files, DEFAULTS.out_max_files, 200000);
         next.tail_silence_ms = cleanTailSilence(next.tail_silence_ms);
         next.fragment_interval = cleanFragmentInterval(next.fragment_interval);
+        next.speak_part_chars = cleanSpeakPartChars(next.speak_part_chars);
         await ctx.config.save("config.json", next);
         if (top.auto_ensure_tone === false) toneGateVersion++;
         return next;

@@ -126,6 +126,10 @@ export function sanitize(input: any): { top: Record<string, unknown>; gsv: Recor
     const n = numberOnly(src.short_retry);
     if (Number.isFinite(n) && n >= 0) top.short_retry = Math.min(4, Math.max(0, Math.round(n)));
   }
+  if ("speak_part_chars" in src) {
+    const n = numberOnly(src.speak_part_chars);
+    if (Number.isFinite(n) && n >= 1) top.speak_part_chars = Math.min(600, Math.max(50, Math.round(n)));
+  }
   if ("tail_silence_ms" in src) {
     const n = numberOnly(src.tail_silence_ms);
     if (Number.isFinite(n) && n >= 0) top.tail_silence_ms = Math.min(2000, Math.max(0, Math.round(n)));
@@ -585,6 +589,7 @@ export function renderPage(cfg: any, status: any = {}, ttsList: any[] = [], abou
   const toneTimeoutNow = (() => { const n = Number((c as any).tone_timeout_ms); return Number.isFinite(n) && n > 0 ? Math.round(n) : 8000; })();
   const shortRetryNow = (() => { const n = Number((c as any).short_retry); return Number.isFinite(n) && n >= 0 ? Math.min(4, Math.round(n)) : 0; })();
   const tailSilenceNow = (() => { const n = Number((c as any).tail_silence_ms); return Number.isFinite(n) && n >= 0 ? Math.min(2000, Math.round(n)) : 300; })();
+  const speakPartNow = (() => { const n = Number((c as any).speak_part_chars); return Number.isFinite(n) && n >= 1 ? Math.min(600, Math.max(50, Math.round(n))) : 180; })();
   const fragNow = (() => { const v = (c as any).fragment_interval; if (v === null || v === undefined || v === "") return ""; const n = Number(v); return Number.isFinite(n) && n >= 0 ? String(Math.min(3, n)) : ""; })();
   const toneSourceNow = String((c as any).tone_source_dir || "K:\\GPT-SoVITS\\genshin");
   const tonePromptNow = String((c as any).tone_prompt || TONE_PROMPT_DEFAULT);
@@ -671,6 +676,7 @@ export function renderPage(cfg: any, status: any = {}, ttsList: any[] = [], abou
   <div class="pg-item"><div class="pg-row"><label class="pg-label" for="url">合成地址</label><input type="text" id="url" value="${esc(c.url)}"><p class="pg-hint">默认 http://127.0.0.1:9880，端口要和「引擎」那页的「端口」一致。</p></div></div>
   <div class="pg-item"><div class="pg-row"><label class="pg-label" for="max_chars">每段最多几个字</label><input type="number" id="max_chars" step="10" min="40" max="200" value="${esc(c.max_chars)}"><p class="pg-hint">太长容易读出怪音，一般 110 就够。</p></div></div>
 </div>
+<div class="pg-item"><div class="pg-row"><label class="pg-label" for="speak_part_chars">speak 长文每段字数</label><input type="number" id="speak_part_chars" step="10" min="50" max="600" value="${speakPartNow}"><p class="pg-hint">工具 speak 念长文时按句分段，每段最多这么多字（50–600，默认 180），每段返回一行 [[voice:...]]。和上面「每段最多几个字」（自动念/长文播放用，默认 110）是两回事。</p></div></div>
 </div>
 
 <div class="pg-card">
@@ -1721,6 +1727,7 @@ async function saveAll() {
         tone_model: $("tone_model").value,
       tone_timeout_ms: $("tone_timeout_ms").value,
       short_retry: $("short_retry").value,
+      speak_part_chars: $("speak_part_chars").value,
       tail_silence_ms: $("tail_silence_ms").value,
       fragment_interval: $("fragment_interval").value,
       tone_source_dir: $("tone_source_dir").value,

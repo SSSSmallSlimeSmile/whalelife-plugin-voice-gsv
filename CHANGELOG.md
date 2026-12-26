@@ -1,5 +1,13 @@
 # 变更日志
 
+## 0.8.20
+
+- `speak` 长文分段字数可改：新配置 `speak_part_chars`（50–600，默认 180），「念出来」页「声音」卡片多一个「speak 长文每段字数」输入框；`/save`、sanitize 认这个字段，坏值回 180。和「每段最多几个字」（自动念 / 长文播放的分块，默认 110）不是一回事
+- 语音使用设定（`guide.ts`）写进会话背景：
+  - 去掉「临时轮（`transientContext === true`）就跳过」那道闸——写的是插件里固定的约定文案，不是这一轮抓来的外部资料；以前一轮里先查过资料再 speak 就写不进，要等下一轮
+  - 会话背景里已有这份约定时，speak 的工具结果只留一句「语音使用约定已在本会话背景里（voice-gsv），不再重复贴。」，不再每次附约 900 字全文；写不进（没有 sessions 接口 / 隔离范围 / 等超时）时照旧附全文
+  - `appendContext` 最多等 2 秒，超时不等，也不挡工具
+
 ## 0.8.19
 
 - `voice_send_qq` 回执里的消息 ID 仍显示 `?`（0.8.16 取错了字段）：QQ 插件 `qq.sendMedia` 的回执里没有 `receipts`，消息 ID 在 `parts[0].messageId`。现在先找 `parts` 里带 `messageId` 的那条，再退 `receipts[0].messageId`、`messageId`，最后才是 `?`
