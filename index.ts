@@ -3138,6 +3138,8 @@ export async function apply(ctx: Context) {
 
   // 把嗓子合成好的 WAV 作为 QQ 私聊语音条发出去。私聊回复里的 [[voice:…]] 只在网页里渲染播放器，
   // QQ 端要语音条得走 QQ 插件的出站语音接口（qq.sendMedia 的 voice 段，需要 QQ ≥ 0.23）。
+  // 上一次语音条发送的动作（按 会话|收件人|音频哈希）：结果未知时，同一动作用原参数重试要沿用同一个 actionId。
+  const voiceSendMem = new Map<string, { actionId: string; status: string }>();
   ctx.tools.register({
     name: "voice_send_qq",
     description:
@@ -3173,24 +3175,42 @@ export async function apply(ctx: Context) {
         throw new Error("QQ 插件不支持私聊语音条（要 0.23.0+，且 QQ 接入已启用）");
       const pick = (k: string) => (typeof session?.[k] === "string" ? String(session[k]).trim() : "");
       const peer = pick("peer");
-      const userId = String(args?.userId ?? "").trim() || (peer.startsWith("direct:") ? peer.slice(7) : "") || pick("sender");
-      if (!/^\d{5,12}$/.test(userId)) throw new Error("拿不到收件 QQ 号：当前不是 QQ 私聊会话吧？给 userId");
       const sessionId = pick("id");
       if (!sessionId) throw new Error("缺少会话 id");
-      const actionId = String(args?.actionId ?? "").trim() || `voice-${id.slice(0, 16)}-${Date.now().toString(36)}`;
+      let userId = String(args?.userId ?? "").trim();
+      if (!userId) {
+        // 只在能确认是 QQ 私聊的会话里自动取收件人（channel=qq 且 peer=direct:号码）；其它会话必须显式给 userId。
+        if (pick("channel").toLowerCase() !== "qq" || !/^direct:\d+$/.test(peer))
+          throw new Error("拿不到收件 QQ 号：当前不是可确认的 QQ 私聊会话；要发请显式给 userId");
+        userId = peer.slice(7);
+      }
+      if (!/^\d{5,12}$/.test(userId)) throw new Error("收件 QQ 号无效：给 5–12 位数字的 userId");
+      const memKey = `${sessionId}|${userId}|${id}`;
+      const prevSend = voiceSendMem.get(memKey);
+      let actionId = String(args?.actionId ?? "").trim();
+      let reusedAction = false;
+      if (!actionId) {
+        if (prevSend && prevSend.status === "uncertain") { actionId = prevSend.actionId; reusedAction = true; }
+        else actionId = `voice-${id.slice(0, 16)}-${Date.now().toString(36)}`;
+      }
       const receipt: any = await qq.sendMedia({
         sessionId, userId, actionId,
         ...(session?.personaId ? { personaId: String(session.personaId) } : {}),
         parts: [{ type: "voice", id, mime: "audio/wav", base64: bytes.toString("base64") }],
       }, { signal: ctx.signal });
       const summary = JSON.stringify(receipt ?? null).slice(0, 300);
-      if (receipt?.status === "sent" && receipt?.confirmed === true) {
+      const sentOk = receipt?.status === "sent" && receipt?.confirmed === true;
+      voiceSendMem.delete(memKey);
+      voiceSendMem.set(memKey, { actionId, status: sentOk ? "sent" : receipt?.status === "uncertain" ? "uncertain" : "failed" });
+      while (voiceSendMem.size > 200) voiceSendMem.delete(voiceSendMem.keys().next().value as string);
+      if (sentOk) {
         const parts: any[] = Array.isArray(receipt?.parts) ? receipt.parts : [];
         const mid = parts.find((p: any) => p && p.messageId)?.messageId ?? receipt?.receipts?.[0]?.messageId ?? receipt?.messageId ?? "?";
         return `语音条已发出：${basename(target)} → ${userId}（消息 ID ${mid}，动作 ${actionId}）`;
       }
       if (receipt?.status === "uncertain")
-        return `发送结果未知：${summary}。不要换动作 ID 重发，先用 actionId 查回执。`;
+        return `发送结果未知（动作 ${actionId}${reusedAction ? "，沿用上次结果未知的动作" : ""}）：${summary}。`
+          + `不要换动作 ID 重发：同一动作重试请原样传 actionId:"${actionId}"；不传 actionId 用同样参数再试也会沿用这个动作 ID。`;
       return `没发出去（${receipt?.status ?? "无回执"}）：${summary}`;
     }),
   });
