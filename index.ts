@@ -3136,6 +3136,56 @@ export async function apply(ctx: Context) {
     }),
   });
 
+  // NapCat 的语音条只吃 16 位 PCM 单声道 WAV：24 位 / WAVE_FORMAT_EXTENSIBLE 会被 QQ 插件放行、
+  // 但卡在 pending（结果 unknown），对方收不到。这里把发不了的格式转成 16 位单声道再发；能发的原样不动。
+  function toSendableWav(raw: Buffer): { bytes: Buffer; converted: boolean; note: string } {
+    const bad = (): never => { throw new Error("不是有效的 WAV 文件"); };
+    if (raw.length < 12 || raw.toString("ascii", 0, 4) !== "RIFF" || raw.toString("ascii", 8, 12) !== "WAVE") bad();
+    let fmt: { tag: number; ch: number; rate: number; bits: number } | null = null;
+    let dataOff = -1, dataLen = 0;
+    let p = 12;
+    while (p + 8 <= raw.length) {
+      const id = raw.toString("ascii", p, p + 4);
+      const size = raw.readUInt32LE(p + 4);
+      const body = p + 8;
+      if (id === "fmt " && body + 16 <= raw.length) {
+        let tag = raw.readUInt16LE(body);
+        if (tag === 0xfffe && body + 26 <= raw.length) tag = raw.readUInt16LE(body + 24); // EXTENSIBLE：取子格式
+        fmt = { tag, ch: raw.readUInt16LE(body + 2), rate: raw.readUInt32LE(body + 4), bits: raw.readUInt16LE(body + 14) };
+      } else if (id === "data") {
+        dataOff = body; dataLen = Math.min(size, raw.length - body); break;
+      }
+      p = body + size + (size & 1);
+    }
+    if (!fmt || dataOff < 0 || !fmt.rate) throw new Error("不是有效的 WAV 文件");
+    const f: { tag: number; ch: number; rate: number; bits: number } = fmt;
+    if (f.tag === 1 && f.bits === 16 && f.ch === 1) return { bytes: raw, converted: false, note: "" };
+    if ((f.tag !== 1 && f.tag !== 3) || ![16, 24, 32].includes(f.bits) || f.ch < 1 || f.ch > 8)
+      throw new Error(`这个 WAV 是格式 ${f.tag} / ${f.bits} 位 / ${f.ch} 声道，转不成 16 位 PCM`);
+    const { ch, bits } = f;
+    const bps = bits / 8;
+    const frames = Math.floor(dataLen / (bps * ch));
+    if (!frames) throw new Error("WAV 里没有音频数据");
+    const out = Buffer.alloc(44 + frames * 2);
+    const read = (off: number): number => {
+      if (f.tag === 3) return raw.readFloatLE(off);
+      if (bits === 16) return raw.readInt16LE(off) / 32768;
+      if (bits === 24) return raw.readIntLE(off, 3) / 8388608;
+      return raw.readInt32LE(off) / 2147483648;
+    };
+    for (let i = 0; i < frames; i++) {
+      let sum = 0;
+      for (let c = 0; c < ch; c++) sum += read(dataOff + (i * ch + c) * bps);
+      const v = Math.max(-1, Math.min(1, sum / ch));
+      out.writeInt16LE(Math.max(-32768, Math.min(32767, Math.round(v * 32767))), 44 + i * 2);
+    }
+    out.write("RIFF", 0, "ascii"); out.writeUInt32LE(36 + frames * 2, 4); out.write("WAVE", 8, "ascii");
+    out.write("fmt ", 12, "ascii"); out.writeUInt32LE(16, 16); out.writeUInt16LE(1, 20); out.writeUInt16LE(1, 22);
+    out.writeUInt32LE(f.rate, 24); out.writeUInt32LE(f.rate * 2, 28); out.writeUInt16LE(2, 32); out.writeUInt16LE(16, 34);
+    out.write("data", 36, "ascii"); out.writeUInt32LE(frames * 2, 40);
+    return { bytes: out, converted: true, note: `原文件 ${bits} 位/${ch} 声道，已转 16 位单声道再发` };
+  }
+
   // 把嗓子合成好的 WAV 作为 QQ 私聊语音条发出去。私聊回复里的 [[voice:…]] 只在网页里渲染播放器，
   // QQ 端要语音条得走 QQ 插件的出站语音接口（qq.sendMedia 的 voice 段，需要 QQ ≥ 0.23）。
   // 上一次语音条发送的动作（按 会话|收件人|音频哈希）：结果未知时，同一动作用原参数重试要沿用同一个 actionId。
@@ -3145,7 +3195,7 @@ export async function apply(ctx: Context) {
     description:
       "把嗓子合成好的 WAV 作为 QQ 私聊语音条发给当前好友（QQ 插件的语音出站接口；需要 QQ ≥ 0.23 且会话有完全权限）。"
       + "默认发给当前私聊会话的好友，也可给 userId 指定。返回 QQ 的真实发送回执：status=sent 且 confirmed=true 才算确认发出；"
-      + "结果未知时不要换 actionId 重发。",
+      + "结果未知时不要换 actionId 重发。不是 16 位 PCM 单声道的 WAV（24 位、EXTENSIBLE、多声道等）会自动转成 16 位单声道再发。",
     schema: {
       type: "object",
       properties: {
@@ -3166,9 +3216,9 @@ export async function apply(ctx: Context) {
       const st = statSync(target);
       if (!st.isFile()) throw new Error("不是文件");
       if (st.size > 25 * 1024 * 1024) throw new Error("语音超过 25 MiB，QQ 语音条发不了");
-      const bytes = await readFile(target);
-      if (bytes.length < 12 || bytes.toString("ascii", 0, 4) !== "RIFF" || bytes.toString("ascii", 8, 12) !== "WAVE")
-        throw new Error("不是有效的 WAV 文件");
+      const rawBytes = await readFile(target);
+      const wav = toSendableWav(rawBytes);
+      const bytes = wav.bytes;
       const id = createHash("sha256").update(bytes).digest("hex");
       const qq: any = (ctx as any).get?.("qq");
       if (!qq || qq.outboundVoiceApiVersion !== "1.0.0")
@@ -3206,7 +3256,7 @@ export async function apply(ctx: Context) {
       if (sentOk) {
         const parts: any[] = Array.isArray(receipt?.parts) ? receipt.parts : [];
         const mid = parts.find((p: any) => p && p.messageId)?.messageId ?? receipt?.receipts?.[0]?.messageId ?? receipt?.messageId ?? "?";
-        return `语音条已发出：${basename(target)} → ${userId}（消息 ID ${mid}，动作 ${actionId}）`;
+        return `语音条已发出：${basename(target)} → ${userId}（消息 ID ${mid}，动作 ${actionId}${wav.converted ? "，" + wav.note : ""}）`;
       }
       if (receipt?.status === "uncertain")
         return `发送结果未知（动作 ${actionId}${reusedAction ? "，沿用上次结果未知的动作" : ""}）：${summary}。`
