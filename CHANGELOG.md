@@ -1,5 +1,12 @@
 # 变更日志
 
+## 0.8.17
+
+- 新增 `guide.ts`「语音使用设定」：调用 `speak` 时自动附在工具结果末尾，并用 `ctx.sessions.appendContext` 写进当前会话背景（稳定键 `voice-gsv-speak-guide-…`，内容变了键跟着变），换模型 / 换人格也照这些约定来：对方明确要求「用语音说 / 读 / 讲 / 念 / 发条语音 / 语音回复」时必须真调工具；只把返回的 `[[voice:...]]` 原样贴进回复；绝不许把调用写成文字（`speak(text="…", voice="…")`、`mouth_say(...)`、`voice_send_qq(...)` 之类）；QQ 里 `play:false`、text ≤ 200 字只放台词本身
+- `speak` 工具说明补全：明确「必须调用、不许把调用写成文字、QQ 里 play 设 false、text 最多 200 字挑重点」
+- `voice-clean.ts` 新增三个可复用纯函数：`takeLiteralVoiceCalls`（从回复里摘出写成文字的假工具调用，返回删掉后的正文和里面的 text/voice）、`speechTextForVoice`（整理成适合念的 text）、`parseVoiceRequest`（识别「用语音说 / 读一下 X」「发条语音，说晚安」）；`cleanReply` 先清假工具调用，`removed` 多一项 `calls`
+- `voice_clean` 工具、`/api/clean`、设置页「清洗」结果同步显示「假工具调用 N 处」；渠道插件（QQ 群 / 私聊）可在发送前用 `takeLiteralVoiceCalls` 删掉假调用，并拿里面的 `text` 真去合成一条语音——嗓子自己只提供规则与纯函数，不改回复
+
 ## 0.8.16
 
 - `voice_send_qq` 回执里的消息 ID 之前取错了字段（显示成 `?`）：改从 `receipts[0].messageId` 取，取不到再退 `messageId`、最后才是 `?`

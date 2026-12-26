@@ -64,14 +64,119 @@ export function normalizeVoicePolicy(raw: any, base: VoicePolicy = POLICY_DEFAUL
 
 export type CleanResult = {
   text: string;
-  removed: { markers: number; stage: number; hooks: number };
+  removed: { markers: number; stage: number; hooks: number; calls: number };
 };
 
 const VOICE_MARKER_RE = /\[\[\s*voice\s*[:：][^\]\n]*\]?\]?/gi;
 const VOICE_MARKER_RE2 = /[\[【]\s*voice\s*[:：][^\]】\n]*[\]】]?/gi;
 const ANGLE_VOICE_RE = /[*_~`]*[<＜]\s*voice\b[^>＞\n]*[>＞][*_~`]*/gi;
+const MODEL_SPECIAL_TOKEN_RE = /<\/?\|?(?:channel|thought|thinking|think|start_of_turn|end_of_turn|turn|im_start|im_end|assistant|system|user|tool_call|tool_response)\|?>/gi;
 const CJK_RE = /[\u4e00-\u9fff]/;
 const STAGE_RE = /[（(]([^（）()\n]{1,80})[）)]/g;
+
+// ── 写成文字的假工具调用（speak(text="…", voice="…")）与语音指令（用语音说 / 读…） ───────────
+// 模型有时不真正调用工具，而是把调用写成正文发出去；渠道插件发消息前应当用这里把它删掉，
+// 并拿括号里的 text 真去合成一条语音（QQ 群/私聊插件就是按这套接的）。
+
+const LITERAL_CALL_RE = /\b(speak|mouth_say|voice_send_qq)\s*\(/gi;
+const LITERAL_ARG_RE = /(?:^|[\s,，])(text|voice)\s*[:=]\s*(?:"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)'|“([^”]*)”|「([^」]*)」|([^,，)\s]+))/gi;
+
+export type LiteralVoiceCall = { name: string; text: string; voice: string };
+
+/** 从一段回复里摘出写成文字的假工具调用（speak(text="…", voice="…") 等），返回删掉它们后的正文和调用列表。 */
+export function takeLiteralVoiceCalls(value: string): { text: string; calls: LiteralVoiceCall[] } {
+  const src = String(value ?? "");
+  const calls: LiteralVoiceCall[] = [];
+  let out = "";
+  let cursor = 0;
+  LITERAL_CALL_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = LITERAL_CALL_RE.exec(src))) {
+    const argStart = m.index + m[0].length;
+    // 找配对的右括号；括号里可以换行，但不跨空行，最多 600 字。找不到右括号就吃到行尾。
+    let depth = 1;
+    let quote = "";
+    let end = -1;
+    for (let i = argStart; i < src.length && i - argStart <= 600; i += 1) {
+      const ch = src[i];
+      if (quote) {
+        if (ch === "\\") { i += 1; continue; }
+        if (ch === quote) quote = "";
+        continue;
+      }
+      if (ch === '"' || ch === "'" || ch === "“" || ch === "「") {
+        quote = ch === "“" ? "”" : ch === "「" ? "」" : ch;
+        continue;
+      }
+      if (ch === "(") depth += 1;
+      else if (ch === ")") {
+        depth -= 1;
+        if (!depth) { end = i; break; }
+      } else if (ch === "\n" && /^\s*$/.test(src.slice(src.lastIndexOf("\n", i - 1) + 1, i))) break;
+    }
+    if (end < 0) {
+      const nl = src.indexOf("\n", argStart);
+      end = nl < 0 ? src.length : nl;
+    }
+    const args = src.slice(argStart, end);
+    // 不像调用参数（没有 text= / voice= 也没有引号开头）就原样留着，别误删正常文字。
+    if (!/(?:text|voice)\s*[:=]/i.test(args) && !/^["'“「]/.test(args.trim())) continue;
+    const picked = { text: "", voice: "" };
+    LITERAL_ARG_RE.lastIndex = 0;
+    let am: RegExpExecArray | null;
+    while ((am = LITERAL_ARG_RE.exec(args))) {
+      const key = am[1].toLowerCase() as "text" | "voice";
+      if (picked[key]) continue;
+      picked[key] = String(am[2] ?? am[3] ?? am[4] ?? am[5] ?? am[6] ?? "").replace(/\\(["'\\])/g, "$1").trim();
+    }
+    calls.push({ name: String(m[1]).toLowerCase(), text: picked.text, voice: picked.voice });
+    out += src.slice(cursor, m.index);
+    cursor = end < src.length ? end + 1 : end;
+    LITERAL_CALL_RE.lastIndex = cursor;
+  }
+  if (!calls.length) return { text: src, calls };
+  out += src.slice(cursor);
+  return { text: out.replace(/[ \t]+\n/g, "\n").replace(/[ \t]{2,}/g, " ").replace(/\n{3,}/g, "\n\n").trim(), calls };
+}
+
+/** 把一段回复整理成适合念出来的 text：去标记、去假调用、去 markdown / 链接 / 表情，最多 max 字（默认 200）。 */
+export function speechTextForVoice(value: string, max = 200): string {
+  let s = String(value ?? "").replace(MODEL_SPECIAL_TOKEN_RE, "");
+  s = s.replace(/```[\s\S]*?```/g, " ").replace(/`([^`]*)`/g, "$1").replace(/https?:\/\/\S+/gi, " ");
+  s = takeLiteralVoiceCalls(s).text;
+  s = s.replace(/[*_#>~|]/g, " ").replace(/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/gu, "");
+  s = s.replace(/\[\s*voice\s*[:：][^\]]*\]?\]?/gi, " ").replace(/\s+/g, " ").trim();
+  const chars = Array.from(s);
+  if (chars.length <= max) return s;
+  const slice = chars.slice(0, max).join("");
+  const cut = Math.max(slice.lastIndexOf("。"), slice.lastIndexOf("！"), slice.lastIndexOf("？"), slice.lastIndexOf("；"), slice.lastIndexOf("，"));
+  return cut >= Math.floor(max * 0.6) ? slice.slice(0, cut + 1) : slice.trimEnd();
+}
+
+const VOICE_CMD_RE = /(?:用|拿)?语音\s*(?:读|说|讲|念|回复|回|发送|发)|发\s*(?:条|句|个|一段)?\s*语音/;
+const VOICE_NEG_RE = /(?:别|不要|不用|不想|不许|不准|禁止|甭)[^，。,.!?！？]{0,4}$/;
+const VOICE_TAIL_WORDS = new Set(["给我", "给我听", "给我听听", "听听", "听", "吧", "呗", "啊", "呀", "哦", "来", "一下", "下", "看", "看看", "说", "读", "念", "我", "他", "她", "它", "咱们", "大家"]);
+
+/** 识别「用语音说 X」「用语音读一下 X」「发条语音，说晚安」「语音回复」这类语音指令；不是指令返回 null。 */
+export function parseVoiceRequest(input: string): { text: string } | null {
+  const raw = String(input ?? "");
+  const m = VOICE_CMD_RE.exec(raw);
+  if (!m) return null;
+  const before = raw.slice(Math.max(0, m.index - 8), m.index);
+  if (VOICE_NEG_RE.test(before)) return null;
+  let rest = raw.slice(m.index + m[0].length).replace(/^[\s,，。、:：;；~～!！?？\-—]+/, "");
+  if (/^(?:了|吗|呢|么|没|过|的|吧)/.test(rest)) return null;
+  for (let i = 0; i < 5; i += 1) {
+    const next = rest.replace(/^(?:一下|一句|一条|一声|一遍|一讲|一段|一个|个|句|声|说声|说说|讲讲|读读|念念|帮我|给我|请你?|再|来|把|这(?:段|句|些)?|那(?:段|句|些)?)\s*/, "");
+    if (next === rest) break;
+    rest = next;
+  }
+  rest = rest.replace(/^[\s,，。、:：;；~～!！?？\-—]+/, "").trim();
+  if (/^(?:唱|首歌|一首歌|唱歌)/.test(rest)) return null;
+  if (VOICE_TAIL_WORDS.has(rest) || /^(?:刚才那(?:段|句)|上面(?:那|这)?(?:段|句|些)?|那(?:段|句)|这(?:段|句))$/.test(rest)) rest = "";
+  if (Array.from(rest).length > 400) rest = Array.from(rest).slice(0, 400).join("");
+  return { text: rest };
+}
 
 /** 去掉 [[voice:...]] / [voice:...] / 【voice:...】 / <voice:...> 这类标记。 */
 export function cleanText(text: string): { text: string; removed: number } {
@@ -184,15 +289,16 @@ export function stripTrailingHook(text: string, maxRemove = 3): { text: string; 
   return { text: s, removed };
 }
 
-/** 三步全做：去语音标记 → 去括号描写 → 去结尾钩子。 */
+/** 四步全做：去写成文字的假工具调用 → 去语音标记 → 去括号描写 → 去结尾钩子。 */
 export function cleanReply(text: string): CleanResult {
   const raw = String(text ?? "");
-  const a = cleanText(raw);
+  const l = takeLiteralVoiceCalls(raw);
+  const a = cleanText(l.text);
   const b = stripStageDirections(a.text);
   const c = stripTrailingHook(b.text);
   return {
     text: c.text,
-    removed: { markers: a.removed, stage: b.removed, hooks: c.removed },
+    removed: { markers: a.removed, stage: b.removed, hooks: c.removed, calls: l.calls.length },
   };
 }
 
