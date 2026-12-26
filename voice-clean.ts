@@ -139,15 +139,16 @@ export function takeLiteralVoiceCalls(value: string): { text: string; calls: Lit
   return { text: out.replace(/[ \t]+\n/g, "\n").replace(/[ \t]{2,}/g, " ").replace(/\n{3,}/g, "\n\n").trim(), calls };
 }
 
-/** 把一段回复整理成适合念出来的 text：去标记、去假调用、去 markdown / 链接 / 表情，最多 max 字（默认 200）。 */
-export function speechTextForVoice(value: string, max = 200): string {
+/** 把一段回复整理成适合念出来的 text：去标记、去假调用、去 markdown / 链接 / 表情。
+ *  默认不截断（字数不限）；传了 max 才按 max 字在句末截断。 */
+export function speechTextForVoice(value: string, max = Infinity): string {
   let s = String(value ?? "").replace(MODEL_SPECIAL_TOKEN_RE, "");
   s = s.replace(/```[\s\S]*?```/g, " ").replace(/`([^`]*)`/g, "$1").replace(/https?:\/\/\S+/gi, " ");
   s = takeLiteralVoiceCalls(s).text;
   s = s.replace(/[*_#>~|]/g, " ").replace(/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/gu, "");
   s = s.replace(/\[\s*voice\s*[:：][^\]]*\]?\]?/gi, " ").replace(/\s+/g, " ").trim();
   const chars = Array.from(s);
-  if (chars.length <= max) return s;
+  if (!Number.isFinite(max) || chars.length <= max) return s;
   const slice = chars.slice(0, max).join("");
   const cut = Math.max(slice.lastIndexOf("。"), slice.lastIndexOf("！"), slice.lastIndexOf("？"), slice.lastIndexOf("；"), slice.lastIndexOf("，"));
   return cut >= Math.floor(max * 0.6) ? slice.slice(0, cut + 1) : slice.trimEnd();
@@ -174,7 +175,6 @@ export function parseVoiceRequest(input: string): { text: string } | null {
   rest = rest.replace(/^[\s,，。、:：;；~～!！?？\-—]+/, "").trim();
   if (/^(?:唱|首歌|一首歌|唱歌)/.test(rest)) return null;
   if (VOICE_TAIL_WORDS.has(rest) || /^(?:刚才那(?:段|句)|上面(?:那|这)?(?:段|句|些)?|那(?:段|句)|这(?:段|句))$/.test(rest)) rest = "";
-  if (Array.from(rest).length > 400) rest = Array.from(rest).slice(0, 400).join("");
   return { text: rest };
 }
 

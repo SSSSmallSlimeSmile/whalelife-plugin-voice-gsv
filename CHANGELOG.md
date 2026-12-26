@@ -1,5 +1,11 @@
 # 变更日志
 
+## 0.8.18
+
+- `speak` 字数不限：去掉 text 的 200 字截断；超过约 180 字（约 50 秒，QQ 单条语音条放得下）按句用 `splitForSpeech` 自动分段，逐段合成，工具结果返回多行 `[[voice:路径]]`（每段一行，页面/QQ 都会按行依次处理），不再要求模型摘要删减
+- `guide.ts` 语音使用设定、`speak` 工具说明、`plugin.yaml` 同步：明确「对方让读多长就整段原样放进 text，不要摘要删减；返回的几行 `[[voice:...]]` 全部原样贴进回复」
+- `voice-clean.ts`：`speechTextForVoice` 默认不再截断（`max = Infinity`，传 max 才按 max 截）；`parseVoiceRequest` 去掉 400 字上限
+
 ## 0.8.17
 
 - 新增 `guide.ts`「语音使用设定」：调用 `speak` 时自动附在工具结果末尾，并用 `ctx.sessions.appendContext` 写进当前会话背景（稳定键 `voice-gsv-speak-guide-…`，内容变了键跟着变），换模型 / 换人格也照这些约定来：对方明确要求「用语音说 / 读 / 讲 / 念 / 发条语音 / 语音回复」时必须真调工具；只把返回的 `[[voice:...]]` 原样贴进回复；绝不许把调用写成文字（`speak(text="…", voice="…")`、`mouth_say(...)`、`voice_send_qq(...)` 之类）；QQ 里 `play:false`、text ≤ 200 字只放台词本身
