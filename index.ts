@@ -2946,6 +2946,9 @@ export async function apply(ctx: Context) {
   /** 把语音使用设定写进当前会话背景：换模型/换人格也自动带着这些约定。尽力而为，失败不挡工具。 */
   // 已经写过背景的会话（本进程内记住），免得每次 speak 都去排队读一次会话。
   const speakGuideSaved = new Set<string>();
+  // 写背景失败过的会话 → 上次失败的时刻；60 秒内不再重试（免得每次 speak 都白等 2 秒）。
+  const speakGuideMiss = new Map<string, number>();
+  const SPEAK_GUIDE_RETRY_MS = 60000;
   /** 把语音使用设定写进当前会话背景：换模型/换人格也自动带着这些约定。尽力而为，失败不挡工具。
    *  返回会话背景里是否已有这份约定（有的话工具结果就不再重复贴全文）。 */
   const rememberSpeakGuide = async (session: any): Promise<boolean> => {
@@ -2956,16 +2959,40 @@ export async function apply(ctx: Context) {
       if (!sessionId || !persona) return false;
       const memo = sessionId + "|" + persona;
       if (speakGuideSaved.has(memo)) return true;
+      const missed = speakGuideMiss.get(memo);
+      if (missed !== undefined && Date.now() - missed < SPEAK_GUIDE_RETRY_MS) return false;
       const sessions = (ctx as any).sessions;
       if (typeof sessions?.appendContext !== "function") return false;
       // 写背景走宿主的存储队列，最多等 2 秒：慢或卡住就不等它，照旧在结果里附全文。
       // 临时轮（transientContext）也照写：写的是插件里固定的约定文案，不是这一轮抓来的外部资料。
-      const receipt = await Promise.race([
-        Promise.resolve(sessions.appendContext({ sessionId, persona, key: SPEAK_GUIDE_KEY, parts: [SPEAK_GUIDE], author: "plugin" })),
-        new Promise<null>((resolve) => setTimeout(() => resolve(null), 2000)),
-      ]).catch(() => null);
-      if (!receipt || !(receipt as any).id) return false;
+      let timer: any = null;
+      let error: any = null;
+      const receipt: any = await Promise.race([
+        Promise.resolve(sessions.appendContext({ sessionId, persona, key: SPEAK_GUIDE_KEY, parts: [SPEAK_GUIDE], author: "plugin" }))
+          .catch((e: any) => { error = e; return null; }),
+        new Promise<null>((resolve) => { timer = setTimeout(() => resolve(null), 2000); }),
+      ]).finally(() => { if (timer) clearTimeout(timer); });
+      if (error && error.code === "CONTEXT_KEY_CONFLICT") {
+        // 背景里已有同一稳定键、但内容不同（guide 文案改过）：约定在背景里，只是旧一版；不再反复贴全文。
+        speakGuideSaved.add(memo);
+        speakGuideMiss.delete(memo);
+        return true;
+      }
+      if (!receipt || !receipt.id) {
+        // 失败或超时：记下时刻，60 秒内不再重试（这段时间照旧在结果里附全文）。
+        speakGuideMiss.set(memo, Date.now());
+        if (speakGuideMiss.size > 200) {
+          const oldest = speakGuideMiss.keys().next().value;
+          if (oldest !== undefined) speakGuideMiss.delete(oldest);
+        }
+        return false;
+      }
+      speakGuideMiss.delete(memo);
       speakGuideSaved.add(memo);
+      if (speakGuideSaved.size > 500) {
+        const oldest = speakGuideSaved.values().next().value;
+        if (oldest !== undefined) speakGuideSaved.delete(oldest);
+      }
       return true;
     } catch {
       /* ignore */
