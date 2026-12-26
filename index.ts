@@ -3089,8 +3089,10 @@ export async function apply(ctx: Context) {
         parts: [{ type: "voice", id, mime: "audio/wav", base64: bytes.toString("base64") }],
       }, { signal: ctx.signal });
       const summary = JSON.stringify(receipt ?? null).slice(0, 300);
-      if (receipt?.status === "sent" && receipt?.confirmed === true)
-        return `语音条已发出：${basename(target)} → ${userId}（消息 ID ${receipt?.messageId ?? "?"}，动作 ${actionId}）`;
+      if (receipt?.status === "sent" && receipt?.confirmed === true) {
+        const mid = receipt?.receipts?.[0]?.messageId ?? receipt?.messageId ?? "?";
+        return `语音条已发出：${basename(target)} → ${userId}（消息 ID ${mid}，动作 ${actionId}）`;
+      }
       if (receipt?.status === "uncertain")
         return `发送结果未知：${summary}。不要换动作 ID 重发，先用 actionId 查回执。`;
       return `没发出去（${receipt?.status ?? "无回执"}）：${summary}`;

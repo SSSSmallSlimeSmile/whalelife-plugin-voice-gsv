@@ -1,5 +1,9 @@
 # 变更日志
 
+## 0.8.16
+
+- `voice_send_qq` 回执里的消息 ID 之前取错了字段（显示成 `?`）：改从 `receipts[0].messageId` 取，取不到再退 `messageId`、最后才是 `?`
+
 ## 0.8.15
 
 - 新增工具 `voice_send_qq`：把嗓子 data 目录下的 WAV 作为 QQ 私聊语音条发出去（走 QQ 插件 `qq.sendMedia` 的 voice 段，需 QQ ≥ 0.23 / 出站语音接口 1.0.0）。只认嗓子 data 目录里的 WAV、≤25 MiB；返回真实回执（sent + confirmed 才算发出），结果未知时不要换 actionId 重发
