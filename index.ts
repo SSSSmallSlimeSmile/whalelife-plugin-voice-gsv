@@ -3135,7 +3135,8 @@ export async function apply(ctx: Context) {
       }, { signal: ctx.signal });
       const summary = JSON.stringify(receipt ?? null).slice(0, 300);
       if (receipt?.status === "sent" && receipt?.confirmed === true) {
-        const mid = receipt?.receipts?.[0]?.messageId ?? receipt?.messageId ?? "?";
+        const parts: any[] = Array.isArray(receipt?.parts) ? receipt.parts : [];
+        const mid = parts.find((p: any) => p && p.messageId)?.messageId ?? receipt?.receipts?.[0]?.messageId ?? receipt?.messageId ?? "?";
         return `语音条已发出：${basename(target)} → ${userId}（消息 ID ${mid}，动作 ${actionId}）`;
       }
       if (receipt?.status === "uncertain")

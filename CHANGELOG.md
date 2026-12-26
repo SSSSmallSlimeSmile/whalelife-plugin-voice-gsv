@@ -1,5 +1,9 @@
 # 变更日志
 
+## 0.8.19
+
+- `voice_send_qq` 回执里的消息 ID 仍显示 `?`（0.8.16 取错了字段）：QQ 插件 `qq.sendMedia` 的回执里没有 `receipts`，消息 ID 在 `parts[0].messageId`。现在先找 `parts` 里带 `messageId` 的那条，再退 `receipts[0].messageId`、`messageId`，最后才是 `?`
+
 ## 0.8.18
 
 - `speak` 字数不限：去掉 text 的 200 字截断；超过约 180 字（约 50 秒，QQ 单条语音条放得下）按句用 `splitForSpeech` 自动分段，逐段合成，工具结果返回多行 `[[voice:路径]]`（每段一行，页面/QQ 都会按行依次处理），不再要求模型摘要删减
