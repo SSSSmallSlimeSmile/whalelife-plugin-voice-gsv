@@ -11,8 +11,9 @@ import { once } from "node:events";
 import { existsSync, openSync, readSync, closeSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { mkdir, writeFile, open, readdir, readFile, readlink, stat, rename, lstat, realpath, unlink } from "node:fs/promises";
 import { createConnection } from "node:net";
+import { createHash } from "node:crypto";
 import { request } from "node:http";
-import { join, dirname, basename, resolve } from "node:path";
+import { join, dirname, basename, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { readBody, renderPage, sanitize, mdToHtml, TONE_PROMPT_DEFAULT, TONE_PROMPT_SEGMENTS_DEFAULT, TONE_PROMPT_SOURCE_DEFAULT, SEMI_WORDS_DEFAULT } from "./ui.ts";
 import { probeVoices } from "./voices.ts";
@@ -3037,6 +3038,62 @@ export async function apply(ctx: Context) {
         if (queue.length) pump();
       }
       return `已播放：${text.slice(0, 40)}${text.length > 40 ? "…" : ""}\n把下面这行原样放进回复就能在页面里播放：\n[[voice:${file}]]${warn ? "\n注意：" + warn : ""}${pendingNote}`;
+    }),
+  });
+
+  // 把嗓子合成好的 WAV 作为 QQ 私聊语音条发出去。私聊回复里的 [[voice:…]] 只在网页里渲染播放器，
+  // QQ 端要语音条得走 QQ 插件的出站语音接口（qq.sendMedia 的 voice 段，需要 QQ ≥ 0.23）。
+  ctx.tools.register({
+    name: "voice_send_qq",
+    description:
+      "把嗓子合成好的 WAV 作为 QQ 私聊语音条发给当前好友（QQ 插件的语音出站接口；需要 QQ ≥ 0.23 且会话有完全权限）。"
+      + "默认发给当前私聊会话的好友，也可给 userId 指定。返回 QQ 的真实发送回执：status=sent 且 confirmed=true 才算确认发出；"
+      + "结果未知时不要换 actionId 重发。",
+    schema: {
+      type: "object",
+      properties: {
+        path: { type: "string", description: "WAV 完整路径（只认嗓子 data 目录下的文件）" },
+        userId: { type: "string", description: "可选：收件人 QQ 号，省略用当前私聊会话的发送者" },
+        actionId: { type: "string", description: "可选：稳定动作 ID；同一个动作重试保持同一个 ID" },
+      },
+      required: ["path"],
+    },
+    danger: "ask",
+    run: safe(async (args: any, session: any) => {
+      const raw = String(args?.path ?? "").trim();
+      if (!raw) throw new Error("缺少语音路径");
+      const target = resolve(raw);
+      const dataRoot = resolve(HERE, "data");
+      if (!(target === dataRoot || target.startsWith(dataRoot + sep))) throw new Error("路径不在允许范围（只认嗓子 data 目录里的文件）");
+      if (!/\.wav$/i.test(target)) throw new Error("只发 WAV 语音（QQ 语音条要 WAV）");
+      const st = statSync(target);
+      if (!st.isFile()) throw new Error("不是文件");
+      if (st.size > 25 * 1024 * 1024) throw new Error("语音超过 25 MiB，QQ 语音条发不了");
+      const bytes = await readFile(target);
+      if (bytes.length < 12 || bytes.toString("ascii", 0, 4) !== "RIFF" || bytes.toString("ascii", 8, 12) !== "WAVE")
+        throw new Error("不是有效的 WAV 文件");
+      const id = createHash("sha256").update(bytes).digest("hex");
+      const qq: any = (ctx as any).get?.("qq");
+      if (!qq || qq.outboundVoiceApiVersion !== "1.0.0")
+        throw new Error("QQ 插件不支持私聊语音条（要 0.23.0+，且 QQ 接入已启用）");
+      const pick = (k: string) => (typeof session?.[k] === "string" ? String(session[k]).trim() : "");
+      const peer = pick("peer");
+      const userId = String(args?.userId ?? "").trim() || (peer.startsWith("direct:") ? peer.slice(7) : "") || pick("sender");
+      if (!/^\d{5,12}$/.test(userId)) throw new Error("拿不到收件 QQ 号：当前不是 QQ 私聊会话吧？给 userId");
+      const sessionId = pick("id");
+      if (!sessionId) throw new Error("缺少会话 id");
+      const actionId = String(args?.actionId ?? "").trim() || `voice-${id.slice(0, 16)}-${Date.now().toString(36)}`;
+      const receipt: any = await qq.sendMedia({
+        sessionId, userId, actionId,
+        ...(session?.personaId ? { personaId: String(session.personaId) } : {}),
+        parts: [{ type: "voice", id, mime: "audio/wav", base64: bytes.toString("base64") }],
+      }, { signal: ctx.signal });
+      const summary = JSON.stringify(receipt ?? null).slice(0, 300);
+      if (receipt?.status === "sent" && receipt?.confirmed === true)
+        return `语音条已发出：${basename(target)} → ${userId}（消息 ID ${receipt?.messageId ?? "?"}，动作 ${actionId}）`;
+      if (receipt?.status === "uncertain")
+        return `发送结果未知：${summary}。不要换动作 ID 重发，先用 actionId 查回执。`;
+      return `没发出去（${receipt?.status ?? "无回执"}）：${summary}`;
     }),
   });
 

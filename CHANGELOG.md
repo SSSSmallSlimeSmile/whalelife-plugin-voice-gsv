@@ -1,5 +1,9 @@
 # 变更日志
 
+## 0.8.15
+
+- 新增工具 `voice_send_qq`：把嗓子 data 目录下的 WAV 作为 QQ 私聊语音条发出去（走 QQ 插件 `qq.sendMedia` 的 voice 段，需 QQ ≥ 0.23 / 出站语音接口 1.0.0）。只认嗓子 data 目录里的 WAV、≤25 MiB；返回真实回执（sent + confirmed 才算发出），结果未知时不要换 actionId 重发
+
 ## 0.8.14
 
 - 「语音规则」新增「回复禁止掺英文」（`voice_policy.no_english`，默认关）：开着时「清洗并判断」和 `voice_clean` 工具会把正文里夹的英文单词、整句英文删掉（删光补一句中文兜底）；用户这轮明确要英文时保留。只影响清洗，不拦发送
