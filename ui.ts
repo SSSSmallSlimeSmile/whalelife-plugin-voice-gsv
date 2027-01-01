@@ -447,7 +447,7 @@ const ABOUT_STYLE = `
 .about-md hr{border:none;border-top:1px solid rgba(127,127,127,.25);margin:18px 0}
 `;
 
-export function mdToHtml(md: string): string {
+export function mdToHtml(md: string, kan?: Buffer): string {
   const esc = (x: string) => String(x).replace(/[&<>"]/g, (ch) => (ch === "&" ? "&amp;" : ch === "<" ? "&lt;" : ch === ">" ? "&gt;" : "&quot;"));
   const inline = (x: string) =>
     esc(x)
@@ -473,7 +473,14 @@ export function mdToHtml(md: string): string {
     const hm = /^(#{1,4})\s+(.*)$/.exec(line);
     if (hm) {
       const n = hm[1].length;
-      out.push("<h" + n + ">" + inline(hm[2]) + "</h" + n + ">");
+      // 仅识别仓库标题的本地头像，其他 Markdown 仍按原规则转义。
+      const marker = '<img src="./kan.png" width="64" height="64" align="middle" alt="勘"> ';
+      const withKan = n === 1 && hm[2].startsWith(marker);
+      const avatar = withKan && kan?.length
+        ? '<img src="data:image/png;base64,' + kan.toString("base64") + '" width="48" height="48" style="vertical-align:middle" alt="勘"> '
+        : "";
+      const title = withKan ? hm[2].slice(marker.length) : hm[2];
+      out.push("<h" + n + ">" + avatar + inline(title) + "</h" + n + ">");
       i++;
       continue;
     }

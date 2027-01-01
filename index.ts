@@ -3411,7 +3411,10 @@ export async function apply(ctx: Context) {
       // 状态栏显示绑定目标，监听地址表单仍保留本机启动配置。
       let aboutHtml = "";
       try {
-        aboutHtml = mdToHtml(readFileSync(join(HERE, "README.md"), "utf8"));
+        const readme = readFileSync(join(HERE, "README.md"), "utf8");
+        let kan: Buffer | undefined;
+        try { kan = readFileSync(join(HERE, "kan.png")); } catch { /* 头像可选，仍显示教程正文。 */ }
+        aboutHtml = mdToHtml(readme, kan);
       } catch (error: any) {
         ctx.logger?.warn?.(`嗓子设置页：读不到 README.md：${String(error?.message ?? error)}`);
       }

@@ -1,4 +1,4 @@
-# 嗓子（voice-gsv）
+# <img src="./kan.png" width="64" height="64" align="middle" alt="勘"> 嗓子（voice-gsv）
 
 在本机把文字念出来：启动 gsv.cpp 引擎、合成单句、播放，或者让回复自动念。
 
