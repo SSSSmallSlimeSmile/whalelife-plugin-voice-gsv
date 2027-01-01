@@ -3055,6 +3055,109 @@ export async function apply(ctx: Context) {
     },
   });
 
+  // ---- 嗓子：语音任务回执 + 防复读 ----
+  // 接到语音任务后、合成语音前，先在当前 QQ 聊天里回一句「收到，这就用语音说：xxx」；同一轮只回一次，不跟着复读。
+  const voiceNorm = (s: string) => String(s || "").toLowerCase()
+    .replace(/\[\[\s*voice\s*[:：][^\]]*\]\]/gi, "")
+    .replace(/[\s，,。.！!？?；;：:、…~～"'“”‘’（）()【】\[\]《》<>—\-_=*#]/g, "");
+  const voiceGrams = (n: string) => {
+    const set = new Set<string>();
+    const chars = Array.from(n);
+    for (let i = 0; i < chars.length - 1; i++) set.add(chars[i] + chars[i + 1]);
+    return set;
+  };
+  const voiceOverlap = (a: Set<string>, b: Set<string>) => {
+    if (!a.size || !b.size) return 0;
+    let hit = 0;
+    for (const g of a) if (b.has(g)) hit++;
+    return hit / (a.size + b.size - hit);
+  };
+  const voiceClip = (s: string, n = 24) => {
+    const chars = Array.from(s.replace(/\s+/g, " ").trim());
+    return chars.length > n ? chars.slice(0, n).join("") + "…" : chars.join("");
+  };
+  /** 语音文本自身防复读：折叠相邻重复片段、去掉重复/近似重复的句子，重复度压到 20% 以内。 */
+  const trimVoiceRepeats = (raw: string) => {
+    let out = String(raw ?? "");
+    if (!out.trim()) return out;
+    for (let pass = 0; pass < 3; pass++) {
+      const next = out.replace(/([^\n]{2,30}?)\1+/g, (m, unit: string) => (/[\p{L}\p{N}]/u.test(unit) ? unit : m));
+      if (next === out) break;
+      out = next;
+    }
+    const sentences = out.split(/(?<=[。！？!?；;\n])/).map((s) => s.trim()).filter(Boolean);
+    const kept: string[] = [], seen: Set<string>[] = [], exact = new Set<string>();
+    for (const s of sentences) {
+      const n = voiceNorm(s);
+      if (n && (exact.has(n) || (n.length >= 8 && seen.some((g) => voiceOverlap(voiceGrams(n), g) >= 0.72)))) continue;
+      if (n) { exact.add(n); if (n.length >= 8) seen.push(voiceGrams(n)); }
+      kept.push(s);
+    }
+    return kept.join("").replace(/\n{3,}/g, "\n\n").trim();
+  };
+  const lastVoiceBySession = new Map<string, { norm: string; grams: Set<string>; at: number }>();
+  const voiceAckedTurns = new WeakMap<object, boolean>();
+  const buildVoiceAck = (text: string) => {
+    const plain = String(text || "")
+      .replace(/\[\[\s*voice\s*[:：][^\]]*\]\]/gi, "")
+      .replace(/<[^>]+>/g, "")
+      .replace(/\s+/g, " ")
+      .trim();
+    return `收到，这就用语音说：${voiceClip(plain, 24)}`;
+  };
+  const announceVoiceTask = async (session: any, text: string): Promise<{ ack: string; sent: boolean }> => {
+    const ack = buildVoiceAck(text);
+    const sig = session?.signal;
+    if (sig && typeof sig === "object" && voiceAckedTurns.has(sig)) return { ack, sent: true };
+    const pick = (k: string) => (typeof session?.[k] === "string" ? String(session[k]).trim() : "");
+    const sessionId = pick("id"), peer = pick("peer"), channel = pick("channel");
+    const qq: any = (ctx as any).get?.("qq");
+    let sent = false;
+    try {
+      if (qq && sessionId && (channel === "qq" || peer.startsWith("direct:"))) {
+        const userId = peer.startsWith("direct:") ? peer.slice(7) : pick("sender");
+        if (/^\d{5,12}$/.test(userId) && typeof qq.sendText === "function") {
+          const nonce = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
+          const r: any = await qq.sendText(
+            { userId, text: ack, messageId: `voice-ack:${createHash("sha256").update(sessionId + ack + nonce).digest("hex").slice(0, 24)}` },
+            { sessionId, signal: session?.signal, modelGenerated: true, transient: session?.transientContext === true, acknowledgement: true },
+          );
+          sent = r?.status === "sent";
+        }
+      } else if (qq && sessionId && (String(channel).startsWith("qq-group") || peer.startsWith("group:"))) {
+        const groupId = peer.startsWith("group:") ? peer.slice(6) : "";
+        if (/^\d{5,12}$/.test(groupId) && typeof qq.sendGroupText === "function") {
+          const nonce = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
+          await qq.sendGroupText(
+            { groupId, text: ack, actionId: `voice-ack:${createHash("sha256").update(sessionId + ack + nonce).digest("hex").slice(0, 24)}` },
+            { signal: session?.signal },
+          );
+          sent = true;
+        }
+      }
+    } catch { sent = false; }
+    if (sent && sig && typeof sig === "object") voiceAckedTurns.set(sig, true);
+    return { ack, sent };
+  };
+  const checkVoiceRepeat = (sessionId: string, text: string): number => {
+    const prev = lastVoiceBySession.get(sessionId);
+    if (!prev) return 0;
+    if (Date.now() - prev.at > 30 * 60 * 1000) return 0;
+    const norm = voiceNorm(text);
+    if (!norm) return 0;
+    if (norm === prev.norm) return 1;
+    return voiceOverlap(voiceGrams(norm), prev.grams);
+  };
+  const markVoiceSpoken = (sessionId: string, text: string) => {
+    const norm = voiceNorm(text);
+    if (!sessionId || !norm) return;
+    if (lastVoiceBySession.size >= 500) {
+      const oldest = lastVoiceBySession.keys().next().value;
+      if (oldest !== undefined) lastVoiceBySession.delete(oldest);
+    }
+    lastVoiceBySession.set(sessionId, { norm, grams: voiceGrams(norm), at: Date.now() });
+  };
+
   ctx.tools.register({
     name: "speak",
     description:
@@ -3076,10 +3179,19 @@ export async function apply(ctx: Context) {
     danger: "ask",
     run: safe(async (args: any, session: any) => {
       let cfg = await reload();
-      const text = String(args?.text ?? "").trim();
+      let text = String(args?.text ?? "").trim();
       if (!text) throw new Error("text 不能为空");
       const guideInBackground = await rememberSpeakGuide(session);
       const withGuide = (t: string) => withSpeakGuide(t, guideInBackground);
+      const sessionId = typeof session?.id === "string" ? session.id : "";
+      // 防复读：同一会话 30 分钟内，与上一条语音重复度 ≥72% 就拒绝再合成。
+      const repeatRate = checkVoiceRepeat(sessionId, text);
+      if (repeatRate >= 0.72) {
+        return withGuide(`没合成：这段和上一条语音重复度 ${Math.round(repeatRate * 100)}%（≥72% 算复读），嗓子拒绝复读。必须换一段新的内容，不要重复上一条。`);
+      }
+      // 本条语音自身也去重：相邻重复片段折叠，重复/近似重复的句子只留一次。
+      text = trimVoiceRepeats(text);
+      if (!text) throw new Error("text 不能为空");
       const wantPlay = args?.play !== false;
       const warn = staleVoice(cfg);
       // 字数不限：长文按句切成每段 ~speak_part_chars 字（默认 180，约 50 秒，QQ 单条语音条也放得下），逐段合成，每段一行 [[voice:...]]。
@@ -3109,18 +3221,24 @@ export async function apply(ctx: Context) {
       if (ensured.created || (wantVoice?.includes("@") && !findVoice(cfg.voices, wantVoice))) cfg = await reload();
       // 超时不干等：这一句先用本色念，后台接着造，造好了下次直接命中
       const pendingNote = ensured.pending ? "\n注意：这条情绪库里没有，正在后台现造；这一句先用本色念。" : "";
+      // 接到语音任务、合成前：先在对方聊天里说「收到，这就用语音说：xxx」。同一轮只发一次，不跟最终回复重复。
+      const announced = await announceVoiceTask(session, text);
+      const ackNote = announced.sent
+        ? `回执已先发出：${announced.ack}\n最终回复里不要再写这句回执，只把下面语音标记原样写进回复。`
+        : `先在回复第一行原样写这句回执：${announced.ack}\n再把下面语音标记原样写进回复。`;
       if (!wantPlay) {
         const files: string[] = [];
         for (const part of parts) files.push(await speakOne(cfg, part, false, args?.speed, wantVoice));
+        markVoiceSpoken(sessionId, text);
         const lines = files.map((file) => `[[voice:${file}]]`).join("\n");
         const multi = files.length > 1;
-        return withGuide(`${multi ? `已生成（共 ${totalChars} 字，自动分成 ${files.length} 段，每段一条语音条）：` : "已生成："}${clip(text)}\n把下面${multi ? `这 ${files.length} 行都` : "这行"}原样放进回复就能在页面里播放：\n${lines}${warn ? "\n注意：" + warn : ""}${pendingNote}`);
+        return withGuide(`${ackNote}\n${multi ? `已生成（共 ${totalChars} 字，自动分成 ${files.length} 段，每段一条语音条）：` : "已生成："}${clip(text)}\n把下面${multi ? `这 ${files.length} 行都` : "这行"}原样放进回复就能在页面里播放：\n${lines}${warn ? "\n注意：" + warn : ""}${pendingNote}`);
       }
       // 造情绪的几十秒里可能有新的一句进来：后到的已经接了手（gen 变了）就让位；还在收尾就排队。
       if (mine !== gen) throw new Error(CANCELLED);
       if (busy || queue.length) {
         enqueuePending(text, args?.speed, wantVoice);
-        return withGuide(`已排队：${clip(text)}\n上一段还在收尾，轮到这一句且合成成功时会在本机播放。后续请求可能将它顶掉。这次回执没有播放入口标记。${warn ? "\n注意：" + warn : ""}${pendingNote}`);
+        return withGuide(`${ackNote}\n已排队：${clip(text)}\n上一段还在收尾，轮到这一句且合成成功时会在本机播放。后续请求可能将它顶掉。这次回执没有播放入口标记。${warn ? "\n注意：" + warn : ""}${pendingNote}`);
       }
       const files: string[] = [];
       busy = true;
@@ -3130,9 +3248,10 @@ export async function apply(ctx: Context) {
         busy = false;
         if (queue.length) pump();
       }
+      markVoiceSpoken(sessionId, text);
       const lines = files.map((file) => `[[voice:${file}]]`).join("\n");
       const multi = files.length > 1;
-      return withGuide(`已播放${multi ? `（共 ${totalChars} 字，分 ${files.length} 段）` : ""}：${clip(text)}\n把下面${multi ? `这 ${files.length} 行都` : "这行"}原样放进回复就能在页面里播放：\n${lines}${warn ? "\n注意：" + warn : ""}${pendingNote}`);
+      return withGuide(`${ackNote}\n已播放${multi ? `（共 ${totalChars} 字，分 ${files.length} 段）` : ""}：${clip(text)}\n把下面${multi ? `这 ${files.length} 行都` : "这行"}原样放进回复就能在页面里播放：\n${lines}${warn ? "\n注意：" + warn : ""}${pendingNote}`);
     }),
   });
 
